@@ -101,5 +101,5 @@ export class BridgeFleet {
   }
   owner(requestId) { const b = [...this.controllers.values()].find(b => b.jobs.some(j => j.id === requestId)); if (!b) throw fault("QUESTION_FORBIDDEN", "未找到当前请求。"); return b; }
   question(id, session) { return this.owner(id).question(id, session); }
-  reply(id, text, session) { return this.owner(id).reply(id, text, session); }
+  reply(id, text, session, args) { return this.owner(id).reply(id, text, session, args); }
 }

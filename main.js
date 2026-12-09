@@ -24,7 +24,7 @@
       seen.add(g.groupOpenid);
       const projectId = g.projectId || "";
       if (typeof projectId !== "string" || projectId.length > 4096 || projectId.includes("\0")) invalid("\u9879\u76EE\u6807\u8BC6\u65E0\u6548\u3002");
-      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route) };
+      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true };
     });
   }
   function fleetConfig(raw = {}) {
@@ -46,23 +46,136 @@
     return config;
   }
 
+  // src/attachments.mjs
+  var MAX_OUTBOUND_ITEMS = 4;
+  var MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+  var MAX_FILE_BYTES = 64 * 1024 * 1024;
+  var MAX_FILE_NAME_LENGTH = 120;
+  var MEDIA_HASH_RE = /^[a-f0-9]{64}$/;
+  var HANDOFF_REF_RE = /^handoff:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  function fault(code, message) {
+    return Object.assign(new Error(message), { code });
+  }
+  function sanitizeFileName(value) {
+    if (typeof value !== "string") return "file";
+    const cleaned = value.replace(/[\u0000-\u001f\u007f/\\]/g, "").trim().slice(0, MAX_FILE_NAME_LENGTH);
+    return cleaned || "file";
+  }
+  function outboundCatalog(raw = {}) {
+    const attachments = raw?.attachments;
+    if (attachments !== void 0 && !Array.isArray(attachments)) throw fault("INVALID_MEDIA", "\u9644\u4EF6\u6E05\u5355\u683C\u5F0F\u4E0D\u6B63\u786E\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+    const handoffInput = raw?.cindy_handoff_files;
+    if (handoffInput !== void 0 && !Array.isArray(handoffInput)) throw fault("INVALID_MEDIA", "\u6587\u4EF6\u4EA4\u63A5\u6E05\u5355\u683C\u5F0F\u4E0D\u6B63\u786E\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+    const media = [];
+    for (const hash2 of attachments || []) {
+      if (typeof hash2 !== "string" || !MEDIA_HASH_RE.test(hash2)) throw fault("INVALID_MEDIA", "\u56FE\u7247\u6216\u6587\u4EF6\u4EA4\u63A5\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+      media.push(hash2);
+    }
+    const handoffs = [];
+    for (const file of handoffInput || []) handoffs.push(normalizeHandoff(file));
+    if (media.length + handoffs.length > MAX_OUTBOUND_ITEMS) throw fault("INVALID_MEDIA", "\u5355\u6B21\u6700\u591A\u53D1\u9001 4 \u4E2A\u56FE\u7247\u6216\u6587\u4EF6\uFF0C\u8BF7\u5206\u6279\u53D1\u9001\u3002");
+    return {
+      media,
+      handoffs,
+      count: media.length + handoffs.length,
+      identity: [...media.map((hash2) => ["media", hash2]), ...handoffs.map((file) => ["file", file.sha256, file.name])]
+    };
+  }
+  function normalizeHandoff(file) {
+    if (!file || typeof file !== "object" || typeof file.ref !== "string" || !HANDOFF_REF_RE.test(file.ref)) {
+      throw fault("INVALID_MEDIA", "\u6587\u4EF6\u4EA4\u63A5\u5F15\u7528\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u6587\u4EF6\u3002");
+    }
+    const size = file.size;
+    if (!Number.isSafeInteger(size) || size < 1) throw fault("INVALID_MEDIA", "\u6587\u4EF6\u4EA4\u63A5\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+    if (size > MAX_FILE_BYTES) throw fault("MEDIA_TOO_LARGE", "\u5355\u4E2A\u6587\u4EF6\u4E0D\u80FD\u8D85\u8FC7 64 MiB\u3002");
+    const sha256 = typeof file.sha256 === "string" ? file.sha256.toLowerCase() : "";
+    if (!MEDIA_HASH_RE.test(sha256)) throw fault("INVALID_MEDIA", "\u6587\u4EF6\u6821\u9A8C\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+    return {
+      ref: file.ref,
+      name: sanitizeFileName(file.name),
+      mimeType: typeof file.mimeType === "string" && file.mimeType.length <= 255 ? file.mimeType : "",
+      size,
+      sha256
+    };
+  }
+  function preparedItems(value, expected) {
+    if (!Array.isArray(value) || value.length !== expected) throw fault("QQ_UPLOAD_FAILED", "\u56FE\u7247\u6216\u6587\u4EF6\u51C6\u5907\u7ED3\u679C\u4E0D\u5B8C\u6574\uFF0C\u672A\u53D1\u9001\u3002");
+    return value.map((item) => {
+      if (!item || typeof item !== "object" || item.kind !== "image" && item.kind !== "file" || typeof item.fileInfo !== "string" || !item.fileInfo || item.fileInfo.length > 4096 || typeof item.fileName !== "string" || !item.fileName || item.fileName.length > MAX_FILE_NAME_LENGTH || typeof item.sha256 !== "string" || !MEDIA_HASH_RE.test(item.sha256) || !Number.isSafeInteger(item.bytes) || item.bytes < 1 || item.bytes > MAX_FILE_BYTES) {
+        throw fault("QQ_UPLOAD_FAILED", "\u56FE\u7247\u6216\u6587\u4EF6\u51C6\u5907\u7ED3\u679C\u4E0D\u5B8C\u6574\uFF0C\u672A\u53D1\u9001\u3002");
+      }
+      return { kind: item.kind, fileInfo: item.fileInfo, fileName: item.fileName, sha256: item.sha256, bytes: item.bytes };
+    });
+  }
+  function outboundPolicy(group) {
+    return { allowImages: group?.allowSendImages === true, allowFiles: group?.allowSendFiles === true };
+  }
+  var MEDIA_CODES = /* @__PURE__ */ new Set([
+    "GROUP_IMAGE_SEND_DISABLED",
+    "GROUP_FILE_SEND_DISABLED",
+    "STORAGE_UNSUPPORTED",
+    "MEDIA_UNAVAILABLE",
+    "HANDOFF_UNAVAILABLE",
+    "MEDIA_TOO_LARGE",
+    "INVALID_MEDIA",
+    "QQ_UPLOAD_FAILED",
+    "QQ_UPLOAD_DAILY_LIMIT",
+    "PERMISSION_DENIED",
+    "QQ_NOT_CONNECTED"
+  ]);
+  function mediaErrorCode(value) {
+    if (typeof value !== "string") return "QQ_UPLOAD_FAILED";
+    if (MEDIA_CODES.has(value)) return value;
+    if (/^QQ_(?:API_\d{3,10}|HTTP_4\d\d|UPLOAD_[A-Z_]+)$/.test(value)) return value;
+    return "QQ_UPLOAD_FAILED";
+  }
+  function mediaErrorMessage(code) {
+    switch (code) {
+      case "GROUP_IMAGE_SEND_DISABLED":
+        return "\u76EE\u6807\u7FA4\u672A\u5F00\u542F\u56FE\u7247\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u53D1\u9001\u56FE\u7247\u300D\u3002";
+      case "GROUP_FILE_SEND_DISABLED":
+        return "\u76EE\u6807\u7FA4\u672A\u5F00\u542F\u6587\u4EF6/\u6587\u6863\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u53D1\u9001\u6587\u4EF6/\u6587\u6863\u300D\u3002";
+      case "STORAGE_UNSUPPORTED":
+        return "\u5F53\u524D Cindy \u5BBF\u4E3B\u4E0D\u652F\u6301\u5B58\u50A8\u8BFB\u53D6\uFF0C\u56FE\u7247\u6216\u6587\u4EF6\u672A\u53D1\u9001\u3002";
+      case "MEDIA_UNAVAILABLE":
+        return "\u4EA4\u63A5\u7684\u56FE\u7247\u6216\u6587\u4EF6\u5DF2\u4E0D\u53EF\u8BFB\u53D6\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002";
+      case "HANDOFF_UNAVAILABLE":
+        return "\u4EA4\u63A5\u7684\u6587\u4EF6\u5DF2\u8FC7\u671F\u6216\u5DF2\u6E05\u7406\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002";
+      case "MEDIA_TOO_LARGE":
+        return "\u5355\u4E2A\u56FE\u7247\u4E0D\u80FD\u8D85\u8FC7 20 MiB\u3001\u6587\u4EF6\u4E0D\u80FD\u8D85\u8FC7 64 MiB\uFF0C\u5355\u6B21\u6700\u591A 4 \u9879\u3002";
+      case "INVALID_MEDIA":
+        return "\u56FE\u7247\u6216\u6587\u4EF6\u4EA4\u63A5\u4FE1\u606F\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002";
+      case "QQ_UPLOAD_DAILY_LIMIT":
+        return "QQ \u4ECA\u65E5\u4E0A\u4F20\u989D\u5EA6\u5DF2\u7528\u5B8C\uFF0C\u8BF7\u660E\u5929\u518D\u8BD5\u3002";
+      case "QQ_UPLOAD_FAILED":
+        return "QQ \u4E0A\u4F20\u672A\u5B8C\u6210\uFF0C\u6D88\u606F\u672A\u53D1\u9001\uFF1B\u8BF7\u7A0D\u540E\u91CD\u65B0\u53D1\u9001\u3002";
+      case "PERMISSION_DENIED":
+        return "Cindy \u672A\u6279\u51C6\u6B64\u673A\u5668\u4EBA\u7684\u5B58\u50A8\u8BFB\u53D6\u6743\u9650\uFF0C\u56FE\u7247\u6216\u6587\u4EF6\u672A\u53D1\u9001\u3002";
+      case "QQ_NOT_CONNECTED":
+        return "\u673A\u5668\u4EBA\u8FDE\u63A5\u4E0D\u53EF\u7528\u6216\u5DF2\u66F4\u6362\uFF0C\u56FE\u7247\u6216\u6587\u4EF6\u672A\u53D1\u9001\u3002";
+      default:
+        return "\u56FE\u7247\u6216\u6587\u4EF6\u672A\u80FD\u53D1\u9001\uFF0C\u8BF7\u68C0\u67E5\u7FA4\u5F00\u5173\u4E0E QQ \u6743\u9650\u3002";
+    }
+  }
+
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.8.0";
+  var PLUGIN_VERSION = "1.9.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
   var STATES = /* @__PURE__ */ new Set([...DONE, "queued", "sending", "waiting", "replying", "reply_rejected", "proactive_sending"]);
   var identifier = (x) => typeof x === "string" && x.length > 0 && x.length <= 256;
+  var sendContent = (j) => typeof j.finalText === "string" && j.finalText.trim().length > 0 || Number.isSafeInteger(j.finalMediaCount) && j.finalMediaCount > 0;
   function validateCurrentState(d) {
-    if (!Array.isArray(d.histories) || d.histories.length > 80 || new Set(d.jobs.map((j) => j?.id)).size !== d.jobs.length) throw fault("STATE_INVALID", "\u4F1A\u8BDD\u6216\u8BF7\u6C42\u8EAB\u4EFD\u635F\u574F\u3002");
+    if (!Array.isArray(d.histories) || d.histories.length > 80 || new Set(d.jobs.map((j) => j?.id)).size !== d.jobs.length) throw fault2("STATE_INVALID", "\u4F1A\u8BDD\u6216\u8BF7\u6C42\u8EAB\u4EFD\u635F\u574F\u3002");
     for (const j of d.jobs) {
-      if (!j || !identifier(j.id) || !STATES.has(j.state) || !Number.isSafeInteger(j.createdAt) || j.createdAt < 0 || j.taskId !== void 0 && !identifier(j.taskId) || j.finalFingerprint !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalFingerprint) || j.finalText !== void 0 && (typeof j.finalText !== "string" || !j.finalText.trim() || j.finalText.length > 1800)) throw fault("STATE_INVALID", "\u53D1\u9001\u72B6\u6001\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
-      if (!j.legacy && (!identifier(j.appId) || !identifier(j.groupId) || !identifier(j.senderId) || !identifier(j.messageId) || typeof j.finalEligible !== "boolean" || j.finalEligible && (!identifier(j.taskId) || !identifier(j.talkId)))) throw fault("STATE_INVALID", "\u539F\u8BF7\u6C42\u7ED1\u5B9A\u635F\u574F\u3002");
-      if (SEND_STATES.has(j.state) && (!j.finalFingerprint || !j.finalText)) throw fault("STATE_INVALID", "\u53D1\u9001\u610F\u56FE\u4E0D\u5B8C\u6574\uFF0C\u672A\u91CD\u653E\u3002");
+      if (!j || !identifier(j.id) || !STATES.has(j.state) || !Number.isSafeInteger(j.createdAt) || j.createdAt < 0 || j.taskId !== void 0 && !identifier(j.taskId) || j.finalFingerprint !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalFingerprint) || j.finalCatalogKey !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalCatalogKey) || j.finalText !== void 0 && (typeof j.finalText !== "string" || !j.finalText.trim() || j.finalText.length > 1800) || j.finalMediaCount !== void 0 && (!Number.isSafeInteger(j.finalMediaCount) || j.finalMediaCount < 0 || j.finalMediaCount > 4)) throw fault2("STATE_INVALID", "\u53D1\u9001\u72B6\u6001\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
+      if (!j.legacy && (!identifier(j.appId) || !identifier(j.groupId) || !identifier(j.senderId) || !identifier(j.messageId) || typeof j.finalEligible !== "boolean" || j.finalEligible && (!identifier(j.taskId) || !identifier(j.talkId)))) throw fault2("STATE_INVALID", "\u539F\u8BF7\u6C42\u7ED1\u5B9A\u635F\u574F\u3002");
+      if (SEND_STATES.has(j.state) && (!j.finalFingerprint || !sendContent(j))) throw fault2("STATE_INVALID", "\u53D1\u9001\u610F\u56FE\u4E0D\u5B8C\u6574\uFF0C\u672A\u91CD\u653E\u3002");
     }
-    for (const h of d.histories) if (!identifier(h.id) || typeof h.key !== "string" || h.key.length > 16e3 || !Number.isSafeInteger(h.updatedAt) || h.updatedAt < 0 || h.taskId !== void 0 && !identifier(h.taskId)) throw fault("STATE_INVALID", "\u6210\u5458\u4F1A\u8BDD\u6620\u5C04\u635F\u574F\u3002");
+    for (const h of d.histories) if (!identifier(h.id) || typeof h.key !== "string" || h.key.length > 16e3 || !Number.isSafeInteger(h.updatedAt) || h.updatedAt < 0 || h.taskId !== void 0 && !identifier(h.taskId)) throw fault2("STATE_INVALID", "\u6210\u5458\u4F1A\u8BDD\u6620\u5C04\u635F\u574F\u3002");
   }
-  function fault(code, message) {
+  function fault2(code, message) {
     return Object.assign(new Error(message), { code });
   }
   function configFrom(raw = {}) {
@@ -98,7 +211,7 @@
       this.host.changed?.(this.snapshot());
     }
     save() {
-      const jobs = this.jobs.map(({ text, preview, questionContent, ...j }) => j);
+      const jobs = this.jobs.map(({ text, preview, questionContent, preparedMedia, priorSentItems, claim, ...j }) => j);
       const data = JSON.parse(JSON.stringify({ schema: 5, jobs, groups: this.groups, histories: this.histories }));
       const run = this.writeChain.then(() => this.host.write(data));
       this.writeChain = run.catch(() => {
@@ -111,7 +224,7 @@
         this.changed();
         return;
       }
-      if (![1, 2, 3, 5].includes(d.schema) || !Array.isArray(d.jobs) || !Array.isArray(d.groups) || d.jobs.length > 200) throw fault("STATE_UNSUPPORTED", "\u63D2\u4EF6\u6570\u636E\u4E0D\u517C\u5BB9\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
+      if (![1, 2, 3, 5].includes(d.schema) || !Array.isArray(d.jobs) || !Array.isArray(d.groups) || d.jobs.length > 200) throw fault2("STATE_UNSUPPORTED", "\u63D2\u4EF6\u6570\u636E\u4E0D\u517C\u5BB9\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
       this.jobs = d.jobs;
       this.groups = d.groups.slice(-40);
       if (d.schema === 5) {
@@ -123,17 +236,23 @@
             j.code = "QQ_SEND_UNCERTAIN";
             j.finalEligible = false;
             delete j.finalText;
+            delete j.finalMediaCount;
+            delete j.finalCatalogKey;
           } else if (j.state === "sending") {
             j.state = "uncertain";
             j.code = "DELIVERY_UNCERTAIN";
             j.finalEligible = false;
             j.nativeSubmissionUnknown = true;
             j.blockMember = true;
+            delete j.finalMediaCount;
+            delete j.finalCatalogKey;
           } else if (j.state === "reply_rejected") {
             j.state = "failed";
             j.code = "HOST_RESTARTED_BEFORE_FALLBACK";
             j.finalEligible = false;
             delete j.finalText;
+            delete j.finalMediaCount;
+            delete j.finalCatalogKey;
           } else if (j.state === "queued") {
             j.state = "cancelled";
             j.code = "HOST_RESTARTED";
@@ -179,7 +298,7 @@
       let h = this.histories.findLast((h2) => h2.key === key);
       if (!h || now - h.updatedAt >= idleMs || this.jobs.some((x) => x.talkId === h.id && x.nativeSubmissionUnknown)) {
         const remaining = this.histories.filter((h2) => h2.key !== key && (now - h2.updatedAt < idleMs || this.jobs.some((j2) => j2.talkId === h2.id && j2.finalEligible)));
-        if (remaining.length >= 80) throw fault("SESSION_LIMIT", "\u8FDE\u7EED\u4F1A\u8BDD\u5DF2\u6EE1\uFF0C\u672A\u521B\u5EFA\u4EFB\u52A1\uFF1B\u8BF7\u7ED3\u675F\u95F2\u7F6E\u4F1A\u8BDD\u3002");
+        if (remaining.length >= 80) throw fault2("SESSION_LIMIT", "\u8FDE\u7EED\u4F1A\u8BDD\u5DF2\u6EE1\uFF0C\u672A\u521B\u5EFA\u4EFB\u52A1\uFF1B\u8BF7\u7ED3\u675F\u95F2\u7F6E\u4F1A\u8BDD\u3002");
         h = { id: crypto.randomUUID(), key, groupId: j.groupId, senderId: j.senderId, updatedAt: now, accepted: false };
         this.histories = [...remaining, h];
       }
@@ -289,11 +408,11 @@
       if (!j) return;
       this.pumping = true;
       const guard = () => {
-        if (!this.jobs.includes(j) || !this.matches(j) || j.state === "cancelled" || j.state === "failed") throw fault("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.jobs.includes(j) || !this.matches(j) || j.state === "cancelled" || j.state === "failed") throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
       };
       try {
         const current = this.groupConfig(j.groupId);
-        if (JSON.stringify([current?.projectId, current?.route]) !== j.configKey) throw fault("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u6216\u6A21\u578B\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0 @\u3002");
+        if (JSON.stringify([current?.projectId, current?.route]) !== j.configKey) throw fault2("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u6216\u6A21\u578B\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0 @\u3002");
         const resetOnly = j.newSession === true && !j.text && !j.imageCount;
         if (j.newSession === true) {
           const key = this.conversationKey(j);
@@ -311,11 +430,11 @@
           guard();
           let attachments;
           if (j.imageCount) {
-            if (!await this.host.imageSupport?.()) throw fault("IMAGE_HOST_UNSUPPORTED", "\u5BBF\u4E3B\u6CA1\u6709\u56FE\u7247\u6295\u9012\u80FD\u529B\u3002");
+            if (!await this.host.imageSupport?.()) throw fault2("IMAGE_HOST_UNSUPPORTED", "\u5BBF\u4E3B\u6CA1\u6709\u56FE\u7247\u6295\u9012\u80FD\u529B\u3002");
             guard();
             attachments = await this.host.images(j, this.connectionEpoch);
             guard();
-            if (attachments?.length !== j.imageCount) throw fault("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u672A\u5B8C\u6574\u83B7\u53D6\u3002");
+            if (attachments?.length !== j.imageCount) throw fault2("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u672A\u5B8C\u6574\u83B7\u53D6\u3002");
           }
           const h = this.bindTalk(j);
           j.state = "sending";
@@ -325,7 +444,7 @@
           this.targetFlight = this.host.send({ taskId: h.taskId, projectId: j.projectId, route: j.route, requestKey: j.sendKey, text: this.prompt(j), ...attachments ? { attachments } : {} }, guard);
           const receipt = await this.targetFlight;
           guard();
-          if (receipt.accepted !== true || typeof receipt.taskId !== "string" || !receipt.taskId) throw fault("DELIVERY_UNCERTAIN", "\u95EE\u9898\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
+          if (receipt.accepted !== true || typeof receipt.taskId !== "string" || !receipt.taskId) throw fault2("DELIVERY_UNCERTAIN", "\u95EE\u9898\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
           h.taskId = receipt.taskId;
           h.updatedAt = this.now();
           h.accepted = true;
@@ -360,72 +479,146 @@
       if (this.targetFlight) await this.targetFlight.catch(() => {
       });
       const j = this.jobs.find((j2) => j2.id === id);
-      if (!j || j.legacy || !session || j.taskId !== session) throw fault("QUESTION_FORBIDDEN", "\u4EC5\u63A5\u6536\u539F\u95EE\u9898\u7684\u4EFB\u52A1\u53EF\u5904\u7406\u672C\u8BF7\u6C42\u3002");
+      if (!j || j.legacy || !session || j.taskId !== session) throw fault2("QUESTION_FORBIDDEN", "\u4EC5\u63A5\u6536\u539F\u95EE\u9898\u7684\u4EFB\u52A1\u53EF\u5904\u7406\u672C\u8BF7\u6C42\u3002");
       return j;
     }
     async question(id, session) {
       const j = await this.forCaller(id, session);
-      return { request_id: j.id, group_id: j.groupId, sender_id: j.senderId, state: j.state, code: j.code, image_count: j.imageCount };
+      const policy = this.outboundPolicyFor(j.groupId);
+      return { request_id: j.id, group_id: j.groupId, sender_id: j.senderId, state: j.state, code: j.code, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles };
     }
-    async reply(id, text, session) {
-      const j = await this.forCaller(id, session);
-      if (typeof text !== "string" || !text.trim() || text.length > 1800) throw fault("REPLY_TOO_LONG", "\u8BF7\u5C06\u6700\u7EC8\u7B54\u6848\u7F29\u77ED\u52301800\u5B57\u7B26\u4EE5\u5185\u3002");
-      const final = text.trim(), fingerprint = await digest(final);
-      const continuation = j.state === "replied";
-      if (continuation && j.finalFingerprint === fingerprint) return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
-      if (!continuation && (!j.finalEligible || j.state !== "waiting")) throw fault("QUESTION_NOT_WAITING", "\u6B64\u8BF7\u6C42\u4E0D\u80FD\u91CD\u590D\u53D1\u9001\uFF0C\u8BF7\u67E5\u770B\u539F\u72B6\u6001\u3002");
-      if (!this.matches(j)) throw fault("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u5DF2\u6682\u505C\u6216\u66F4\u6362\uFF0C\u672A\u53D1\u9001\u3002");
-      j.replySeq = continuation ? (j.replySeq || 1) + 1 : 1;
-      j.state = "replying";
-      j.finalFingerprint = fingerprint;
-      j.finalText = final;
+    outboundPolicyFor(groupId) {
+      return outboundPolicy(this.groupConfig(groupId));
+    }
+    async cleanupOutbound(catalog) {
+      const refs = (catalog?.handoffs || []).map((f) => f.ref);
+      if (!refs.length || typeof this.host.cleanupHandoff !== "function") return;
       try {
-        await this.save();
-        return await this.deliver(j, "reply");
-      } catch (e) {
-        if (!["replied", "failed", "uncertain", "cancelled"].includes(j.state)) {
-          j.state = "uncertain";
-          j.code = e.code || "STATE_WRITE_FAILED";
-          j.finalEligible = false;
+        await this.host.cleanupHandoff(refs);
+      } catch {
+      }
+    }
+    async assertOutboundAllowed(catalog, policy) {
+      if (catalog.handoffs.length && !policy.allowFiles) {
+        await this.cleanupOutbound(catalog);
+        throw fault2("GROUP_FILE_SEND_DISABLED", mediaErrorMessage("GROUP_FILE_SEND_DISABLED"));
+      }
+      if (catalog.media.length && !policy.allowImages && !policy.allowFiles) {
+        await this.cleanupOutbound(catalog);
+        throw fault2("GROUP_IMAGE_SEND_DISABLED", mediaErrorMessage("GROUP_IMAGE_SEND_DISABLED"));
+      }
+    }
+    async prepareOutbound(j, catalog, policy) {
+      if (typeof this.host.prepareMedia !== "function") throw fault2("STORAGE_UNSUPPORTED", mediaErrorMessage("STORAGE_UNSUPPORTED"));
+      let result;
+      try {
+        result = await this.host.prepareMedia({ appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, groupId: j.groupId, requestId: j.id, allowImages: policy.allowImages, allowFiles: policy.allowFiles, attachments: catalog.media, cindy_handoff_files: catalog.handoffs });
+      } catch (error2) {
+        await this.cleanupOutbound(catalog);
+        throw error2;
+      }
+      return preparedItems(result?.items, catalog.count);
+    }
+    async reply(id, text, session, args) {
+      const j = await this.forCaller(id, session);
+      if (j.claim) throw fault2("QUESTION_NOT_WAITING", "\u6B64\u8BF7\u6C42\u4E0D\u80FD\u91CD\u590D\u53D1\u9001\uFF0C\u8BF7\u67E5\u770B\u539F\u72B6\u6001\u3002");
+      j.claim = true;
+      try {
+        const final = typeof text === "string" ? text.trim() : "";
+        const catalog = outboundCatalog(args || {});
+        if (!final && !catalog.count) throw fault2("INVALID_REPLY", "\u8BF7\u63D0\u4F9B\u6587\u5B57\uFF0C\u6216\u901A\u8FC7 attachments \u4EA4\u63A5\u81F3\u5C11\u4E00\u4E2A\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+        if (final.length > 1800) throw fault2("REPLY_TOO_LONG", "\u8BF7\u5C06\u6700\u7EC8\u7B54\u6848\u7F29\u77ED\u52301800\u5B57\u7B26\u4EE5\u5185\u3002");
+        const continuation = j.state === "replied";
+        if (!continuation && (!j.finalEligible || j.state !== "waiting")) throw fault2("QUESTION_NOT_WAITING", "\u6B64\u8BF7\u6C42\u4E0D\u80FD\u91CD\u590D\u53D1\u9001\uFF0C\u8BF7\u67E5\u770B\u539F\u72B6\u6001\u3002");
+        if (!this.matches(j)) throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u5DF2\u6682\u505C\u6216\u66F4\u6362\uFF0C\u672A\u53D1\u9001\u3002");
+        if (continuation && !catalog.count && j.finalFingerprint === await digest(final)) return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
+        const catalogKey = catalog.count ? await digest([final, catalog.identity]) : void 0;
+        if (continuation && catalogKey && j.finalCatalogKey === catalogKey) {
+          await this.cleanupOutbound(catalog);
+          return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
         }
-        throw e;
+        const policy = this.outboundPolicyFor(j.groupId);
+        if (catalog.count) await this.assertOutboundAllowed(catalog, policy);
+        const media = catalog.count ? await this.prepareOutbound(j, catalog, policy) : [];
+        const fingerprint = media.length ? await digest([final, media.map((i) => [i.kind, i.sha256, i.fileName])]) : await digest(final);
+        if (continuation && j.finalFingerprint === fingerprint) return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
+        const startSeq = continuation ? (j.replySeq || 1) + 1 : 1;
+        j.replySeq = startSeq;
+        j.state = "replying";
+        j.finalFingerprint = fingerprint;
+        j.finalMediaCount = media.length;
+        if (catalogKey) j.finalCatalogKey = catalogKey;
+        else delete j.finalCatalogKey;
+        if (final) j.finalText = final;
+        else delete j.finalText;
+        j.preparedMedia = media;
+        delete j.priorSentItems;
+        try {
+          await this.save();
+          return await this.deliver(j, "reply");
+        } catch (e) {
+          if (!["replied", "failed", "uncertain", "cancelled"].includes(j.state)) {
+            j.state = "uncertain";
+            j.code = e.code || "STATE_WRITE_FAILED";
+            j.finalEligible = false;
+            delete j.finalMediaCount;
+            delete j.finalCatalogKey;
+          }
+          throw e;
+        }
       } finally {
+        delete j.claim;
+        delete j.preparedMedia;
+        delete j.priorSentItems;
         this.changed();
         await this.pump();
       }
     }
-    async deliver(j, stage) {
+    async deliver(j, stage, fromIndex = 0) {
       const guard = () => {
-        if (!this.matches(j) || !this.jobs.includes(j)) throw fault("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.matches(j) || !this.jobs.includes(j)) throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
       };
+      const media = Array.isArray(j.preparedMedia) ? j.preparedMedia : [];
+      const hasText = typeof j.finalText === "string" && j.finalText.length > 0;
+      const count = (hasText ? 1 : 0) + media.length;
+      const startSeq = j.replySeq || 1;
       let result;
       try {
         guard();
-        result = await this.host.node(stage === "reply" ? "qq/reply" : "qq/final-active", { appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, requestId: j.id, groupId: j.groupId, messageId: j.messageId, senderId: j.senderId, replySeq: j.replySeq, msgIdx: j.replySeq === 1 ? j.msgIdx : j.replyRef, text: j.finalText });
+        result = await this.host.node(stage === "reply" ? "qq/reply" : "qq/final-active", { appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, requestId: j.id, groupId: j.groupId, messageId: j.messageId, senderId: j.senderId, replySeq: startSeq, msgIdx: j.replySeq === 1 ? j.msgIdx : j.replyRef, text: hasText ? j.finalText : "", media, fromIndex });
       } catch (e) {
-        j.state = ["CONFIG_CHANGED", "QQ_NOT_CONNECTED", "INVALID_REPLY", "FINAL_STATE_REQUIRED", "FINAL_INBOX_FULL", "PERMISSION_DENIED"].includes(e.code) ? "failed" : "uncertain";
+        j.state = ["CONFIG_CHANGED", "QQ_NOT_CONNECTED", "INVALID_REPLY", "INVALID_MEDIA", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "FINAL_STATE_REQUIRED", "FINAL_INBOX_FULL", "PERMISSION_DENIED"].includes(e.code) ? "failed" : "uncertain";
         j.code = e.code || "QQ_SEND_UNCERTAIN";
         j.finalEligible = false;
         delete j.finalText;
+        delete j.finalMediaCount;
+        delete j.finalCatalogKey;
         await this.save();
-        throw fault(j.code, "\u6700\u7EC8\u53D1\u9001\u672A\u786E\u8BA4\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u72B6\u6001\u4E0E\u539F\u7FA4\uFF1B\u4E0D\u4F1A\u91CD\u53D1\u3002");
+        throw fault2(j.code, "\u6700\u7EC8\u53D1\u9001\u672A\u786E\u8BA4\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u72B6\u6001\u4E0E\u539F\u7FA4\uFF1B\u4E0D\u4F1A\u91CD\u53D1\u3002");
       }
       if (result?.sent === true && typeof result.messageId === "string" && result.messageId.trim() && result.messageId.length <= 512) {
+        const sentItems = [...Array.isArray(j.priorSentItems) ? j.priorSentItems : [], ...Array.isArray(result.sentItems) ? result.sentItems : []];
+        const lastRef = sentItems.map((i) => i.refIdx).filter(Boolean).at(-1) ?? (typeof result.refIdx === "string" && result.refIdx ? result.refIdx : void 0);
         j.state = "replied";
         j.delivery = stage === "reply" ? "passive" : "proactive";
-        j.replyId = result.messageId;
-        j.replyRef = result.refIdx;
+        j.replyId = sentItems[0]?.messageId || result.messageId;
+        j.replyRef = lastRef;
+        j.replySeq = startSeq + count - 1;
         j.sentAt = this.now();
         j.finalEligible = false;
         delete j.finalText;
+        delete j.finalMediaCount;
         delete j.code;
         delete j.blockMember;
+        delete j.priorSentItems;
         const h = this.talkFor(j);
         if (h) h.updatedAt = this.now();
         await this.save();
-        return { sent: true, request_id: j.id, message_id: j.replyId, delivery: j.delivery };
+        return { sent: true, request_id: j.id, message_id: j.replyId, delivery: j.delivery, ...sentItems.length > 1 ? { message_ids: sentItems.map((i) => i.messageId) } : {}, ...sentItems.length ? { sent_items: sentItems.map((i) => ({ kind: i.kind, message_id: i.messageId })) } : {} };
       }
       if (stage === "reply" && result?.outcome === "rejected") {
+        const remainingFrom = Number.isSafeInteger(result.remainingFrom) && result.remainingFrom >= 0 && result.remainingFrom < count ? result.remainingFrom : 0;
+        j.priorSentItems = Array.isArray(result.sentItems) ? result.sentItems : [];
         j.state = "reply_rejected";
         j.replyFailure = result.code;
         await this.save();
@@ -433,18 +626,20 @@
         j.state = "proactive_sending";
         await this.save();
         guard();
-        return this.deliver(j, "active");
+        return this.deliver(j, "active", remainingFrom);
       }
       j.state = result?.outcome === "rejected" ? "failed" : "uncertain";
       j.code = result?.code || "QQ_SEND_UNCERTAIN";
       j.finalEligible = false;
       delete j.finalText;
+      delete j.finalMediaCount;
+      delete j.finalCatalogKey;
       await this.save();
-      throw fault(j.code, j.state === "failed" ? "\u6700\u7EC8\u7B54\u6848\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u3002" : "\u6700\u7EC8\u7B54\u6848\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u8865\u53D1\u3002");
+      throw fault2(j.code, j.state === "failed" ? "\u6700\u7EC8\u7B54\u6848\u53D1\u9001\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u3002" : "\u6700\u7EC8\u7B54\u6848\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u8865\u53D1\u3002");
     }
     async releaseWaiting(id) {
       const j = this.jobs.find((j2) => j2.id === id);
-      if (!j || j.state !== "waiting") throw fault("QUESTION_NOT_WAITING", "\u53EA\u6709\u7B49\u5F85\u6700\u7EC8\u7B54\u6848\u7684\u8BF7\u6C42\u53EF\u4EE5\u91CA\u653E\u6392\u961F\u4F4D\u7F6E\u3002");
+      if (!j || j.state !== "waiting") throw fault2("QUESTION_NOT_WAITING", "\u53EA\u6709\u7B49\u5F85\u6700\u7EC8\u7B54\u6848\u7684\u8BF7\u6C42\u53EF\u4EE5\u91CA\u653E\u6392\u961F\u4F4D\u7F6E\u3002");
       j.slotReleased = true;
       j.blockMember = false;
       j.code = "WAITING_FINAL_RELEASED";
@@ -479,6 +674,11 @@
           dirty = true;
         }
       }
+      const now = this.now(), idleMs = this.cfg.idleMinutes * 6e4, jobsBefore = this.jobs.length, historiesBefore = this.histories.length;
+      this.jobs = this.jobs.filter((j) => j.finalEligible || j.state === "uncertain" || !DONE.has(j.state) || j.createdAt >= now - 864e5);
+      const activeTalks = new Set(this.jobs.filter((j) => j.finalEligible).map((j) => j.talkId));
+      this.histories = this.histories.filter((h) => now - h.updatedAt < idleMs || activeTalks.has(h.id));
+      if (this.jobs.length !== jobsBefore || this.histories.length !== historiesBefore) dirty = true;
       if (dirty) await this.save();
       this.changed();
       await this.pump();
@@ -622,7 +822,7 @@
     }
     async clearHistory(id) {
       const b = this.controllers.get(id);
-      if (!b) throw fault("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
+      if (!b) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
       b.histories = [];
       for (const job of b.jobs) if (job.state === "queued") {
         job.state = "failed";
@@ -636,8 +836,8 @@
     async clearBot(id) {
       const run = this.configuring.then(async () => {
         const b = this.controllers.get(id);
-        if (!b || this.config.bots.some((bot) => bot.id === id)) throw fault("BOT_STILL_CONFIGURED", "\u8BF7\u5148\u79FB\u9664\u673A\u5668\u4EBA\u914D\u7F6E\uFF0C\u518D\u6E05\u7406\u8BB0\u5F55\u3002");
-        if (b.cfg.enabled || b.connection !== "idle") throw fault("BOT_BUSY", "\u6B64\u673A\u5668\u4EBA\u5C1A\u672A\u5B8C\u5168\u505C\u6B62\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u6E05\u7406\u3002");
+        if (!b || this.config.bots.some((bot) => bot.id === id)) throw fault2("BOT_STILL_CONFIGURED", "\u8BF7\u5148\u79FB\u9664\u673A\u5668\u4EBA\u914D\u7F6E\uFF0C\u518D\u6E05\u7406\u8BB0\u5F55\u3002");
+        if (b.cfg.enabled || b.connection !== "idle") throw fault2("BOT_BUSY", "\u6B64\u673A\u5668\u4EBA\u5C1A\u672A\u5B8C\u5168\u505C\u6B62\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u6E05\u7406\u3002");
         b.runtimeGeneration++;
         b.histories = [];
         b.groups = [];
@@ -653,23 +853,23 @@
     }
     owner(requestId) {
       const b = [...this.controllers.values()].find((b2) => b2.jobs.some((j) => j.id === requestId));
-      if (!b) throw fault("QUESTION_FORBIDDEN", "\u672A\u627E\u5230\u5F53\u524D\u8BF7\u6C42\u3002");
+      if (!b) throw fault2("QUESTION_FORBIDDEN", "\u672A\u627E\u5230\u5F53\u524D\u8BF7\u6C42\u3002");
       return b;
     }
     question(id, session) {
       return this.owner(id).question(id, session);
     }
-    reply(id, text, session) {
-      return this.owner(id).reply(id, text, session);
+    reply(id, text, session, args) {
+      return this.owner(id).reply(id, text, session, args);
     }
   };
 
   // src/image-transfer.mjs
   async function collectImages(node, job, epoch) {
     const info = await node("qq/images", { appId: job.appId, requestId: job.id, groupId: job.groupId, messageId: job.messageId, epoch });
-    if (typeof info?.transferId !== "string") throw fault("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u4F20\u8F93\u672A\u80FD\u5F00\u59CB\u3002");
+    if (typeof info?.transferId !== "string") throw fault2("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u4F20\u8F93\u672A\u80FD\u5F00\u59CB\u3002");
     try {
-      if (!Array.isArray(info.images) || info.images.length !== job.imageCount || info.images.length > 4 || info.images.some((i) => !Number.isSafeInteger(i.bytes) || i.bytes < 1 || i.bytes > 5 * 1024 * 1024) || info.images.reduce((n, i) => n + i.bytes, 0) > 20 * 1024 * 1024) throw fault("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u6570\u91CF\u6216\u5927\u5C0F\u65E0\u6548\u3002");
+      if (!Array.isArray(info.images) || info.images.length !== job.imageCount || info.images.length > 4 || info.images.some((i) => !Number.isSafeInteger(i.bytes) || i.bytes < 1 || i.bytes > 5 * 1024 * 1024) || info.images.reduce((n, i) => n + i.bytes, 0) > 20 * 1024 * 1024) throw fault2("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u6570\u91CF\u6216\u5927\u5C0F\u65E0\u6548\u3002");
       const attachments = [];
       for (let index = 0; index < info.images.length; index++) {
         const image = info.images[index], chunks = [];
@@ -677,7 +877,7 @@
         while (offset < image.bytes) {
           const part = await node("qq/image-chunk", { transferId: info.transferId, index, offset });
           const end = Math.min(offset + 192 * 1024, image.bytes), length = end - offset;
-          if (part.offset !== offset || part.nextOffset !== end || part.done !== (end === image.bytes) || typeof part.base64 !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(part.base64) || part.base64.length !== Math.ceil(length / 3) * 4) throw fault("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u4F20\u8F93\u4E0D\u5B8C\u6574\u3002");
+          if (part.offset !== offset || part.nextOffset !== end || part.done !== (end === image.bytes) || typeof part.base64 !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(part.base64) || part.base64.length !== Math.ceil(length / 3) * 4) throw fault2("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u4F20\u8F93\u4E0D\u5B8C\u6574\u3002");
           chunks.push(part.base64);
           offset = end;
         }
@@ -693,17 +893,25 @@
   // src/proactive.mjs
   var RETENTION_MS = 7 * 24 * 60 * 60 * 1e3;
   var MAX_RECORDS = 1e4;
+  var MAX_SENT_ITEMS = MAX_OUTBOUND_ITEMS + 1;
+  var MEDIA_FAILURES = ["GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE", "MEDIA_TOO_LARGE", "INVALID_MEDIA"];
   function sendErrorMessage(code) {
     if (code === "QQ_NOT_CONNECTED") return "\u6240\u9009\u673A\u5668\u4EBA\u8FDE\u63A5\u4E0D\u53EF\u7528\u6216\u5DF2\u66F4\u6362\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u6062\u590D\u8FDE\u63A5\u540E\u4F7F\u7528\u65B0\u7684\u8BF7\u6C42\u7F16\u53F7\u53D1\u9001\u3002";
     if (code === "PERMISSION_DENIED") return "Cindy \u672A\u6279\u51C6\u6B64\u673A\u5668\u4EBA\u7684\u8FDE\u63A5\u6743\u9650\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u6743\u9650\u540E\u4F7F\u7528\u65B0\u7684\u8BF7\u6C42\u7F16\u53F7\u53D1\u9001\u3002";
     if (code === "CONFIG_CHANGED") return "\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u6D88\u606F\u672A\u53D1\u9001\uFF0C\u8BF7\u6838\u5BF9\u673A\u5668\u4EBA\u548C\u7FA4\u540E\u4F7F\u7528\u65B0\u7684\u8BF7\u6C42\u7F16\u53F7\u53D1\u9001\u3002";
     if (code === "PROACTIVE_STATE_WRITE_FAILED") return "\u53D1\u9001\u524D\u65E0\u6CD5\u4FDD\u5B58\u4E3B\u52A8\u6D88\u606F\u72B6\u6001\uFF0C\u6D88\u606F\u672A\u53D1\u51FA\uFF0C\u8BF7\u6062\u590D\u63D2\u4EF6\u6570\u636E\u5199\u5165\u540E\u4F7F\u7528\u65B0\u7684\u8BF7\u6C42\u7F16\u53F7\u53D1\u9001\u3002";
+    if (MEDIA_FAILURES.includes(code)) return mediaErrorMessage(code);
+    if (code === "QQ_UPLOAD_FAILED" || code === "QQ_UPLOAD_DAILY_LIMIT") return mediaErrorMessage(code);
     if (["QQ_API_40034100", "QQ_HTTP_429"].includes(code)) return "QQ \u4E3B\u52A8\u6D88\u606F\u9891\u7387\u6216\u914D\u989D\u5DF2\u8FBE\u4E0A\u9650\uFF0C\u8BF7\u7B49\u5F85\u914D\u989D\u6062\u590D\u540E\u4F7F\u7528\u65B0\u7684\u8BF7\u6C42\u7F16\u53F7\u53D1\u9001\u3002";
     if (["QQ_API_40034101", "QQ_API_40054003"].includes(code)) return "\u673A\u5668\u4EBA\u4E0D\u662F\u8BE5\u7FA4\u6210\u5458\uFF0C\u8BF7\u5C06\u6240\u9009\u673A\u5668\u4EBA\u52A0\u5165\u76EE\u6807\u7FA4\u3002";
     if (["QQ_API_40034105", "QQ_HTTP_401", "QQ_HTTP_403"].includes(code)) return "QQ \u62D2\u7EDD\u4E3B\u52A8\u6D88\u606F\uFF0C\u8BF7\u68C0\u67E5\u6240\u9009\u673A\u5668\u4EBA\u7684\u51ED\u8BC1\u548C\u4E3B\u52A8\u6D88\u606F\u6743\u9650\u3002";
     if (code === "QQ_API_40054002") return "\u673A\u5668\u4EBA\u88AB\u7981\u8A00\uFF0C\u8BF7\u7B49\u5F85\u89E3\u7981\u3002";
     if (/^QQ_(API_\d+|HTTP_4\d\d)$/.test(code)) return "QQ \u62D2\u7EDD\u4E3B\u52A8\u6D88\u606F\uFF08" + code + "\uFF09\uFF0C\u8BF7\u68C0\u67E5\u5185\u5BB9\u3001\u7FA4\u6210\u5458\u8D44\u683C\u548C\u673A\u5668\u4EBA\u6743\u9650\u3002";
     return "\u4E3B\u52A8\u6D88\u606F\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u67E5\u770B\u76EE\u6807\u7FA4\uFF1B\u4E0D\u8981\u66F4\u6362\u8BF7\u6C42\u7F16\u53F7\u91CD\u53D1\u3002";
+  }
+  async function digestText(value) {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+    return [...new Uint8Array(bytes)].map((n) => n.toString(16).padStart(2, "0")).join("");
   }
   var ProactiveSender = class {
     constructor(host) {
@@ -716,7 +924,7 @@
       return this.host.now?.() ?? Date.now();
     }
     snapshot() {
-      return this.records.filter((r) => r.createdAt > this.now() - RETENTION_MS).slice(-24).reverse().map(({ fingerprint, workerId, ...record }) => ({ ...record }));
+      return this.records.filter((r) => r.createdAt > this.now() - RETENTION_MS).slice(-24).reverse().map(({ fingerprint, workerId, catalogKey, ...record }) => ({ ...record }));
     }
     allowsSession(sessionId) {
       return typeof sessionId === "string" && !!sessionId && !this.host.isQQSession(sessionId);
@@ -731,7 +939,7 @@
     async init() {
       const data = await this.host.read();
       if (!data) return;
-      if (data.schema !== 1 || !Array.isArray(data.records) || data.records.length > MAX_RECORDS || new Set(data.records.map((r) => r?.requestKey)).size !== data.records.length || data.records.some((r) => !r || typeof r.requestKey !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(r.requestKey) || typeof r.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(r.fingerprint) || typeof r.workerId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(r.workerId) || !BOT_IDS.includes(r.botId) || typeof r.appId !== "string" || !/^\d{4,30}$/.test(r.appId) || typeof r.sandbox !== "boolean" || typeof r.groupId !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(r.groupId) || !Number.isFinite(r.createdAt) || !["sending", "sent", "failed", "uncertain"].includes(r.state) || r.state === "sent" && (typeof r.messageId !== "string" || !r.messageId) || r.state === "failed" && (typeof r.code !== "string" || !r.code))) throw fault("PROACTIVE_STATE_INVALID", "\u4E3B\u52A8\u6D88\u606F\u8BB0\u5F55\u635F\u574F\uFF0C\u8BF7\u4FDD\u7559\u63D2\u4EF6\u6570\u636E\u5E76\u8054\u7CFB\u4F5C\u8005\u3002");
+      if (data.schema !== 1 || !Array.isArray(data.records) || data.records.length > MAX_RECORDS || new Set(data.records.map((r) => r?.requestKey)).size !== data.records.length || data.records.some((r) => !r || typeof r.requestKey !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(r.requestKey) || typeof r.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(r.fingerprint) || typeof r.workerId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(r.workerId) || !BOT_IDS.includes(r.botId) || typeof r.appId !== "string" || !/^\d{4,30}$/.test(r.appId) || typeof r.sandbox !== "boolean" || typeof r.groupId !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(r.groupId) || !Number.isFinite(r.createdAt) || !["sending", "sent", "failed", "uncertain"].includes(r.state) || r.state === "sent" && (typeof r.messageId !== "string" || !r.messageId) || r.state === "failed" && (typeof r.code !== "string" || !r.code) || r.catalogKey !== void 0 && (typeof r.catalogKey !== "string" || r.catalogKey.length > 65536) || r.mediaCount !== void 0 && (!Number.isSafeInteger(r.mediaCount) || r.mediaCount < 0 || r.mediaCount > 4) || r.messageIds !== void 0 && (!Array.isArray(r.messageIds) || r.messageIds.length > MAX_SENT_ITEMS || r.messageIds.some((id) => typeof id !== "string" || !id || id.length > 512)) || r.sentItems !== void 0 && (!Array.isArray(r.sentItems) || r.sentItems.length > MAX_SENT_ITEMS || r.sentItems.some((item) => !item || !["text", "image", "file"].includes(item.kind) || typeof item.messageId !== "string" || !item.messageId || item.messageId.length > 512)))) throw fault2("PROACTIVE_STATE_INVALID", "\u4E3B\u52A8\u6D88\u606F\u8BB0\u5F55\u635F\u574F\uFF0C\u8BF7\u4FDD\u7559\u63D2\u4EF6\u6570\u636E\u5E76\u8054\u7CFB\u4F5C\u8005\u3002");
       this.records = data.records.filter((r) => r.createdAt > this.now() - RETENTION_MS);
       for (const record of this.records) if (record.state === "sending") {
         record.state = "uncertain";
@@ -739,9 +947,18 @@
       }
       await this.save();
     }
+    async prune() {
+      const before = this.records.length;
+      this.records = this.records.filter((r) => r.createdAt > this.now() - RETENTION_MS);
+      if (this.records.length !== before) await this.save().catch(() => {
+      });
+    }
     validate(args, sessionId) {
-      if (!BOT_IDS.includes(args.bot_id) || typeof args.group_openid !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(args.group_openid) || typeof args.text !== "string" || !args.text.trim() || args.text.length > 1800 || typeof args.request_key !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(args.request_key)) throw fault("INVALID_GROUP_MESSAGE", "\u8BF7\u6307\u5B9A\u673A\u5668\u4EBA\u3001\u6709\u6548\u7684 group_openid\u30011\u20131800 \u5B57\u7B26\u7684\u6587\u5B57\u548C 1\u201380 \u4F4D\u8BF7\u6C42\u7F16\u53F7\u3002");
-      if (!this.allowsSession(sessionId)) throw fault("PROACTIVE_FORBIDDEN", "\u4E3B\u52A8\u6D88\u606F\u987B\u7531\u4E3B\u4EBA\u5728 Cindy \u4EFB\u52A1\u4E2D\u53D1\u8D77\uFF1B\u7FA4\u5185\u95EE\u7B54\u4EFB\u52A1\u53EA\u80FD\u4F7F\u7528 reply_to_qq \u56DE\u590D\u539F\u95EE\u9898\u3002");
+      if (!BOT_IDS.includes(args.bot_id) || typeof args.group_openid !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(args.group_openid) || args.text !== void 0 && typeof args.text !== "string" || typeof args.text === "string" && args.text.length > 1800 || typeof args.request_key !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(args.request_key)) throw fault2("INVALID_GROUP_MESSAGE", "\u8BF7\u6307\u5B9A\u673A\u5668\u4EBA\u3001\u6709\u6548\u7684 group_openid\u3001\u6700\u591A 1800 \u5B57\u7B26\u7684\u6587\u5B57\u548C 1\u201380 \u4F4D\u8BF7\u6C42\u7F16\u53F7\u3002");
+      const catalog = outboundCatalog(args);
+      if (!(args.text ?? "").trim() && !catalog.count) throw fault2("INVALID_GROUP_MESSAGE", "\u8BF7\u63D0\u4F9B\u6587\u5B57\uFF0C\u6216\u901A\u8FC7 attachments \u4EA4\u63A5\u81F3\u5C11\u4E00\u4E2A\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+      if (!this.allowsSession(sessionId)) throw fault2("PROACTIVE_FORBIDDEN", "\u4E3B\u52A8\u6D88\u606F\u987B\u7531\u4E3B\u4EBA\u5728 Cindy \u4EFB\u52A1\u4E2D\u53D1\u8D77\uFF1B\u7FA4\u5185\u95EE\u7B54\u4EFB\u52A1\u53EA\u80FD\u4F7F\u7528 reply_to_qq \u56DE\u590D\u539F\u95EE\u9898\u3002");
+      return catalog;
     }
     receipt(record) {
       return {
@@ -752,32 +969,83 @@
         group_openid: record.groupId,
         request_key: record.requestKey,
         message_id: record.messageId,
+        ...record.mediaCount ? { media_count: record.mediaCount } : {},
+        ...Array.isArray(record.messageIds) && record.messageIds.length > 1 ? { message_ids: record.messageIds } : {},
+        ...Array.isArray(record.sentItems) && record.sentItems.length ? { sent_items: record.sentItems.map((item) => ({ kind: item.kind, message_id: item.messageId })) } : {},
         ...record.timestamp ? { timestamp: record.timestamp } : {}
       };
     }
+    async cleanupHandoff(catalog) {
+      if (typeof this.host.cleanupHandoff !== "function" || !catalog?.handoffs?.length) return;
+      try {
+        await this.host.cleanupHandoff(catalog.handoffs.map((file) => file.ref));
+      } catch {
+      }
+    }
     async send(args, sessionId, callId) {
-      this.validate(args, sessionId);
+      const catalog = this.validate(args, sessionId);
+      const text = (args.text ?? "").trim();
       const prepare = this.preparing.then(async () => {
         const context2 = this.host.context(args.bot_id);
-        if (!context2) throw fault("BOT_CONFIG_INVALID", "\u6240\u9009\u673A\u5668\u4EBA\u6CA1\u6709\u914D\u7F6E\u3002");
-        const payload = JSON.stringify([args.bot_id, context2.appId, context2.sandbox, args.group_openid, args.text]);
-        const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
-        const fingerprint = [...new Uint8Array(bytes)].map((n) => n.toString(16).padStart(2, "0")).join("");
+        if (!context2) throw fault2("BOT_CONFIG_INVALID", "\u6240\u9009\u673A\u5668\u4EBA\u6CA1\u6709\u914D\u7F6E\u3002");
+        const catalogKey = JSON.stringify([
+          args.bot_id,
+          context2.appId,
+          context2.sandbox,
+          args.group_openid,
+          await digestText(args.text ?? ""),
+          await digestText(JSON.stringify(catalog.identity))
+        ]);
         this.records = this.records.filter((r) => r.createdAt > this.now() - RETENTION_MS);
         const old = this.records.find((r) => r.requestKey === args.request_key);
         if (old) {
-          if (old.fingerprint !== fingerprint) throw fault("GROUP_MESSAGE_CONFLICT", "\u540C\u4E00\u8BF7\u6C42\u7F16\u53F7\u5DF2\u7528\u4E8E\u4E0D\u540C\u7684\u673A\u5668\u4EBA\u3001\u7FA4\u6216\u5185\u5BB9\uFF0C\u8BF7\u68C0\u67E5\u539F\u53D1\u9001\u8BB0\u5F55\u3002");
+          const matches = old.catalogKey !== void 0 ? old.catalogKey === catalogKey : !catalog.count && old.fingerprint === await digestText(JSON.stringify([args.bot_id, context2.appId, context2.sandbox, args.group_openid, args.text]));
+          if (!matches) throw fault2("GROUP_MESSAGE_CONFLICT", "\u540C\u4E00\u8BF7\u6C42\u7F16\u53F7\u5DF2\u7528\u4E8E\u4E0D\u540C\u7684\u673A\u5668\u4EBA\u3001\u7FA4\u6216\u5185\u5BB9\uFF0C\u8BF7\u68C0\u67E5\u539F\u53D1\u9001\u8BB0\u5F55\u3002");
           if (old.state === "sent") return { receipt: this.receipt(old) };
-          if (old.state === "failed") throw fault(old.code, sendErrorMessage(old.code));
-          throw fault("QQ_SEND_UNCERTAIN", sendErrorMessage("QQ_SEND_UNCERTAIN"));
+          if (old.state === "failed") throw fault2(old.code, sendErrorMessage(old.code));
+          throw fault2("QQ_SEND_UNCERTAIN", sendErrorMessage("QQ_SEND_UNCERTAIN"));
         }
-        if (!context2.enabled || context2.connection !== "connected") throw fault("QQ_NOT_CONNECTED", "\u6240\u9009\u673A\u5668\u4EBA\u5C1A\u672A\u8FDE\u63A5\u6216\u5DF2\u6682\u505C\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u6062\u590D\u8FDE\u63A5\u3002");
-        if (!this.host.current(context2)) throw fault("CONFIG_CHANGED", "\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u8BF7\u68C0\u67E5\u76EE\u6807\u540E\u91CD\u65B0\u8C03\u7528\u3002");
-        if (this.records.length >= MAX_RECORDS) throw fault("PROACTIVE_OUTBOX_FULL", "\u4E3B\u52A8\u6D88\u606F\u8BB0\u5F55\u5DF2\u6EE1\uFF0C\u8BF7\u7B49\u5F85\u4E03\u5929\u8BB0\u5F55\u8FC7\u671F\u540E\u518D\u53D1\u9001\u3002");
+        if (!context2.enabled || context2.connection !== "connected") throw fault2("QQ_NOT_CONNECTED", "\u6240\u9009\u673A\u5668\u4EBA\u5C1A\u672A\u8FDE\u63A5\u6216\u5DF2\u6682\u505C\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u6062\u590D\u8FDE\u63A5\u3002");
+        if (!this.host.current(context2)) throw fault2("CONFIG_CHANGED", "\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u8BF7\u68C0\u67E5\u76EE\u6807\u540E\u91CD\u65B0\u8C03\u7528\u3002");
+        if (this.records.length >= MAX_RECORDS) throw fault2("PROACTIVE_OUTBOX_FULL", "\u4E3B\u52A8\u6D88\u606F\u8BB0\u5F55\u5DF2\u6EE1\uFF0C\u8BF7\u7B49\u5F85\u4E03\u5929\u8BB0\u5F55\u8FC7\u671F\u540E\u518D\u53D1\u9001\u3002");
+        const policy = this.host.groupPolicy?.(args.bot_id, args.group_openid) ?? { allowImages: false, allowFiles: false };
+        if (catalog.count) {
+          const denied = catalog.handoffs.length && !policy.allowFiles ? "GROUP_FILE_SEND_DISABLED" : catalog.media.length && !policy.allowImages && !policy.allowFiles ? "GROUP_IMAGE_SEND_DISABLED" : "";
+          if (denied) {
+            await this.cleanupHandoff(catalog);
+            throw fault2(denied, mediaErrorMessage(denied));
+          }
+        }
+        const workerId = crypto.randomUUID();
+        let prepared2 = [];
+        if (catalog.count) {
+          let result;
+          try {
+            result = await this.host.prepare({
+              botId: args.bot_id,
+              appId: context2.appId,
+              sandbox: context2.sandbox,
+              epoch: context2.epoch,
+              groupId: args.group_openid,
+              requestId: workerId,
+              allowImages: policy.allowImages,
+              allowFiles: policy.allowFiles,
+              attachments: catalog.media,
+              cindy_handoff_files: catalog.handoffs
+            }, callId);
+          } catch (error2) {
+            await this.cleanupHandoff(catalog);
+            throw error2;
+          }
+          prepared2 = preparedItems(result?.items, catalog.count);
+        }
+        const fingerprint = await digestText(JSON.stringify(prepared2.length ? [args.bot_id, context2.appId, context2.sandbox, args.group_openid, text, prepared2.map((item) => [item.kind, item.sha256, item.fileName])] : [args.bot_id, context2.appId, context2.sandbox, args.group_openid, args.text]));
         const record2 = {
           requestKey: args.request_key,
-          workerId: crypto.randomUUID(),
+          workerId,
           fingerprint,
+          catalogKey,
+          mediaCount: prepared2.length,
           botId: args.bot_id,
           appId: context2.appId,
           sandbox: context2.sandbox,
@@ -791,38 +1059,42 @@
         } catch {
           record2.state = "failed";
           record2.code = "PROACTIVE_STATE_WRITE_FAILED";
-          throw fault(record2.code, sendErrorMessage(record2.code));
+          await this.cleanupHandoff(catalog);
+          throw fault2(record2.code, sendErrorMessage(record2.code));
         }
-        return { record: record2, context: context2 };
+        return { record: record2, context: context2, prepared: prepared2 };
       });
       this.preparing = prepare.then(() => {
       }, () => {
       });
       const prepared = await prepare;
       if (prepared.receipt) return prepared.receipt;
-      const { record, context } = prepared;
+      const { record, context, prepared: media } = prepared;
       try {
-        if (!this.host.current(context)) throw fault("CONFIG_CHANGED", "\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u6D88\u606F\u672A\u53D1\u9001\u3002");
+        if (!this.host.current(context)) throw fault2("CONFIG_CHANGED", "\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u6D88\u606F\u672A\u53D1\u9001\u3002");
         const result = await this.host.send({
           botId: record.botId,
           appId: record.appId,
           epoch: context.epoch,
           groupId: record.groupId,
           requestId: record.workerId,
-          text: args.text
+          text,
+          media
         }, callId);
-        if (!this.host.current(context) || result?.sent !== true || typeof result.messageId !== "string" || !result.messageId) throw fault("QQ_SEND_UNCERTAIN", sendErrorMessage("QQ_SEND_UNCERTAIN"));
+        if (!this.host.current(context) || result?.sent !== true || typeof result.messageId !== "string" || !result.messageId) throw fault2("QQ_SEND_UNCERTAIN", sendErrorMessage("QQ_SEND_UNCERTAIN"));
         record.messageId = result.messageId;
+        if (Array.isArray(result.messageIds) && result.messageIds.length > 1) record.messageIds = result.messageIds;
+        if (Array.isArray(result.sentItems) && result.sentItems.length) record.sentItems = result.sentItems.map((item) => ({ kind: item.kind, messageId: item.messageId }));
         if (typeof result.timestamp === "string") record.timestamp = result.timestamp;
         record.state = "sent";
       } catch (error2) {
         const code = error2.code || "QQ_SEND_UNCERTAIN";
-        const rejected = /^(QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(code) || ["CONFIG_CHANGED", "QQ_NOT_CONNECTED", "PERMISSION_DENIED"].includes(code);
+        const rejected = /^(QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(code) || ["CONFIG_CHANGED", "QQ_NOT_CONNECTED", "PERMISSION_DENIED", "BOT_CONFIG_INVALID", "INVALID_GROUP_MESSAGE", ...MEDIA_FAILURES, "QQ_UPLOAD_FAILED", "QQ_UPLOAD_DAILY_LIMIT"].includes(code);
         record.state = rejected ? "failed" : "uncertain";
         record.code = rejected ? code : "QQ_SEND_UNCERTAIN";
         await this.save().catch(() => {
         });
-        throw fault(record.code, rejected && !/^QQ_(API|HTTP)_/.test(code) ? error2.message : sendErrorMessage(record.code));
+        throw fault2(record.code, rejected && !/^QQ_(API|HTTP)_/.test(code) ? error2.message : sendErrorMessage(record.code));
       }
       try {
         await this.save();
@@ -901,7 +1173,7 @@
     const result = await cindy.send({ type: "tasks-request", kind: "get", taskId });
     if (result?.ok === true) return result.data;
     const code = result?.ok === false && typeof result.error?.code === "string" ? result.error.code : "SOURCE_UNCERTAIN";
-    throw fault(code, result?.error?.message || "\u5BBF\u4E3B\u4EFB\u52A1\u6765\u6E90\u67E5\u8BE2\u672A\u786E\u8BA4\u3002");
+    throw fault2(code, result?.error?.message || "\u5BBF\u4E3B\u4EFB\u52A1\u6765\u6E90\u67E5\u8BE2\u672A\u786E\u8BA4\u3002");
   }
 
   // src/main.mjs
@@ -910,12 +1182,12 @@
     const result = await cindy.fs({ op: "read", root: "data", path });
     if (!result.ok) {
       if (new RegExp("not found|\u4E0D\u5B58\u5728|ENOENT", "i").test(result.message || "") || ["NOT_FOUND", "FILE_NOT_FOUND", "ENOENT"].includes(result.errorCode)) return null;
-      throw fault("STATE_READ_FAILED", "\u65E0\u6CD5\u8BFB\u53D6\u63D2\u4EF6\u6570\u636E\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u5E76\u68C0\u67E5\u63D2\u4EF6\u72B6\u6001\u3002");
+      throw fault2("STATE_READ_FAILED", "\u65E0\u6CD5\u8BFB\u53D6\u63D2\u4EF6\u6570\u636E\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u5E76\u68C0\u67E5\u63D2\u4EF6\u72B6\u6001\u3002");
     }
     try {
       return JSON.parse(result.content);
     } catch {
-      throw fault("STATE_INVALID", "\u63D2\u4EF6\u6570\u636E\u635F\u574F\uFF0C\u8BF7\u4FDD\u7559\u539F\u6570\u636E\u5E76\u8054\u7CFB\u4F5C\u8005\u3002");
+      throw fault2("STATE_INVALID", "\u63D2\u4EF6\u6570\u636E\u635F\u574F\uFF0C\u8BF7\u4FDD\u7559\u539F\u6570\u636E\u5E76\u8054\u7CFB\u4F5C\u8005\u3002");
     }
   }
   var imageSupport = async () => {
@@ -925,7 +1197,7 @@
   };
   var defaultSupport = async () => {
     const caps = await cindy.tasks?.capabilities?.();
-    if (!["get", "send"].every((op) => caps?.operations?.includes(op) && typeof cindy.tasks?.[op] === "function") || !["list", "resolve", "send", "get"].every((op) => typeof cindy.targets?.[op] === "function")) throw fault("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u9879\u76EE\u6295\u9012\u6216\u72EC\u7ACB\u4EFB\u52A1\u7EED\u804A\u80FD\u529B\u3002");
+    if (!["get", "send"].every((op) => caps?.operations?.includes(op) && typeof cindy.tasks?.[op] === "function") || !["list", "resolve", "send", "get"].every((op) => typeof cindy.targets?.[op] === "function")) throw fault2("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u9879\u76EE\u6295\u9012\u6216\u72EC\u7ACB\u4EFB\u52A1\u7EED\u804A\u80FD\u529B\u3002");
   };
   async function sendQuestion(params, assertCurrent) {
     assertCurrent();
@@ -945,7 +1217,7 @@
     }
     if (task) {
       const caps = await cindy.tasks.capabilities();
-      if (!caps.operations?.includes("setModel") || typeof cindy.tasks.setModel !== "function") throw Object.assign(fault("HOST_UNSUPPORTED", "\u5BBF\u4E3B\u7F3A\u5C11\u7FA4\u6A21\u578B\u540C\u6B65\u80FD\u529B\u3002"), { beforeSend: true });
+      if (!caps.operations?.includes("setModel") || typeof cindy.tasks.setModel !== "function") throw Object.assign(fault2("HOST_UNSUPPORTED", "\u5BBF\u4E3B\u7F3A\u5C11\u7FA4\u6A21\u578B\u540C\u6B65\u80FD\u529B\u3002"), { beforeSend: true });
       try {
         const selected = await cindy.tasks.setModel({ taskId: task.taskId, expectedRevision: task.revision, route: params.route });
         task = selected.task;
@@ -954,13 +1226,13 @@
         error2.beforeSend = true;
         throw error2;
       }
-      if (!task || task.taskId !== params.taskId) throw Object.assign(fault("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u56DE\u6267\u4E0D\u5339\u914D\u3002"), { beforeSend: true });
+      if (!task || task.taskId !== params.taskId) throw Object.assign(fault2("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u56DE\u6267\u4E0D\u5339\u914D\u3002"), { beforeSend: true });
       const run = await cindy.tasks.send({ taskId: task.taskId, expectedRevision: task.revision, requestKey: params.requestKey, text: params.text, ...params.attachments ? { attachments: params.attachments } : {} });
-      if (!run?.runId) throw fault("DELIVERY_UNCERTAIN", "\u4EFB\u52A1\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
+      if (!run?.runId) throw fault2("DELIVERY_UNCERTAIN", "\u4EFB\u52A1\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
       return { accepted: true, taskId: task.taskId, runId: run.runId };
     }
     const receipt = await cindy.targets.send({ target: { kind: "project", id: params.projectId }, requestKey: params.requestKey, text: params.text, title: "QQ \u6210\u5458\u8FDE\u7EED\u4F1A\u8BDD", route: params.route, delivery: "queue", ...params.attachments ? { attachments: params.attachments } : {} });
-    if (!receipt?.accepted || !receipt.taskId) throw fault("DELIVERY_UNCERTAIN", "\u9879\u76EE\u6295\u9012\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
+    if (!receipt?.accepted || !receipt.taskId) throw fault2("DELIVERY_UNCERTAIN", "\u9879\u76EE\u6295\u9012\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
     await recordSource(receipt.taskId);
     assertCurrent();
     return receipt;
@@ -972,11 +1244,11 @@
       const value = await cindy.fs({ op: "read", root: "data", path });
       if (value.ok) return value.content;
       if (["NOT_FOUND", "FILE_NOT_FOUND", "ENOENT"].includes(value.errorCode) || /not found|不存在|ENOENT/i.test(value.message || "")) return null;
-      throw fault("STATE_READ_FAILED", "\u72B6\u6001\u8BFB\u53D6\u5931\u8D25\uFF0C\u672A\u91CD\u653E\u3002");
+      throw fault2("STATE_READ_FAILED", "\u72B6\u6001\u8BFB\u53D6\u5931\u8D25\uFF0C\u672A\u91CD\u653E\u3002");
     },
     write: async (path, content) => {
       const value = await cindy.fs({ op: "write", root: "data", path, content });
-      if (!value.ok) throw fault("STATE_WRITE_FAILED", "\u72B6\u6001\u4FDD\u5B58\u5931\u8D25\uFF0C\u672A\u53D1\u9001\u3002");
+      if (!value.ok) throw fault2("STATE_WRITE_FAILED", "\u72B6\u6001\u4FDD\u5B58\u5931\u8D25\uFF0C\u672A\u53D1\u9001\u3002");
     }
   };
   var stores = new Map(["bot1", "bot2", "bot3", "bot4"].map((id) => [id, new StateStore(rawIO, "member-state-" + id, () => readState(id === "bot1" ? "bridge-state.json" : "bridge-state-" + id + ".json"))]));
@@ -984,10 +1256,10 @@
   var sourcesReady = false;
   var sourceWrite = Promise.resolve();
   async function recordSource(id) {
-    if (typeof id !== "string" || !id || id.length > 160) throw fault("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u8EAB\u4EFD\u65E0\u6548\u3002");
+    if (typeof id !== "string" || !id || id.length > 160) throw fault2("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u8EAB\u4EFD\u65E0\u6548\u3002");
     migratedQQSessions.add(id);
     const run = sourceWrite.then(() => {
-      if (migratedQQSessions.size > 1e4) throw fault("SOURCE_CAPACITY_FULL", "\u6765\u6E90\u8BB0\u5F55\u5DF2\u6EE1\uFF0C\u672A\u53D1\u9001\u3002");
+      if (migratedQQSessions.size > 1e4) throw fault2("SOURCE_CAPACITY_FULL", "\u6765\u6E90\u8BB0\u5F55\u5DF2\u6EE1\uFF0C\u672A\u53D1\u9001\u3002");
       return sourceStore.write({ schema: 1, sessionIds: [...migratedQQSessions] });
     });
     sourceWrite = run.catch(() => {
@@ -995,12 +1267,12 @@
     await run;
   }
   async function ownerSession(id) {
-    if (!sourcesReady || typeof id !== "string" || !id) throw fault("PROACTIVE_FORBIDDEN", "\u6765\u6E90\u672A\u6838\u5B9E\uFF0C\u4E3B\u52A8\u53D1\u9001\u4E0D\u53EF\u7528\u3002");
+    if (!sourcesReady || typeof id !== "string" || !id) throw fault2("PROACTIVE_FORBIDDEN", "\u6765\u6E90\u672A\u6838\u5B9E\uFF0C\u4E3B\u52A8\u53D1\u9001\u4E0D\u53EF\u7528\u3002");
     if (migratedQQSessions.has(id) || [...controller.controllers.values()].some((b) => b.jobs.some((j) => j.taskId === id) || b.histories.some((h) => h.taskId === id))) return false;
     try {
       const task = await getHostTask(id);
       if (task?.taskId === id) return false;
-      throw fault("SOURCE_UNCERTAIN", "\u4EFB\u52A1\u6765\u6E90\u4E0D\u660E\u786E\u3002");
+      throw fault2("SOURCE_UNCERTAIN", "\u4EFB\u52A1\u6765\u6E90\u4E0D\u660E\u786E\u3002");
     } catch (error2) {
       if (error2.code === "TASK_NOT_FOUND") return true;
       throw error2;
@@ -1016,19 +1288,34 @@
     imageSupport,
     getRun: async (runId) => {
       const caps = await cindy.tasks.capabilities();
-      if (!caps.operations?.includes("getRun") || typeof cindy.tasks.getRun !== "function") throw fault("HOST_UNSUPPORTED", "\u7F3A\u5C11\u539F\u751F\u8FD0\u884C\u72B6\u6001\u8BFB\u53D6\u80FD\u529B\u3002");
+      if (!caps.operations?.includes("getRun") || typeof cindy.tasks.getRun !== "function") throw fault2("HOST_UNSUPPORTED", "\u7F3A\u5C11\u539F\u751F\u8FD0\u884C\u72B6\u6001\u8BFB\u53D6\u80FD\u529B\u3002");
       return cindy.tasks.getRun({ runId });
     },
     images: (job, epoch) => collectImages(controller.controllers.get(id).host.node, job, epoch),
+    prepareMedia: async (params) => {
+      const result = await cindy.node.request({ method: "qq/prepare-media", params: { ...params, botId: id }, timeoutMs: 12e4, maxTotalMs: 3e5 });
+      if (!result.ok) {
+        const code = mediaErrorCode(result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : result.message);
+        throw fault2(code, mediaErrorMessage(code));
+      }
+      return result.result;
+    },
+    cleanupHandoff: async (refs) => {
+      if (!Array.isArray(refs) || !refs.length) return;
+      try {
+        await cindy.node.request({ method: "qq/cleanup-handoff", params: { refs }, timeoutMs: 3e4 });
+      } catch {
+      }
+    },
     node: async (method, params) => {
       if (method.startsWith("qq/connect")) {
         const secrets = await (await fetch("/secrets")).json();
-        if (!secrets.some((s) => s.key === secretKey(id) && s.saved)) throw fault("QQ_SECRET_REQUIRED", "\u8BF7\u4FDD\u5B58\u6B64\u673A\u5668\u4EBA\u7684AppSecret\u3002");
+        if (!secrets.some((s) => s.key === secretKey(id) && s.saved)) throw fault2("QQ_SECRET_REQUIRED", "\u8BF7\u4FDD\u5B58\u6B64\u673A\u5668\u4EBA\u7684AppSecret\u3002");
       }
       const result = await cindy.node.request({ method, params, timeoutMs: method === "qq/reply" || method === "qq/final-active" ? 4e4 : 3e4 });
       if (!result.ok) {
-        const code = result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : /^(QQ_[A-Z_]+|IMAGE_[A-Z_]+|INVALID_REPLY|REPLY_CONFLICT|FINAL_CONFLICT|FINAL_STATE_REQUIRED|FINAL_INBOX_FULL)$/.test(result.message || "") ? result.message : "QQ_SEND_UNCERTAIN";
-        throw fault(code, "QQ\u64CD\u4F5C\u672A\u786E\u8BA4\uFF0C\u672A\u91CD\u53D1\u3002");
+        const code = result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : /^(QQ_[A-Z_]+|IMAGE_[A-Z_]+|(?:MEDIA|HANDOFF|STORAGE)_[A-Z_]+|GROUP_(?:IMAGE|FILE)_SEND_DISABLED|INVALID_MEDIA|INVALID_REPLY|REPLY_CONFLICT|FINAL_CONFLICT|FINAL_STATE_REQUIRED|FINAL_INBOX_FULL)$/.test(result.message || "") ? result.message : "QQ_SEND_UNCERTAIN";
+        throw fault2(code, "QQ\u64CD\u4F5C\u672A\u786E\u8BA4\uFF0C\u672A\u91CD\u53D1\u3002");
       }
       if (method.startsWith("qq/connect")) connectionScopes.set(id, { appId: params.appId, sandbox: params.sandbox === true, epoch: params.epoch });
       else if (method === "qq/disconnect") connectionScopes.delete(id);
@@ -1039,7 +1326,7 @@
     read: () => readState("proactive-state.json"),
     write: async (state) => {
       const result = await cindy.fs({ op: "write", root: "data", path: "proactive-state.json", content: JSON.stringify(state) });
-      if (!result.ok) throw fault("PROACTIVE_STATE_WRITE_FAILED", "\u65E0\u6CD5\u4FDD\u5B58\u4E3B\u52A8\u6D88\u606F\u72B6\u6001\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u6570\u636E\u3002");
+      if (!result.ok) throw fault2("PROACTIVE_STATE_WRITE_FAILED", "\u65E0\u6CD5\u4FDD\u5B58\u4E3B\u52A8\u6D88\u606F\u72B6\u6001\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u6570\u636E\u3002");
     },
     isQQSession: (sessionId) => !sourcesReady || migratedQQSessions.has(sessionId) || [...controller.controllers.values()].some((b) => b.jobs.some((j) => j.taskId === sessionId) || b.histories.some((h) => h.taskId === sessionId)),
     context: (id) => {
@@ -1050,11 +1337,32 @@
       const b = controller.controllers.get(context.botId), cfg = controller.desired.bots.find((b2) => b2.id === context.botId), connected = connectionScopes.get(context.botId);
       return !!b && !!cfg?.enabled && cfg.appId === context.appId && cfg.sandbox === context.sandbox && b.cfg.enabled && b.connection === "connected" && b.runtimeGeneration === context.generation && b.connectionEpoch === context.epoch && connected?.appId === context.appId && connected.sandbox === context.sandbox && connected.epoch === context.epoch;
     },
+    // Missing or legacy group rows keep both outbound switches closed.
+    groupPolicy: (botId, groupId) => {
+      const bot = controller.config.bots.find((b) => b.id === botId);
+      const group = bot?.groups?.find((g) => g.groupOpenid === groupId);
+      return { allowImages: group?.allowSendImages === true, allowFiles: group?.allowSendFiles === true };
+    },
+    prepare: async (params, callId) => {
+      const result = await cindy.node.request({ method: "qq/prepare-media", params, callId, timeoutMs: 12e4, maxTotalMs: 3e5 });
+      if (!result.ok) {
+        const code = mediaErrorCode(result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : result.message);
+        throw fault2(code, mediaErrorMessage(code));
+      }
+      return result.result;
+    },
+    cleanupHandoff: async (refs) => {
+      if (!Array.isArray(refs) || !refs.length) return;
+      try {
+        await cindy.node.request({ method: "qq/cleanup-handoff", params: { refs }, timeoutMs: 3e4 });
+      } catch {
+      }
+    },
     send: async (params, callId) => {
       const result = await cindy.node.request({ method: "qq/send-group", params, callId, timeoutMs: 3e4 });
       if (!result.ok) {
-        const code = result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : /^(QQ_API_\d{3,10}|QQ_HTTP_4\d\d|QQ_NOT_CONNECTED|QQ_SEND_UNCERTAIN|INVALID_GROUP_MESSAGE|GROUP_MESSAGE_CONFLICT)$/.test(result.message || "") ? result.message : "QQ_SEND_UNCERTAIN";
-        throw fault(code, sendErrorMessage(code));
+        const code = result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : /^(QQ_API_\d{3,10}|QQ_HTTP_4\d\d|QQ_UPLOAD_[A-Z_]+|QQ_NOT_CONNECTED|QQ_SEND_UNCERTAIN|BOT_CONFIG_INVALID|INVALID_GROUP_MESSAGE|INVALID_MEDIA|GROUP_(?:IMAGE|FILE)_SEND_DISABLED|GROUP_MESSAGE_CONFLICT)$/.test(result.message || "") ? result.message : "QQ_SEND_UNCERTAIN";
+        throw fault2(code, sendErrorMessage(code));
       }
       return result.result;
     }
@@ -1062,6 +1370,17 @@
   var bootError = null;
   var checkedAt = null;
   var proactiveError = null;
+  var lastHandoffSweepAt = 0;
+  var HANDOFF_SWEEP_MS = 15 * 60 * 1e3;
+  async function sweepHandoffs(force = false) {
+    const now = Date.now();
+    if (!force && now - lastHandoffSweepAt < HANDOFF_SWEEP_MS) return;
+    lastHandoffSweepAt = now;
+    try {
+      await cindy.node.request({ method: "qq/sweep-handoff", params: {}, timeoutMs: 3e4 });
+    } catch {
+    }
+  }
   var snapshot = () => ({ ...controller.snapshot(), bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError });
   function failBoot(error2, message) {
     bootError = { code: error2.code || "BOOT_FAILED", message };
@@ -1070,29 +1389,29 @@
     channel.postMessage({ type: "snapshot", snapshot: snapshot() });
   }
   var ready = (async () => {
-    if (typeof cindy.targets?.send !== "function") throw fault("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u9879\u76EE\u6295\u9012\u63A5\u53E3\u3002");
+    if (typeof cindy.targets?.send !== "function") throw fault2("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u9879\u76EE\u6295\u9012\u63A5\u53E3\u3002");
     const raw = await (await fetch("/kv")).json(), config = fleetConfig(raw);
     if (raw.schema !== 3) {
       if (await rawIO.read("config-legacy-1.5.1.json") === null) await rawIO.write("config-legacy-1.5.1.json", JSON.stringify(raw));
       const saved = await fetch("/kv", { method: "PUT", body: JSON.stringify(config) });
-      if (!saved.ok) throw fault("CONFIG_SAVE_FAILED", "\u65E7\u914D\u7F6E\u8F6C\u6362\u540E\u65E0\u6CD5\u4FDD\u5B58\u3002");
+      if (!saved.ok) throw fault2("CONFIG_SAVE_FAILED", "\u65E7\u914D\u7F6E\u8F6C\u6362\u540E\u65E0\u6CD5\u4FDD\u5B58\u3002");
     }
     const previousSessions = await readState("qq-source-session-compat.json");
     if (previousSessions) {
-      if (previousSessions.schema !== 1 || !Array.isArray(previousSessions.sessionIds) || previousSessions.sessionIds.length > 1e4 || previousSessions.sessionIds.some((id) => typeof id !== "string" || !id || id.length > 160)) throw fault("STATE_INVALID", "\u539F QQ \u4F1A\u8BDD\u6743\u9650\u8BB0\u5F55\u635F\u574F\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u5E76\u8054\u7CFB\u4F5C\u8005\u3002");
+      if (previousSessions.schema !== 1 || !Array.isArray(previousSessions.sessionIds) || previousSessions.sessionIds.length > 1e4 || previousSessions.sessionIds.some((id) => typeof id !== "string" || !id || id.length > 160)) throw fault2("STATE_INVALID", "\u539F QQ \u4F1A\u8BDD\u6743\u9650\u8BB0\u5F55\u635F\u574F\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u5E76\u8054\u7CFB\u4F5C\u8005\u3002");
       for (const id of previousSessions.sessionIds) migratedQQSessions.add(id);
     }
     const prior = await sourceStore.read();
     if (prior) {
-      if (prior.schema !== 1 || !Array.isArray(prior.sessionIds) || prior.sessionIds.length > 1e4 || prior.sessionIds.some((id) => typeof id !== "string" || !id || id.length > 160)) throw fault("STATE_INVALID", "\u7FA4\u8BF7\u6C42\u6765\u6E90\u8BB0\u5F55\u635F\u574F\u3002");
+      if (prior.schema !== 1 || !Array.isArray(prior.sessionIds) || prior.sessionIds.length > 1e4 || prior.sessionIds.some((id) => typeof id !== "string" || !id || id.length > 160)) throw fault2("STATE_INVALID", "\u7FA4\u8BF7\u6C42\u6765\u6E90\u8BB0\u5F55\u635F\u574F\u3002");
       for (const id of prior.sessionIds) migratedQQSessions.add(id);
     }
     for (const id of ["bot1", "bot2", "bot3", "bot4"]) {
       const legacy = await readState(id === "bot1" ? "bridge-state.json" : "bridge-state-" + id + ".json");
       if (legacy) {
-        if (![1, 2, 3].includes(legacy.schema) || !Array.isArray(legacy.jobs) || legacy.histories !== void 0 && !Array.isArray(legacy.histories)) throw fault("STATE_UNSUPPORTED", "\u65E7\u6765\u6E90\u6570\u636E\u4E0D\u517C\u5BB9\uFF0C\u672A\u6E05\u7A7A\u3002");
+        if (![1, 2, 3].includes(legacy.schema) || !Array.isArray(legacy.jobs) || legacy.histories !== void 0 && !Array.isArray(legacy.histories)) throw fault2("STATE_UNSUPPORTED", "\u65E7\u6765\u6E90\u6570\u636E\u4E0D\u517C\u5BB9\uFF0C\u672A\u6E05\u7A7A\u3002");
         for (const item of [...legacy.jobs, ...legacy.histories || []]) if (item.taskId) {
-          if (typeof item.taskId !== "string" || item.taskId.length > 160) throw fault("STATE_INVALID", "\u65E7\u6765\u6E90\u8EAB\u4EFD\u635F\u574F\u3002");
+          if (typeof item.taskId !== "string" || item.taskId.length > 160) throw fault2("STATE_INVALID", "\u65E7\u6765\u6E90\u8EAB\u4EFD\u635F\u574F\u3002");
           migratedQQSessions.add(item.taskId);
         }
       }
@@ -1120,6 +1439,13 @@
         await controller.tick();
       } catch (error2) {
         failBoot(error2, "\u72B6\u6001\u4FDD\u5B58\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u53D1\u9001\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u6570\u636E\u3002");
+      }
+      if (!bootError) {
+        try {
+          await sweepHandoffs();
+          if (!proactiveError) await proactive.prune();
+        } catch {
+        }
       }
     }
   }, 15e3);
@@ -1160,6 +1486,13 @@
           await controller.status({ botId: cfg.id, state: ["PERMISSION_DENIED", "QQ_SECRET_REQUIRED"].includes(error2.code) ? "needs_config" : "error", code: error2.code || "NODE_REQUEST_FAILED", epoch: b.connectionEpoch });
         }
       }
+      await sweepHandoffs(true);
+      if (!proactiveError) {
+        try {
+          await proactive.prune();
+        } catch {
+        }
+      }
       await controller.tick();
     }
     checkedAt = Date.now();
@@ -1189,16 +1522,16 @@
           if (msg.action === "snapshot") data = snapshot();
           else if (msg.action === "self-check") data = await selfCheck();
           else {
-            if (bootError) throw fault(bootError.code, bootError.message);
+            if (bootError) throw fault2(bootError.code, bootError.message);
             if (msg.action === "reload") {
               await controller.configure(await (await fetch("/kv")).json(), msg.botId);
               data = snapshot();
             } else if (msg.action === "pick-model") {
-              if (typeof cindy.pickModel !== "function") throw fault("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u7EDF\u4E00\u6A21\u578B\u9009\u62E9\u5668\uFF0C\u8BF7\u5347\u7EA7\u5BA2\u6237\u7AEF\u3002");
+              if (typeof cindy.pickModel !== "function") throw fault2("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u7EDF\u4E00\u6A21\u578B\u9009\u62E9\u5668\uFF0C\u8BF7\u5347\u7EA7\u5BA2\u6237\u7AEF\u3002");
               data = await cindy.pickModel({ allowRemote: false, ...msg.initial ? { initial: msg.initial } : {}, ...msg.mobilePageId ? { mobilePageId: msg.mobilePageId } : {} });
             } else if (msg.action === "release-waiting") {
               const b = controller.controllers.get(msg.botId);
-              if (!b) throw fault("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
+              if (!b) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
               await b.releaseWaiting(msg.requestId);
               data = snapshot();
             } else if (msg.action === "clear-history") {
@@ -1207,7 +1540,7 @@
             } else if (msg.action === "clear-bot") {
               await controller.clearBot(msg.botId);
               data = snapshot();
-            } else throw fault("INVALID_UI_REQUEST", "\u4E0D\u652F\u6301\u7684\u64CD\u4F5C\u3002");
+            } else throw fault2("INVALID_UI_REQUEST", "\u4E0D\u652F\u6301\u7684\u64CD\u4F5C\u3002");
           }
         }
         return { type: "ui-response", id: msg.id, ok: true, data };
@@ -1269,14 +1602,14 @@
           hostImageAttachments: await imageSupport().catch(() => false),
           ...isOwner ? { hostTaskCapabilities: await (async () => cindy.tasks?.capabilities?.())().catch(() => null) } : {}
         };
-      } else if (bootError) throw fault(bootError.code, bootError.message);
+      } else if (bootError) throw fault2(bootError.code, bootError.message);
       else if (msg.tool === "get_question") result = await controller.question(args.request_id, args.session_context?.session_id);
-      else if (msg.tool === "reply_to_qq") result = await controller.reply(args.request_id, args.text, args.session_context?.session_id);
+      else if (msg.tool === "reply_to_qq") result = await controller.reply(args.request_id, args.text, args.session_context?.session_id, args);
       else if (msg.tool === "send_group_message") {
-        if (proactiveError) throw fault(proactiveError.code, proactiveError.message);
-        if (!await ownerSession(args.session_context?.session_id)) throw fault("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u53EA\u80FD\u56DE\u590D\u539F\u8BF7\u6C42\uFF0C\u4E0D\u80FD\u4E3B\u52A8\u9009\u62E9\u7FA4\u53D1\u9001\u3002");
+        if (proactiveError) throw fault2(proactiveError.code, proactiveError.message);
+        if (!await ownerSession(args.session_context?.session_id)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u53EA\u80FD\u56DE\u590D\u539F\u8BF7\u6C42\uFF0C\u4E0D\u80FD\u4E3B\u52A8\u9009\u62E9\u7FA4\u53D1\u9001\u3002");
         result = await proactive.send(args, args.session_context?.session_id, msg.callId);
-      } else throw fault("UNKNOWN_TOOL", "\u4E0D\u652F\u6301\u7684\u5DE5\u5177\u3002");
+      } else throw fault2("UNKNOWN_TOOL", "\u4E0D\u652F\u6301\u7684\u5DE5\u5177\u3002");
       await cindy.send({ type: "tool-result", callId: msg.callId, ok: true, result });
     } catch (error2) {
       await cindy.send({ type: "tool-result", callId: msg.callId, ok: false, errorCode: error2.code || "QQ_PLUGIN_FAILED", message: error2.message || "\u64CD\u4F5C\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u8BBE\u7F6E\u3002" });

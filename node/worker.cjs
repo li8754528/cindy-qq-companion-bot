@@ -2263,7 +2263,7 @@ var require_websocket = __commonJS({
     var http2 = require("http");
     var net = require("net");
     var tls = require("tls");
-    var { randomBytes, createHash: createHash4 } = require("crypto");
+    var { randomBytes, createHash: createHash5 } = require("crypto");
     var { Duplex, Readable } = require("stream");
     var { URL: URL2 } = require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -2944,7 +2944,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest = createHash4("sha1").update(key + GUID).digest("base64");
+        const digest = createHash5("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -3313,7 +3313,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter = require("events");
     var http2 = require("http");
     var { Duplex } = require("stream");
-    var { createHash: createHash4 } = require("crypto");
+    var { createHash: createHash5 } = require("crypto");
     var extension3 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -3620,7 +3620,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest = createHash4("sha1").update(key + GUID).digest("base64");
+        const digest = createHash5("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -6826,17 +6826,72 @@ var BOT_IDS = ["bot1", "bot2", "bot3", "bot4"];
 var secretKey = (id) => id === "bot1" ? "qq_app_secret" : "qq_app_secret_" + id.slice(3);
 var connectMethod = (id) => id === "bot1" ? "qq/connect" : "qq/connect/" + id.slice(3);
 
+// src/attachments.mjs
+var MAX_OUTBOUND_ITEMS = 4;
+var MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+var MAX_FILE_BYTES = 64 * 1024 * 1024;
+var MAX_FILE_NAME_LENGTH = 120;
+var IMAGE_EXTENSIONS = [".png", ".jpg", ".webp", ".gif"];
+var MEDIA_FILE_EXTENSIONS = [".mp4", ".webm", ".mov", ".mp3", ".wav", ".m4a", ".ogg", ".glb"];
+var MEDIA_HASH_RE = /^[a-f0-9]{64}$/;
+var HANDOFF_REF_RE = /^handoff:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function fault(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+function sanitizeFileName2(value) {
+  if (typeof value !== "string") return "file";
+  const cleaned = value.replace(/[\u0000-\u001f\u007f/\\]/g, "").trim().slice(0, MAX_FILE_NAME_LENGTH);
+  return cleaned || "file";
+}
+function outboundCatalog(raw = {}) {
+  const attachments = raw?.attachments;
+  if (attachments !== void 0 && !Array.isArray(attachments)) throw fault("INVALID_MEDIA", "\u9644\u4EF6\u6E05\u5355\u683C\u5F0F\u4E0D\u6B63\u786E\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+  const handoffInput = raw?.cindy_handoff_files;
+  if (handoffInput !== void 0 && !Array.isArray(handoffInput)) throw fault("INVALID_MEDIA", "\u6587\u4EF6\u4EA4\u63A5\u6E05\u5355\u683C\u5F0F\u4E0D\u6B63\u786E\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+  const media = [];
+  for (const hash of attachments || []) {
+    if (typeof hash !== "string" || !MEDIA_HASH_RE.test(hash)) throw fault("INVALID_MEDIA", "\u56FE\u7247\u6216\u6587\u4EF6\u4EA4\u63A5\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+    media.push(hash);
+  }
+  const handoffs = [];
+  for (const file of handoffInput || []) handoffs.push(normalizeHandoff(file));
+  if (media.length + handoffs.length > MAX_OUTBOUND_ITEMS) throw fault("INVALID_MEDIA", "\u5355\u6B21\u6700\u591A\u53D1\u9001 4 \u4E2A\u56FE\u7247\u6216\u6587\u4EF6\uFF0C\u8BF7\u5206\u6279\u53D1\u9001\u3002");
+  return {
+    media,
+    handoffs,
+    count: media.length + handoffs.length,
+    identity: [...media.map((hash) => ["media", hash]), ...handoffs.map((file) => ["file", file.sha256, file.name])]
+  };
+}
+function normalizeHandoff(file) {
+  if (!file || typeof file !== "object" || typeof file.ref !== "string" || !HANDOFF_REF_RE.test(file.ref)) {
+    throw fault("INVALID_MEDIA", "\u6587\u4EF6\u4EA4\u63A5\u5F15\u7528\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u6587\u4EF6\u3002");
+  }
+  const size = file.size;
+  if (!Number.isSafeInteger(size) || size < 1) throw fault("INVALID_MEDIA", "\u6587\u4EF6\u4EA4\u63A5\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+  if (size > MAX_FILE_BYTES) throw fault("MEDIA_TOO_LARGE", "\u5355\u4E2A\u6587\u4EF6\u4E0D\u80FD\u8D85\u8FC7 64 MiB\u3002");
+  const sha2562 = typeof file.sha256 === "string" ? file.sha256.toLowerCase() : "";
+  if (!MEDIA_HASH_RE.test(sha2562)) throw fault("INVALID_MEDIA", "\u6587\u4EF6\u6821\u9A8C\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+  return {
+    ref: file.ref,
+    name: sanitizeFileName2(file.name),
+    mimeType: typeof file.mimeType === "string" && file.mimeType.length <= 255 ? file.mimeType : "",
+    size,
+    sha256: sha2562
+  };
+}
+
 // src/controller.mjs
 var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
 var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
 var STATES = /* @__PURE__ */ new Set([...DONE, "queued", "sending", "waiting", "replying", "reply_rejected", "proactive_sending"]);
-function fault(code, message) {
+function fault2(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
 // src/images.mjs
 var MAX_IMAGES = 4;
-var MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+var MAX_IMAGE_BYTES2 = 5 * 1024 * 1024;
 var MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 var CDN_HOSTS = /* @__PURE__ */ new Set(["multimedia.nt.qq.com.cn", "gchat.qpic.cn", "c2cpicdw.qpic.cn", "p.qpic.cn", "q.qlogo.cn"]);
 function imageURL(value) {
@@ -6844,20 +6899,20 @@ function imageURL(value) {
   try {
     u = new URL(value);
   } catch {
-    throw fault("IMAGE_URL_REJECTED", "\u56FE\u7247\u5730\u5740\u65E0\u6548\u3002");
+    throw fault2("IMAGE_URL_REJECTED", "\u56FE\u7247\u5730\u5740\u65E0\u6548\u3002");
   }
-  if (u.protocol !== "https:" || u.username || u.password || u.port && u.port !== "443" || !CDN_HOSTS.has(u.hostname)) throw fault("IMAGE_URL_REJECTED", "\u56FE\u7247\u6765\u6E90\u4E0D\u662F\u652F\u6301\u7684 QQ \u56FE\u7247\u670D\u52A1\u3002");
+  if (u.protocol !== "https:" || u.username || u.password || u.port && u.port !== "443" || !CDN_HOSTS.has(u.hostname)) throw fault2("IMAGE_URL_REJECTED", "\u56FE\u7247\u6765\u6E90\u4E0D\u662F\u652F\u6301\u7684 QQ \u56FE\u7247\u670D\u52A1\u3002");
   return u.href;
 }
 function imageMetadata(attachments) {
   if (!Array.isArray(attachments) || !attachments.length) return [];
-  if (attachments.length > MAX_IMAGES) throw fault("IMAGE_COUNT_LIMIT", "\u6BCF\u6761\u6D88\u606F\u6700\u591A\u652F\u6301 4 \u5F20\u56FE\u7247\u3002");
+  if (attachments.length > MAX_IMAGES) throw fault2("IMAGE_COUNT_LIMIT", "\u6BCF\u6761\u6D88\u606F\u6700\u591A\u652F\u6301 4 \u5F20\u56FE\u7247\u3002");
   return attachments.map((a) => {
     const type = typeof a?.content_type === "string" ? a.content_type.toLowerCase().split(";")[0].trim() : "";
-    if (!["image/png", "image/jpeg", "image/webp"].includes(type)) throw fault("IMAGE_FORMAT_UNSUPPORTED", "\u4EC5\u652F\u6301 PNG\u3001JPEG\u3001WebP \u56FE\u7247\uFF0C\u4E0D\u652F\u6301\u5176\u5B83\u9644\u4EF6\u3002");
-    if (typeof a.url !== "string" || a.url.length > 8192) throw fault("IMAGE_URL_REJECTED", "\u56FE\u7247\u5730\u5740\u65E0\u6548\u3002");
+    if (!["image/png", "image/jpeg", "image/webp"].includes(type)) throw fault2("IMAGE_FORMAT_UNSUPPORTED", "\u4EC5\u652F\u6301 PNG\u3001JPEG\u3001WebP \u56FE\u7247\uFF0C\u4E0D\u652F\u6301\u5176\u5B83\u9644\u4EF6\u3002");
+    if (typeof a.url !== "string" || a.url.length > 8192) throw fault2("IMAGE_URL_REJECTED", "\u56FE\u7247\u5730\u5740\u65E0\u6548\u3002");
     const url = imageURL(a.url);
-    if (Number(a.size) > MAX_IMAGE_BYTES) throw fault("IMAGE_TOO_LARGE", "\u5355\u5F20\u56FE\u7247\u4E0D\u80FD\u8D85\u8FC7 5 MiB\u3002");
+    if (Number(a.size) > MAX_IMAGE_BYTES2) throw fault2("IMAGE_TOO_LARGE", "\u5355\u5F20\u56FE\u7247\u4E0D\u80FD\u8D85\u8FC7 5 MiB\u3002");
     return { url };
   });
 }
@@ -6865,10 +6920,10 @@ function extension2(bytes) {
   if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "png";
   if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "jpg";
   if (bytes.length >= 12 && bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP") return "webp";
-  throw fault("IMAGE_FORMAT_UNSUPPORTED", "\u4E0B\u8F7D\u7ED3\u679C\u4E0D\u662F PNG\u3001JPEG \u6216 WebP \u56FE\u7247\u3002");
+  throw fault2("IMAGE_FORMAT_UNSUPPORTED", "\u4E0B\u8F7D\u7ED3\u679C\u4E0D\u662F PNG\u3001JPEG \u6216 WebP \u56FE\u7247\u3002");
 }
 async function downloadImages(metadata, fetcher = globalThis.fetch) {
-  if (!Array.isArray(metadata) || !metadata.length || metadata.length > MAX_IMAGES) throw fault("IMAGE_COUNT_LIMIT", "\u56FE\u7247\u6570\u91CF\u65E0\u6548\u3002");
+  if (!Array.isArray(metadata) || !metadata.length || metadata.length > MAX_IMAGES) throw fault2("IMAGE_COUNT_LIMIT", "\u56FE\u7247\u6570\u91CF\u65E0\u6548\u3002");
   const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 22e3);
   let total = 0;
   try {
@@ -6880,16 +6935,16 @@ async function downloadImages(metadata, fetcher = globalThis.fetch) {
         if (![301, 302, 303, 307, 308].includes(response.status)) break;
         await response.body?.cancel();
         const location = response.headers.get("location");
-        if (!location || redirects === 3) throw fault("IMAGE_DOWNLOAD_FAILED", "\u56FE\u7247\u91CD\u5B9A\u5411\u5931\u8D25\u3002");
+        if (!location || redirects === 3) throw fault2("IMAGE_DOWNLOAD_FAILED", "\u56FE\u7247\u91CD\u5B9A\u5411\u5931\u8D25\u3002");
         url = imageURL(new URL(location, url).href);
       }
       if (!response.ok || !response.body) {
         await response.body?.cancel();
-        throw fault("IMAGE_DOWNLOAD_FAILED", "QQ \u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\u6216\u5730\u5740\u5DF2\u8FC7\u671F\u3002");
+        throw fault2("IMAGE_DOWNLOAD_FAILED", "QQ \u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\u6216\u5730\u5740\u5DF2\u8FC7\u671F\u3002");
       }
-      if (Number(response.headers.get("content-length")) > MAX_IMAGE_BYTES) {
+      if (Number(response.headers.get("content-length")) > MAX_IMAGE_BYTES2) {
         await response.body.cancel();
-        throw fault("IMAGE_TOO_LARGE", "\u5355\u5F20\u56FE\u7247\u4E0D\u80FD\u8D85\u8FC7 5 MiB\u3002");
+        throw fault2("IMAGE_TOO_LARGE", "\u5355\u5F20\u56FE\u7247\u4E0D\u80FD\u8D85\u8FC7 5 MiB\u3002");
       }
       const reader = response.body.getReader(), chunks = [];
       let size = 0;
@@ -6899,9 +6954,9 @@ async function downloadImages(metadata, fetcher = globalThis.fetch) {
           if (done) break;
           size += value.byteLength;
           total += value.byteLength;
-          if (size > MAX_IMAGE_BYTES || total > MAX_TOTAL_BYTES) {
+          if (size > MAX_IMAGE_BYTES2 || total > MAX_TOTAL_BYTES) {
             await reader.cancel();
-            throw fault("IMAGE_TOO_LARGE", "\u56FE\u7247\u8D85\u51FA\u5927\u5C0F\u9650\u5236\u3002");
+            throw fault2("IMAGE_TOO_LARGE", "\u56FE\u7247\u8D85\u51FA\u5927\u5C0F\u9650\u5236\u3002");
           }
           chunks.push(Buffer.from(value));
         }
@@ -6914,7 +6969,7 @@ async function downloadImages(metadata, fetcher = globalThis.fetch) {
     return images;
   } catch (error) {
     if (typeof error.code === "string" && /^IMAGE_[A-Z_]+$/.test(error.code)) throw error;
-    throw fault("IMAGE_DOWNLOAD_FAILED", "QQ \u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF0C\u8BF7\u53D1\u9001\u65B0\u7684\u56FE\u7247\u91CD\u8BD5\u3002");
+    throw fault2("IMAGE_DOWNLOAD_FAILED", "QQ \u56FE\u7247\u4E0B\u8F7D\u5931\u8D25\uFF0C\u8BF7\u53D1\u9001\u65B0\u7684\u56FE\u7247\u91CD\u8BD5\u3002");
   } finally {
     clearTimeout(timer);
   }
@@ -6926,18 +6981,221 @@ function rejectedMessage(error, path2) {
   return error?.name === "ApiError" && error.path === path2 && Number.isInteger(error.httpStatus) && error.httpStatus >= 400 && error.httpStatus < 500 && rejectedCodes.has(error.bizCode) ? { sent: false, outcome: "rejected", code: "QQ_API_" + error.bizCode } : { sent: false, outcome: "uncertain", code: "QQ_SEND_UNCERTAIN" };
 }
 
-// src/qq-client.mjs
+// src/outbound-media.mjs
 var import_node_crypto = require("node:crypto");
+var HANDOFF_MAX_AGE_MS = 60 * 60 * 1e3;
+var CHUNK_BYTES = 64 * 1024;
+var HandoffInFlight = class {
+  constructor() {
+    this.counts = /* @__PURE__ */ new Map();
+  }
+  add(ref) {
+    this.counts.set(ref, (this.counts.get(ref) || 0) + 1);
+  }
+  delete(ref) {
+    const count = this.counts.get(ref);
+    if (count === void 0) return;
+    if (count <= 1) this.counts.delete(ref);
+    else this.counts.set(ref, count - 1);
+  }
+  has(ref) {
+    return this.counts.has(ref);
+  }
+};
+function hostStorage() {
+  const call = globalThis.cindy?.host?.call;
+  return typeof call === "function" ? (payload) => call("cindy_helper", "storage_request", payload) : null;
+}
+var sha256 = (buffer) => (0, import_node_crypto.createHash)("sha256").update(buffer).digest("hex");
+async function storageValue(call, payload) {
+  if (typeof call !== "function") throw fault2("STORAGE_UNSUPPORTED", "\u5F53\u524D Cindy \u5BBF\u4E3B\u4E0D\u652F\u6301\u5B58\u50A8\u8BFB\u53D6\uFF0C\u672A\u53D1\u9001\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+  let result;
+  try {
+    result = await call(payload);
+  } catch {
+    throw fault2("STORAGE_UNSUPPORTED", "\u5BBF\u4E3B\u5B58\u50A8\u901A\u9053\u4E0D\u53EF\u7528\uFF0C\u672A\u53D1\u9001\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+  }
+  const text = Array.isArray(result?.content) ? result.content.find((item) => item && item.type === "text")?.text : void 0;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw fault2("STORAGE_UNSUPPORTED", "\u5BBF\u4E3B\u5B58\u50A8\u901A\u9053\u8FD4\u56DE\u5F02\u5E38\uFF0C\u672A\u53D1\u9001\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+  }
+  if (result.isError === true || value?.ok !== true) {
+    const code = typeof value?.errorCode === "string" ? value.errorCode : "";
+    if (code === "MEDIA_UNAVAILABLE" || code === "HANDOFF_UNAVAILABLE" || code === "INVALID_REQUEST") {
+      throw fault2(
+        code === "INVALID_REQUEST" ? "INVALID_MEDIA" : code,
+        code === "INVALID_REQUEST" ? "\u56FE\u7247\u6216\u6587\u4EF6\u4EA4\u63A5\u4FE1\u606F\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002" : "\u4EA4\u63A5\u7684\u56FE\u7247\u6216\u6587\u4EF6\u5DF2\u4E0D\u53EF\u8BFB\u53D6\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002"
+      );
+    }
+    if (code === "PERMISSION_DENIED") throw fault2("PERMISSION_DENIED", "Cindy \u672A\u6279\u51C6\u6B64\u673A\u5668\u4EBA\u7684\u5B58\u50A8\u8BFB\u53D6\u6743\u9650\uFF0C\u672A\u53D1\u9001\u3002");
+    throw fault2("STORAGE_UNSUPPORTED", "\u5BBF\u4E3B\u5B58\u50A8\u63A5\u53E3\u4E0D\u53EF\u7528\uFF0C\u672A\u53D1\u9001\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+  }
+  return value;
+}
+async function readChunks(call, provider, ref, maxBytes, onChunk) {
+  const chunks = [];
+  let offset = 0, total = null, received = 0;
+  for (let guard = 0; guard <= 4096; guard++) {
+    const value = await storageValue(call, { op: "call", provider, request: { op: "read", ref, offset } });
+    if (total === null) {
+      if (!Number.isSafeInteger(value.size) || value.size < 1) throw fault2("INVALID_MEDIA", "\u56FE\u7247\u6216\u6587\u4EF6\u5185\u5BB9\u4E3A\u7A7A\u6216\u5927\u5C0F\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+      if (value.size > maxBytes) throw fault2("MEDIA_TOO_LARGE", provider === "media" ? "\u56FE\u7247\u6216\u6587\u4EF6\u8D85\u51FA\u5927\u5C0F\u4E0A\u9650\uFF08\u56FE\u7247 20 MiB\u3001\u6587\u4EF6 64 MiB\uFF09\u3002" : "\u6587\u4EF6\u4E0D\u80FD\u8D85\u8FC7 64 MiB\u3002");
+      total = value.size;
+    }
+    if (typeof value.base64 !== "string" || value.base64 && !/^[A-Za-z0-9+/]+={0,2}$/.test(value.base64)) throw fault2("INVALID_MEDIA", "\u56FE\u7247\u6216\u6587\u4EF6\u5206\u5757\u5185\u5BB9\u65E0\u6548\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+    const chunk = Buffer.from(value.base64, "base64");
+    if (chunk.length === 0) throw fault2("INVALID_MEDIA", "\u56FE\u7247\u6216\u6587\u4EF6\u5206\u5757\u5185\u5BB9\u4E3A\u7A7A\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+    if (chunk.length > CHUNK_BYTES) throw fault2("INVALID_MEDIA", "\u56FE\u7247\u6216\u6587\u4EF6\u5206\u5757\u5927\u5C0F\u5F02\u5E38\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+    chunks.push(chunk);
+    received += chunk.length;
+    if (received > total || received > maxBytes) throw fault2("MEDIA_TOO_LARGE", "\u56FE\u7247\u6216\u6587\u4EF6\u8D85\u51FA\u5927\u5C0F\u4E0A\u9650\uFF0C\u672A\u53D1\u9001\u3002");
+    if (typeof onChunk === "function") onChunk();
+    const next = value.nextOffset;
+    if (next === null || next === void 0) break;
+    if (!Number.isSafeInteger(next) || next <= offset || next < offset + chunk.length) throw fault2("INVALID_MEDIA", "\u56FE\u7247\u6216\u6587\u4EF6\u5206\u5757\u987A\u5E8F\u5F02\u5E38\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+    offset = next;
+  }
+  if (received !== total) throw fault2("INVALID_MEDIA", "\u56FE\u7247\u6216\u6587\u4EF6\u8BFB\u53D6\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+  return Buffer.concat(chunks, received);
+}
+async function readMedia(call, hash, onChunk) {
+  for (const kind of ["image", "file"]) {
+    const extensions = kind === "image" ? IMAGE_EXTENSIONS : MEDIA_FILE_EXTENSIONS;
+    const maxBytes = kind === "image" ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
+    for (const extension3 of extensions) {
+      const ref = `cindy-media://blobs/${hash}${extension3}`;
+      let buffer;
+      try {
+        buffer = await readChunks(call, "media", ref, maxBytes, onChunk);
+      } catch (error) {
+        if (error?.code === "MEDIA_UNAVAILABLE") continue;
+        throw error;
+      }
+      const digest = sha256(buffer);
+      if (digest !== hash) throw fault2("INVALID_MEDIA", "\u56FE\u7247\u6216\u6587\u4EF6\u5185\u5BB9\u6821\u9A8C\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+      return { kind, buffer, sha256: digest, fileName: `media-${hash.slice(0, 8)}${extension3}` };
+    }
+  }
+  throw fault2("MEDIA_UNAVAILABLE", "\u4EA4\u63A5\u7684\u56FE\u7247\u6216\u6587\u4EF6\u5DF2\u4E0D\u53EF\u8BFB\u53D6\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+}
+async function readHandoff(call, file, onChunk) {
+  const buffer = await readChunks(call, "handoff", file.ref, MAX_FILE_BYTES, onChunk);
+  const digest = sha256(buffer);
+  if (file.sha256 && digest !== file.sha256) throw fault2("INVALID_MEDIA", "\u4EA4\u63A5\u6587\u4EF6\u5185\u5BB9\u6821\u9A8C\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
+  return { kind: "file", buffer, sha256: digest, fileName: sanitizeFileName2(file.name) };
+}
+function uploadError(error) {
+  if (error?.name === "UploadDailyLimitExceededError") return fault2("QQ_UPLOAD_DAILY_LIMIT", "QQ \u4ECA\u65E5\u4E0A\u4F20\u989D\u5EA6\u5DF2\u7528\u5B8C\uFF0C\u8BF7\u660E\u5929\u518D\u8BD5\u3002");
+  const status = error?.httpStatus;
+  if (Number.isInteger(status) && status >= 400 && status < 500) {
+    const biz = error?.bizCode;
+    const code = Number.isSafeInteger(biz) && biz > 0 && biz < 1e10 ? "QQ_API_" + biz : "QQ_HTTP_" + status;
+    return fault2(code, "QQ \u62D2\u7EDD\u4E0A\u4F20\u6587\u4EF6\uFF08" + code + "\uFF09\uFF0C\u672A\u53D1\u9001\u3002");
+  }
+  return fault2("QQ_UPLOAD_FAILED", "QQ \u4E0A\u4F20\u672A\u5B8C\u6210\uFF0C\u6D88\u606F\u672A\u53D1\u9001\uFF1B\u8BF7\u7A0D\u540E\u91CD\u65B0\u53D1\u9001\u3002");
+}
+async function uploadItem(bot, groupId, item, onProgress) {
+  const fileType = item.kind === "image" ? MediaFileType.IMAGE : MediaFileType.FILE;
+  let result;
+  try {
+    result = await bot.uploadMedia({
+      target: { scope: "group", targetId: groupId },
+      fileType,
+      buffer: item.buffer,
+      fileName: item.fileName,
+      srvSendMsg: false,
+      ...typeof onProgress === "function" ? { onProgress: () => onProgress() } : {}
+    });
+  } catch (error) {
+    throw uploadError(error);
+  }
+  if (!result || typeof result.file_info !== "string" || !result.file_info || result.file_info.length > 4096) throw fault2("QQ_UPLOAD_FAILED", "QQ \u4E0A\u4F20\u56DE\u6267\u65E0\u6548\uFF0C\u672A\u53D1\u9001\u3002");
+  return result.file_info;
+}
+async function prepareOutboundMedia({ bot, groupId, catalog, allowImages, allowFiles, call, notify }) {
+  const entries = [
+    ...catalog.media.map((hash) => ({ type: "media", hash })),
+    ...catalog.handoffs.map((file) => ({ type: "handoff", file }))
+  ];
+  const items = [];
+  for (const [index, entry] of entries.entries()) {
+    notify?.({ stage: "read", index, total: entries.length });
+    let chunks = 0;
+    const onChunk = () => {
+      if (++chunks % 8 === 0) notify?.({ stage: "read", index, total: entries.length });
+    };
+    const source = entry.type === "media" ? await readMedia(call, entry.hash, onChunk) : await readHandoff(call, entry.file, onChunk);
+    if (source.kind === "image" && !allowImages) throw fault2("GROUP_IMAGE_SEND_DISABLED", "\u76EE\u6807\u7FA4\u672A\u5F00\u542F\u56FE\u7247\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u53D1\u9001\u56FE\u7247\u300D\u3002");
+    if (source.kind === "file" && !allowFiles) throw fault2("GROUP_FILE_SEND_DISABLED", "\u76EE\u6807\u7FA4\u672A\u5F00\u542F\u6587\u4EF6/\u6587\u6863\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u53D1\u9001\u6587\u4EF6/\u6587\u6863\u300D\u3002");
+    notify?.({ stage: "upload", index, total: entries.length });
+    const fileInfo = await uploadItem(bot, groupId, source, () => notify?.({ stage: "upload", index, total: entries.length }));
+    items.push({ kind: source.kind, fileInfo, fileName: source.fileName, bytes: source.buffer.length, sha256: source.sha256 });
+    source.buffer = null;
+  }
+  return { items };
+}
+async function deleteHandoffCopies(call, refs) {
+  if (typeof call !== "function" || !Array.isArray(refs)) return 0;
+  const valid = [...new Set(refs.filter((ref) => typeof ref === "string" && HANDOFF_REF_RE.test(ref)))];
+  let cleaned = 0;
+  for (const ref of valid) {
+    try {
+      await storageValue(call, { op: "call", provider: "handoff", request: { op: "delete", ref } });
+      cleaned++;
+    } catch {
+    }
+  }
+  return cleaned;
+}
+async function sweepHandoffCopies(call, { inflight, now = Date.now(), maxAgeMs = HANDOFF_MAX_AGE_MS } = {}) {
+  if (typeof call !== "function") return { swept: 0, unsupported: true };
+  let files;
+  try {
+    const value = await storageValue(call, { op: "call", provider: "handoff", request: { op: "list" } });
+    files = Array.isArray(value.files) ? value.files : [];
+  } catch {
+    return { swept: 0 };
+  }
+  let swept = 0;
+  for (const file of files.slice(0, 512)) {
+    if (!file || typeof file.ref !== "string" || !HANDOFF_REF_RE.test(file.ref) || inflight?.has(file.ref)) continue;
+    if (!Number.isFinite(file.createdAt) || now - file.createdAt < maxAgeMs) continue;
+    try {
+      await storageValue(call, { op: "call", provider: "handoff", request: { op: "delete", ref: file.ref } });
+      swept++;
+    } catch {
+    }
+  }
+  return { swept };
+}
+
+// src/qq-client.mjs
+var import_node_crypto2 = require("node:crypto");
 var quietLogger = { info() {
 }, error() {
 }, warn() {
 }, debug() {
 } };
+var GROUP_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
+var REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+var normalizeMedia = (value, code) => {
+  if (value === void 0) return [];
+  if (!Array.isArray(value) || value.length > 4) throw fault2(code, "\u9644\u4EF6\u6570\u91CF\u65E0\u6548\uFF0C\u672A\u53D1\u9001\u3002");
+  return value.map((item) => {
+    if (!item || item.kind !== "image" && item.kind !== "file" || typeof item.fileInfo !== "string" || !item.fileInfo || item.fileInfo.length > 4096 || typeof item.fileName !== "string" || !item.fileName || item.fileName.length > 160 || typeof item.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(item.sha256)) throw fault2(code, "\u9644\u4EF6\u4FE1\u606F\u4E0D\u5B8C\u6574\uFF0C\u672A\u53D1\u9001\u3002");
+    return { kind: item.kind, fileInfo: item.fileInfo, fileName: item.fileName, sha256: item.sha256 };
+  });
+};
+var sentDescriptor = (kind, result) => ({ kind, messageId: result.id, ...typeof result.timestamp === "string" ? { timestamp: result.timestamp } : {} });
 var QQClientBridge = class {
-  constructor(makeBot, notify, loadImages = downloadImages) {
+  constructor(makeBot, notify, loadImages = downloadImages, storage, inFlightHandoffRefs) {
     this.makeBot = makeBot;
     this.notify = notify;
     this.loadImages = loadImages;
+    this.storage = storage;
     this.client = null;
     this.appId = "";
     this.generation = 0;
@@ -6948,6 +7206,7 @@ var QQClientBridge = class {
     this.imageTransfer = null;
     this.imageFlight = null;
     this.transferSequence = 0;
+    this.inFlightHandoffRefs = inFlightHandoffRefs ?? new HandoffInFlight();
   }
   status(state, code = "") {
     this.connectionState = state;
@@ -6967,7 +7226,7 @@ var QQClientBridge = class {
   }
   connect(params, secret) {
     this.disconnect();
-    if (!/^\d{4,30}$/.test(params.appId) || typeof secret !== "string" || !secret) throw fault("QQ_SECRET_REQUIRED", "\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u91CC\u4FDD\u5B58 AppID \u548C AppSecret\u3002");
+    if (!/^\d{4,30}$/.test(params.appId) || typeof secret !== "string" || !secret) throw fault2("QQ_SECRET_REQUIRED", "\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u91CC\u4FDD\u5B58 AppID \u548C AppSecret\u3002");
     const generation = this.generation;
     this.epoch = params.epoch;
     this.sandbox = params.sandbox === true;
@@ -7001,7 +7260,7 @@ var QQClientBridge = class {
       }
       if (images.length && [msg.messageId, msg.groupOpenid, msg.senderId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160)) {
         const id = JSON.stringify([params.appId, msg.groupOpenid, msg.messageId]);
-        const requestId = "qq:" + (0, import_node_crypto.createHash)("sha256").update(JSON.stringify([this.botId, params.appId, this.sandbox, msg.groupOpenid, msg.messageId])).digest("hex");
+        const requestId = "qq:" + (0, import_node_crypto2.createHash)("sha256").update(JSON.stringify([this.botId, params.appId, this.sandbox, msg.groupOpenid, msg.messageId])).digest("hex");
         if (!this.inboundImages.has(id)) this.inboundImages.set(id, { images, requestId, groupId: msg.groupOpenid, messageId: msg.messageId, at: Date.now() });
         if (this.inboundImages.size > 200) this.inboundImages.delete(this.inboundImages.keys().next().value);
       }
@@ -7017,21 +7276,22 @@ var QQClientBridge = class {
     return { connecting: true };
   }
   async prepareImages(params) {
+    this.pruneInbound();
     const cacheKey = JSON.stringify([params.appId, params.groupId, params.messageId]);
     const source = this.inboundImages.get(cacheKey);
-    if (!this.client || params.appId !== this.appId || !source || source.requestId !== params.requestId || source.groupId !== params.groupId || source.messageId !== params.messageId || params.epoch !== this.epoch || Date.now() - source.at > 6e5) throw fault("IMAGE_EXPIRED", "\u56FE\u7247\u6D88\u606F\u5DF2\u8FC7\u671F\u6216\u8FDE\u63A5\u5DF2\u66F4\u6362\uFF0C\u8BF7\u5728\u7FA4\u91CC\u53D1\u65B0\u7684\u56FE\u7247\u63D0\u95EE\u3002");
+    if (!this.client || params.appId !== this.appId || !source || source.requestId !== params.requestId || source.groupId !== params.groupId || source.messageId !== params.messageId || params.epoch !== this.epoch || Date.now() - source.at > 6e5) throw fault2("IMAGE_EXPIRED", "\u56FE\u7247\u6D88\u606F\u5DF2\u8FC7\u671F\u6216\u8FDE\u63A5\u5DF2\u66F4\u6362\uFF0C\u8BF7\u5728\u7FA4\u91CC\u53D1\u65B0\u7684\u56FE\u7247\u63D0\u95EE\u3002");
     if (this.imageTransfer) {
       if (this.imageTransfer.requestId === params.requestId) return this.imageDescriptor();
-      throw fault("IMAGE_BUSY", "\u6B63\u5728\u5904\u7406\u53E6\u4E00\u6761\u56FE\u7247\u6D88\u606F\u3002");
+      throw fault2("IMAGE_BUSY", "\u6B63\u5728\u5904\u7406\u53E6\u4E00\u6761\u56FE\u7247\u6D88\u606F\u3002");
     }
     if (this.imageFlight) {
       if (this.imageFlight.requestId === params.requestId) return this.imageFlight.promise;
-      throw fault("IMAGE_BUSY", "\u6B63\u5728\u4E0B\u8F7D\u53E6\u4E00\u6761\u56FE\u7247\u6D88\u606F\u3002");
+      throw fault2("IMAGE_BUSY", "\u6B63\u5728\u4E0B\u8F7D\u53E6\u4E00\u6761\u56FE\u7247\u6D88\u606F\u3002");
     }
     const generation = this.generation, flight = { requestId: params.requestId };
     flight.promise = (async () => {
       const images = await this.loadImages(source.images);
-      if (generation !== this.generation || !this.client) throw fault("IMAGE_EXPIRED", "\u8FDE\u63A5\u5DF2\u66F4\u6362\uFF0C\u8BF7\u53D1\u9001\u65B0\u7684\u56FE\u7247\u63D0\u95EE\u3002");
+      if (generation !== this.generation || !this.client) throw fault2("IMAGE_EXPIRED", "\u8FDE\u63A5\u5DF2\u66F4\u6362\uFF0C\u8BF7\u53D1\u9001\u65B0\u7684\u56FE\u7247\u63D0\u95EE\u3002");
       this.imageTransfer = { id: generation + ":" + ++this.transferSequence, requestId: params.requestId, cacheKey, images };
       return this.imageDescriptor();
     })();
@@ -7048,7 +7308,7 @@ var QQClientBridge = class {
   }
   imageChunk(params) {
     const t = this.imageTransfer, i = t?.images[params.index];
-    if (!t || t.id !== params.transferId || !i || !Number.isInteger(params.index) || !Number.isInteger(params.offset) || params.offset < 0 || params.offset >= i.buffer.length || params.offset % (192 * 1024) !== 0) throw fault("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u4F20\u8F93\u53C2\u6570\u65E0\u6548\u6216\u5DF2\u5931\u6548\u3002");
+    if (!t || t.id !== params.transferId || !i || !Number.isInteger(params.index) || !Number.isInteger(params.offset) || params.offset < 0 || params.offset >= i.buffer.length || params.offset % (192 * 1024) !== 0) throw fault2("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u4F20\u8F93\u53C2\u6570\u65E0\u6548\u6216\u5DF2\u5931\u6548\u3002");
     const end = Math.min(params.offset + 192 * 1024, i.buffer.length);
     return { offset: params.offset, nextOffset: end, base64: i.buffer.subarray(params.offset, end).toString("base64"), done: end === i.buffer.length };
   }
@@ -7059,30 +7319,95 @@ var QQClientBridge = class {
     }
     return { released: true };
   }
+  // Inbound image metadata is only useful for a few minutes; never let the
+  // cache grow across a long resident worker session.
+  pruneInbound(now = Date.now()) {
+    for (const [key, entry] of this.inboundImages) if (now - entry.at > 10 * 60 * 1e3) this.inboundImages.delete(key);
+  }
+  storageCall() {
+    if (this.storage !== void 0) return typeof this.storage === "function" ? this.storage() : this.storage;
+    return hostStorage();
+  }
+  // Prepare-time uploads are side-effect free (srvSendMsg:false). The one-shot
+  // handoff copies are always reclaimed here, whether the call succeeds, fails
+  // or is blocked by a per-group switch.
+  async prepareMedia(params) {
+    const handoffs = Array.isArray(params?.cindy_handoff_files) ? params.cindy_handoff_files : [];
+    const refs = handoffs.map((file) => file?.ref).filter((ref) => typeof ref === "string" && HANDOFF_REF_RE.test(ref));
+    for (const ref of refs) this.inFlightHandoffRefs.add(ref);
+    const storage = this.storageCall();
+    try {
+      if (!this.client || params.appId !== this.appId || this.connectionState !== "connected" || params.epoch !== this.epoch || !!params.sandbox !== !!this.sandbox) throw fault2("QQ_NOT_CONNECTED", "QQ \u8FDE\u63A5\u4E0D\u53EF\u7528\u6216\u5DF2\u66F4\u6362\uFF0C\u672A\u53D1\u9001\u3002");
+      if (typeof params.groupId !== "string" || !GROUP_ID_RE.test(params.groupId)) throw fault2("INVALID_MEDIA", "\u76EE\u6807\u7FA4\u6807\u8BC6\u65E0\u6548\uFF0C\u672A\u53D1\u9001\u3002");
+      if (!storage) throw fault2("STORAGE_UNSUPPORTED", "\u5F53\u524D Cindy \u5BBF\u4E3B\u4E0D\u652F\u6301\u5B58\u50A8\u8BFB\u53D6\uFF0C\u672A\u53D1\u9001\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+      const catalog = outboundCatalog({ attachments: params.attachments, cindy_handoff_files: handoffs });
+      if (!catalog.count) throw fault2("INVALID_MEDIA", "\u6CA1\u6709\u53EF\u53D1\u9001\u7684\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+      const requestId = typeof params.requestId === "string" && params.requestId.length <= 160 ? params.requestId : "";
+      const { items } = await prepareOutboundMedia({
+        bot: this.client,
+        groupId: params.groupId,
+        catalog,
+        allowImages: params.allowImages === true,
+        allowFiles: params.allowFiles === true,
+        call: storage,
+        notify: (event) => this.notify("qq/progress", { appId: this.appId, requestId, ...event })
+      });
+      return { items };
+    } finally {
+      await deleteHandoffCopies(storage, refs);
+      for (const ref of refs) this.inFlightHandoffRefs.delete(ref);
+    }
+  }
+  async cleanupHandoff(params) {
+    const refs = Array.isArray(params?.refs) ? params.refs.filter((ref) => typeof ref === "string" && HANDOFF_REF_RE.test(ref)).slice(0, 16) : [];
+    for (const ref of refs) this.inFlightHandoffRefs.add(ref);
+    try {
+      return { cleaned: await deleteHandoffCopies(this.storageCall(), refs) };
+    } finally {
+      for (const ref of refs) this.inFlightHandoffRefs.delete(ref);
+    }
+  }
+  async sweepHandoff(params = {}) {
+    this.pruneInbound();
+    const maxAgeMs = Number.isSafeInteger(params.maxAgeMs) && params.maxAgeMs >= 10 * 60 * 1e3 && params.maxAgeMs <= 864e5 ? params.maxAgeMs : 60 * 60 * 1e3;
+    return sweepHandoffCopies(this.storageCall(), { inflight: this.inFlightHandoffRefs, now: Date.now(), maxAgeMs });
+  }
   async sendGroup(params) {
-    if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch) throw fault("QQ_NOT_CONNECTED", "QQ \u8FDE\u63A5\u4E0D\u53EF\u7528\u6216\u5DF2\u66F4\u6362\u3002");
-    if (typeof params.groupId !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(params.groupId) || typeof params.requestId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(params.requestId) || typeof params.text !== "string" || !params.text.trim() || params.text.length > 1800) throw fault("INVALID_GROUP_MESSAGE", "\u4E3B\u52A8\u6D88\u606F\u53C2\u6570\u4E0D\u6B63\u786E\u3002");
+    if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch) throw fault2("QQ_NOT_CONNECTED", "QQ \u8FDE\u63A5\u4E0D\u53EF\u7528\u6216\u5DF2\u66F4\u6362\u3002");
+    if (typeof params.groupId !== "string" || !GROUP_ID_RE.test(params.groupId) || typeof params.requestId !== "string" || !REQUEST_ID_RE.test(params.requestId) || params.text !== void 0 && typeof params.text !== "string") throw fault2("INVALID_GROUP_MESSAGE", "\u4E3B\u52A8\u6D88\u606F\u53C2\u6570\u4E0D\u6B63\u786E\u3002");
+    const text = params.text ?? "";
+    if (text.length > 1800) throw fault2("INVALID_GROUP_MESSAGE", "\u4E3B\u52A8\u6D88\u606F\u53C2\u6570\u4E0D\u6B63\u786E\u3002");
+    const media = normalizeMedia(params.media, "INVALID_GROUP_MESSAGE");
+    const items = [...text.trim() ? [{ kind: "text", text }] : [], ...media];
+    if (!items.length) throw fault2("INVALID_GROUP_MESSAGE", "\u8BF7\u63D0\u4F9B\u6587\u5B57\u6216\u81F3\u5C11\u4E00\u4E2A\u56FE\u7247/\u6587\u4EF6\u3002");
     this.proactiveSends ??= /* @__PURE__ */ new Map();
+    const identity = JSON.stringify([text, media.map((item) => [item.kind, item.sha256, item.fileName])]);
     const old = this.proactiveSends.get(params.requestId);
     if (old) {
-      if (old.appId !== params.appId || old.groupId !== params.groupId || old.text !== params.text) throw fault("GROUP_MESSAGE_CONFLICT", "\u540C\u4E00\u4E3B\u52A8\u6D88\u606F\u8BF7\u6C42\u5DF2\u6709\u4E0D\u540C\u5185\u5BB9\u3002");
+      if (old.appId !== params.appId || old.groupId !== params.groupId || old.identity !== identity) throw fault2("GROUP_MESSAGE_CONFLICT", "\u540C\u4E00\u4E3B\u52A8\u6D88\u606F\u8BF7\u6C42\u5DF2\u6709\u4E0D\u540C\u5185\u5BB9\u3002");
       if (old.result) return old.result;
-      throw fault("QQ_SEND_UNCERTAIN", "\u4E3B\u52A8\u6D88\u606F\u6B63\u5728\u53D1\u9001\u6216\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u67E5\u770B\u76EE\u6807\u7FA4\u3002");
+      throw fault2("QQ_SEND_UNCERTAIN", "\u4E3B\u52A8\u6D88\u606F\u6B63\u5728\u53D1\u9001\u6216\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u67E5\u770B\u76EE\u6807\u7FA4\u3002");
     }
     const bot = this.client, generation = this.generation;
-    const record = { appId: params.appId, groupId: params.groupId, text: params.text };
+    const record = { appId: params.appId, groupId: params.groupId, identity };
     this.proactiveSends.set(params.requestId, record);
+    const sentItems = [];
     try {
-      const result = await bot.sendText({ scope: "group", targetId: params.groupId }, params.text);
-      if (this.client !== bot || generation !== this.generation || typeof result?.id !== "string" || !result.id) throw fault("QQ_SEND_UNCERTAIN", "QQ \u672A\u786E\u8BA4\u4E3B\u52A8\u6D88\u606F\u53D1\u9001\u3002");
-      record.result = { sent: true, messageId: result.id, ...typeof result.timestamp === "string" ? { timestamp: result.timestamp } : {} };
+      for (let index = 0; index < items.length; index++) {
+        const item = items[index], seq = index + 1;
+        const result = item.kind === "text" ? await bot.sendText({ scope: "group", targetId: params.groupId }, item.text) : await bot.send({ target: { scope: "group", targetId: params.groupId }, msgType: 7, media: { file_info: item.fileInfo }, extra: { msg_seq: seq } });
+        if (this.client !== bot || generation !== this.generation || typeof result?.id !== "string" || !result.id || result.id.length > 512) throw fault2("QQ_SEND_UNCERTAIN", "QQ \u672A\u786E\u8BA4\u4E3B\u52A8\u6D88\u606F\u53D1\u9001\u3002");
+        sentItems.push(sentDescriptor(item.kind, result));
+      }
+      record.result = { sent: true, messageId: sentItems[0].messageId, ...sentItems.length > 1 ? { messageIds: sentItems.map((item) => item.messageId) } : {}, sentItems, ...typeof sentItems[0].timestamp === "string" ? { timestamp: sentItems[0].timestamp } : {} };
       return record.result;
     } catch (error) {
-      if (this.client === bot && generation === this.generation && error.httpStatus >= 400 && error.httpStatus < 500) {
+      const explicit = Number.isInteger(error?.httpStatus) && error.httpStatus >= 400 && error.httpStatus < 500;
+      if (sentItems.length === 0 && explicit && this.client === bot && generation === this.generation) {
         const code = Number.isSafeInteger(error.bizCode) && error.bizCode > 0 && error.bizCode < 1e10 ? "QQ_API_" + error.bizCode : "QQ_HTTP_" + error.httpStatus;
-        throw fault(code, "QQ \u62D2\u7EDD\u4E3B\u52A8\u6D88\u606F\uFF0C\u8BF7\u68C0\u67E5\u673A\u5668\u4EBA\u6743\u9650\u3001\u7FA4\u6210\u5458\u8D44\u683C\u548C\u53D1\u9001\u914D\u989D\u3002");
+        throw fault2(code, "QQ \u62D2\u7EDD\u4E3B\u52A8\u6D88\u606F\uFF0C\u8BF7\u68C0\u67E5\u673A\u5668\u4EBA\u6743\u9650\u3001\u7FA4\u6210\u5458\u8D44\u683C\u548C\u53D1\u9001\u914D\u989D\u3002");
       }
-      throw fault("QQ_SEND_UNCERTAIN", "\u4E3B\u52A8\u6D88\u606F\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u67E5\u770B\u76EE\u6807\u7FA4\uFF1B\u4E0D\u8981\u81EA\u52A8\u91CD\u53D1\u3002");
+      throw fault2("QQ_SEND_UNCERTAIN", "\u4E3B\u52A8\u6D88\u606F\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u67E5\u770B\u76EE\u6807\u7FA4\uFF1B\u4E0D\u8981\u81EA\u52A8\u91CD\u53D1\u3002");
     } finally {
       if (this.proactiveSends.size > 200) this.proactiveSends.delete(this.proactiveSends.keys().next().value);
     }
@@ -7094,53 +7419,80 @@ var QQClientBridge = class {
     return this.sendFinal(params, "active");
   }
   async sendFinal(params, stage) {
-    if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch || !!params.sandbox !== !!this.sandbox) throw fault("QQ_NOT_CONNECTED", "\u539F\u673A\u5668\u4EBA\u8FDE\u63A5\u5DF2\u5931\u6548\uFF0C\u672A\u53D1\u9001\u3002");
-    if (![params.groupId, params.messageId, params.requestId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160) || typeof params.text !== "string" || !params.text.trim() || params.text.length > 1800 || params.msgIdx !== void 0 && (typeof params.msgIdx !== "string" || !params.msgIdx || params.msgIdx.length > 256)) throw fault("INVALID_REPLY", "\u539F\u8BF7\u6C42\u6216\u6700\u7EC8\u7B54\u6848\u65E0\u6548\u3002");
+    if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch || !!params.sandbox !== !!this.sandbox) throw fault2("QQ_NOT_CONNECTED", "\u539F\u673A\u5668\u4EBA\u8FDE\u63A5\u5DF2\u5931\u6548\uFF0C\u672A\u53D1\u9001\u3002");
+    if (![params.groupId, params.messageId, params.requestId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160) || params.text !== void 0 && typeof params.text !== "string" || (params.text ?? "").length > 1800 || params.msgIdx !== void 0 && (typeof params.msgIdx !== "string" || !params.msgIdx || params.msgIdx.length > 256)) throw fault2("INVALID_REPLY", "\u539F\u8BF7\u6C42\u6216\u6700\u7EC8\u7B54\u6848\u65E0\u6548\u3002");
+    const text = params.text ?? "";
+    const media = normalizeMedia(params.media, "INVALID_REPLY");
+    const items = [...text.trim() ? [{ kind: "text", text }] : [], ...media];
+    if (!items.length) throw fault2("INVALID_REPLY", "\u539F\u8BF7\u6C42\u6216\u6700\u7EC8\u7B54\u6848\u65E0\u6548\u3002");
+    const fromIndex = params.fromIndex === void 0 ? 0 : params.fromIndex;
+    if (!Number.isSafeInteger(fromIndex) || fromIndex < 0 || fromIndex >= items.length) throw fault2("INVALID_REPLY", "\u539F\u8BF7\u6C42\u6216\u6700\u7EC8\u7B54\u6848\u65E0\u6548\u3002");
     this.finalRecords ??= /* @__PURE__ */ new Map();
-    const signature = JSON.stringify([params.appId, !!params.sandbox, params.groupId, params.messageId, params.text, params.msgIdx, params.senderId]);
+    const signature = JSON.stringify([params.appId, !!params.sandbox, params.groupId, params.messageId, text, params.msgIdx, params.senderId, media.map((item) => [item.kind, item.sha256, item.fileName])]);
     const recordKey = JSON.stringify([params.requestId, params.replySeq || 1]);
     let record = this.finalRecords.get(recordKey);
-    if (record && record.signature !== signature) throw fault("FINAL_CONFLICT", "\u540C\u4E00\u8BF7\u6C42\u5DF2\u6709\u4E0D\u540C\u6700\u7EC8\u7B54\u6848\u3002");
+    if (record && record.signature !== signature) throw fault2("FINAL_CONFLICT", "\u540C\u4E00\u8BF7\u6C42\u5DF2\u6709\u4E0D\u540C\u6700\u7EC8\u7B54\u6848\u3002");
     if (!record) {
-      if (stage !== "reply") throw fault("FINAL_STATE_REQUIRED", "\u6CA1\u6709\u672C\u6B21\u660E\u786E\u88AB\u52A8\u5931\u8D25\u8BB0\u5F55\uFF0C\u672A\u4E3B\u52A8\u53D1\u9001\u3002");
+      if (stage !== "reply") throw fault2("FINAL_STATE_REQUIRED", "\u6CA1\u6709\u672C\u6B21\u660E\u786E\u88AB\u52A8\u5931\u8D25\u8BB0\u5F55\uFF0C\u672A\u4E3B\u52A8\u53D1\u9001\u3002");
       if (this.finalRecords.size >= 200) {
         for (const [key, old] of this.finalRecords) if (old.reply?.sent || old.active?.sent || old.active?.outcome === "rejected") {
           this.finalRecords.delete(key);
           if (this.finalRecords.size < 200) break;
         }
       }
-      if (this.finalRecords.size >= 200) throw fault("FINAL_INBOX_FULL", "\u53D1\u9001\u8BB0\u5F55\u5DF2\u6EE1\uFF0C\u672A\u5220\u9664\u672A\u77E5\u56DE\u6267\u3002");
+      if (this.finalRecords.size >= 200) throw fault2("FINAL_INBOX_FULL", "\u53D1\u9001\u8BB0\u5F55\u5DF2\u6EE1\uFF0C\u672A\u5220\u9664\u672A\u77E5\u56DE\u6267\u3002");
       record = { signature };
       this.finalRecords.set(recordKey, record);
     }
-    if (stage === "active" && record.reply?.outcome !== "rejected") throw fault("FINAL_STATE_REQUIRED", "\u88AB\u52A8\u7ED3\u679C\u672A\u660E\u786E\u62D2\u7EDD\uFF0C\u672A\u4E3B\u52A8\u8865\u53D1\u3002");
+    if (stage === "active" && record.reply?.outcome !== "rejected") throw fault2("FINAL_STATE_REQUIRED", "\u88AB\u52A8\u7ED3\u679C\u672A\u660E\u786E\u62D2\u7EDD\uFF0C\u672A\u4E3B\u52A8\u8865\u53D1\u3002");
     if (record[stage]) return record[stage];
     record[stage] = { sent: false, outcome: "uncertain", code: "QQ_SEND_UNCERTAIN" };
-    const bot = this.client, generation = this.generation;
+    const bot = this.client, generation = this.generation, startSeq = params.replySeq || 1, sentItems = [];
+    const settleUncertain = () => {
+      record[stage] = { sent: false, outcome: "uncertain", code: "QQ_SEND_UNCERTAIN", sentItems };
+      return record[stage];
+    };
     try {
-      const result = await bot.send({ target: { scope: "group", targetId: params.groupId, ...stage === "reply" ? { msgId: params.messageId } : {} }, ...params.senderId ? { msgType: 2, markdown: { content: `<qqbot-at-user id="${params.senderId}" /> ${params.text}` } } : { msgType: 0, content: params.text }, ...params.msgIdx && (stage === "reply" || !params.senderId) ? { messageReference: { message_id: params.msgIdx } } : {}, extra: { msg_seq: params.replySeq || 1 } });
-      if (this.client !== bot || generation !== this.generation || typeof result?.id !== "string" || !result.id.trim() || result.id.length > 512) return record[stage];
-      const refIdx = result.ext_info?.ref_idx;
-      record[stage] = { sent: true, messageId: result.id, ...typeof refIdx === "string" && refIdx.trim() && refIdx.length <= 256 ? { refIdx } : {}, ...typeof result.timestamp === "string" ? { timestamp: result.timestamp } : {} };
+      for (let index = fromIndex; index < items.length; index++) {
+        const item = items[index], seq = startSeq + index;
+        let result;
+        if (item.kind === "text") {
+          result = await bot.send({ target: { scope: "group", targetId: params.groupId, ...stage === "reply" ? { msgId: params.messageId } : {} }, ...params.senderId ? { msgType: 2, markdown: { content: `<qqbot-at-user id="${params.senderId}" /> ${item.text}` } } : { msgType: 0, content: item.text }, ...params.msgIdx && (stage === "reply" || !params.senderId) ? { messageReference: { message_id: params.msgIdx } } : {}, extra: { msg_seq: seq } });
+        } else {
+          result = await bot.send({ target: { scope: "group", targetId: params.groupId, ...stage === "reply" ? { msgId: params.messageId } : {} }, msgType: 7, media: { file_info: item.fileInfo }, extra: { msg_seq: seq } });
+        }
+        if (this.client !== bot || generation !== this.generation || typeof result?.id !== "string" || !result.id.trim() || result.id.length > 512) return settleUncertain();
+        const refIdx = item.kind === "text" ? result.ext_info?.ref_idx : void 0;
+        sentItems.push({ kind: item.kind, messageId: result.id, ...typeof refIdx === "string" && refIdx.trim() && refIdx.length <= 256 ? { refIdx } : {}, ...typeof result.timestamp === "string" ? { timestamp: result.timestamp } : {} });
+      }
+      const lastRef = sentItems.map((item) => item.refIdx).filter(Boolean).at(-1);
+      record[stage] = { sent: true, messageId: sentItems[0].messageId, ...sentItems.length > 1 ? { messageIds: sentItems.map((item) => item.messageId) } : {}, sentItems, ...lastRef ? { refIdx: lastRef } : {} };
       return record[stage];
     } catch (error) {
-      if (this.client === bot && generation === this.generation) record[stage] = rejectedMessage(error, "/v2/groups/" + params.groupId + "/messages");
-      return record[stage];
+      if (this.client !== bot || generation !== this.generation) return settleUncertain();
+      const outcome = rejectedMessage(error, "/v2/groups/" + params.groupId + "/messages");
+      if (outcome.outcome === "rejected") {
+        record[stage] = { sent: false, outcome: "rejected", code: outcome.code, sentItems, remainingFrom: fromIndex + sentItems.length };
+        return record[stage];
+      }
+      return settleUncertain();
     }
   }
 };
 
 // src/qq-fleet.mjs
 var QQBotFleet = class {
-  constructor(makeBot, notify, loadImages) {
-    this.bridges = new Map(BOT_IDS.map((id) => [id, new QQClientBridge(makeBot, (method, params) => notify(method, { ...params, botId: id }), loadImages)]));
+  constructor(makeBot, notify, loadImages, storage) {
+    this.inFlightHandoffRefs = new HandoffInFlight();
+    this.bridges = new Map(BOT_IDS.map((id) => [id, new QQClientBridge(makeBot, (method, params) => notify(method, { ...params, botId: id }), loadImages, storage, this.inFlightHandoffRefs)]));
   }
   async request(method, params = {}, secrets = {}) {
+    if (method === "qq/sweep-handoff") return this.sweepHandoff(params);
     const connectId = BOT_IDS.find((id2) => connectMethod(id2) === method);
     const id = connectId || params.botId || "bot1", b = this.bridges.get(id);
-    if (!b || connectId && params.botId && params.botId !== connectId) throw fault("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
+    if (!b || connectId && params.botId && params.botId !== connectId) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
     if (connectId) {
-      if ([...this.bridges.entries()].some(([other, client]) => other !== id && client.appId && client.appId === params.appId)) throw fault("BOT_APP_DUPLICATE", "\u540C\u4E00\u673A\u5668\u4EBA\u5DF2\u8FDE\u63A5\u3002");
+      if ([...this.bridges.entries()].some(([other, client]) => other !== id && client.appId && client.appId === params.appId)) throw fault2("BOT_APP_DUPLICATE", "\u540C\u4E00\u673A\u5668\u4EBA\u5DF2\u8FDE\u63A5\u3002");
       return b.connect(params, secrets[secretKey(id)]);
     }
     if (method === "qq/disconnect") return b.disconnect();
@@ -7150,8 +7502,15 @@ var QQBotFleet = class {
     if (method === "qq/images") return b.prepareImages(params);
     if (method === "qq/image-chunk") return b.imageChunk(params);
     if (method === "qq/images-release") return b.releaseImages(params);
+    if (method === "qq/prepare-media") return b.prepareMedia(params);
+    if (method === "qq/cleanup-handoff") return b.cleanupHandoff(params);
     if (method === "qq/status") return { connected: b.client !== null, appId: b.appId, ...params.health ? { state: b.connectionState || "idle", code: b.connectionCode || "", epoch: b.epoch } : {} };
-    throw fault("METHOD_NOT_FOUND", "\u4E0D\u652F\u6301\u7684\u65B9\u6CD5\u3002");
+    throw fault2("METHOD_NOT_FOUND", "\u4E0D\u652F\u6301\u7684\u65B9\u6CD5\u3002");
+  }
+  async sweepHandoff(params = {}) {
+    for (const bridge3 of this.bridges.values()) bridge3.pruneInbound();
+    const bridge2 = this.bridges.get("bot1");
+    return bridge2 ? bridge2.sweepHandoff(params) : { swept: 0 };
   }
   disconnect() {
     for (const b of this.bridges.values()) b.disconnect();
@@ -7179,7 +7538,7 @@ import_node_readline.default.createInterface({ input: process.stdin }).on("line"
       output({ jsonrpc: "2.0", id: request2.id, error: { code: -32601, message: "Method not found" } });
       return;
     }
-    const code = ["QQ_SECRET_REQUIRED", "QQ_NOT_CONNECTED", "INVALID_REPLY", "REPLY_CONFLICT", "QQ_SEND_UNCERTAIN", "BOT_CONFIG_INVALID", "BOT_APP_DUPLICATE", "INVALID_GROUP_MESSAGE", "GROUP_MESSAGE_CONFLICT", "FINAL_STATE_REQUIRED", "FINAL_CONFLICT", "FINAL_INBOX_FULL"].includes(error.code) || /^(IMAGE_[A-Z_]+|QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(error.code || "") ? error.code : "QQ_REQUEST_FAILED";
+    const code = ["QQ_SECRET_REQUIRED", "QQ_NOT_CONNECTED", "PERMISSION_DENIED", "INVALID_REPLY", "REPLY_CONFLICT", "QQ_SEND_UNCERTAIN", "BOT_CONFIG_INVALID", "BOT_APP_DUPLICATE", "INVALID_GROUP_MESSAGE", "GROUP_MESSAGE_CONFLICT", "FINAL_STATE_REQUIRED", "FINAL_CONFLICT", "FINAL_INBOX_FULL", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE", "MEDIA_TOO_LARGE", "INVALID_MEDIA", "QQ_UPLOAD_FAILED", "QQ_UPLOAD_DAILY_LIMIT"].includes(error.code) || /^(IMAGE_[A-Z_]+|QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(error.code || "") ? error.code : "QQ_REQUEST_FAILED";
     output({ jsonrpc: "2.0", id: request2.id, error: { code: -32e3, message: code } });
   }
 });

@@ -1,4 +1,5 @@
 import { fault } from "./controller.mjs";
+import { mediaErrorCode, mediaErrorMessage } from "./attachments.mjs";
 import { BridgeFleet } from "./fleet.mjs";
 import { fleetConfig, secretKey } from "./config.mjs";
 import { collectImages } from "./image-transfer.mjs";
@@ -67,10 +68,20 @@ const controller = new BridgeFleet({forBot:id=>({
   send:sendQuestion,defaultSupport,imageSupport,
   getRun:async runId=>{const caps=await cindy.tasks.capabilities();if(!caps.operations?.includes('getRun')||typeof cindy.tasks.getRun!=='function')throw fault('HOST_UNSUPPORTED','缺少原生运行状态读取能力。');return cindy.tasks.getRun({runId});},
   images:(job,epoch)=>collectImages(controller.controllers.get(id).host.node,job,epoch),
+  prepareMedia:async params=>{
+    // Route to this bot's worker bridge; prepare needs that bridge's live client.
+    const result=await cindy.node.request({method:'qq/prepare-media',params:{...params,botId:id},timeoutMs:120000,maxTotalMs:300000});
+    if(!result.ok) {const code=mediaErrorCode(result.errorCode==='PERMISSION_DENIED'?'PERMISSION_DENIED':result.message);throw fault(code,mediaErrorMessage(code));}
+    return result.result;
+  },
+  cleanupHandoff:async refs=>{
+    if(!Array.isArray(refs)||!refs.length)return;
+    try{await cindy.node.request({method:'qq/cleanup-handoff',params:{refs},timeoutMs:30000});}catch{}
+  },
   node:async(method,params)=>{
     if(method.startsWith('qq/connect')) {const secrets=await(await fetch('/secrets')).json();if(!secrets.some(s=>s.key===secretKey(id)&&s.saved))throw fault('QQ_SECRET_REQUIRED','请保存此机器人的AppSecret。');}
     const result=await cindy.node.request({method,params,timeoutMs:method==='qq/reply'||method==='qq/final-active'?40000:30000});
-    if(!result.ok) {const code=result.errorCode==='PERMISSION_DENIED'?'PERMISSION_DENIED':/^(QQ_[A-Z_]+|IMAGE_[A-Z_]+|INVALID_REPLY|REPLY_CONFLICT|FINAL_CONFLICT|FINAL_STATE_REQUIRED|FINAL_INBOX_FULL)$/.test(result.message||'')?result.message:'QQ_SEND_UNCERTAIN';throw fault(code,'QQ操作未确认，未重发。');}
+    if(!result.ok) {const code=result.errorCode==='PERMISSION_DENIED'?'PERMISSION_DENIED':/^(QQ_[A-Z_]+|IMAGE_[A-Z_]+|(?:MEDIA|HANDOFF|STORAGE)_[A-Z_]+|GROUP_(?:IMAGE|FILE)_SEND_DISABLED|INVALID_MEDIA|INVALID_REPLY|REPLY_CONFLICT|FINAL_CONFLICT|FINAL_STATE_REQUIRED|FINAL_INBOX_FULL)$/.test(result.message||'')?result.message:'QQ_SEND_UNCERTAIN';throw fault(code,'QQ操作未确认，未重发。');}
     if(method.startsWith('qq/connect'))connectionScopes.set(id,{appId:params.appId,sandbox:params.sandbox===true,epoch:params.epoch});
     else if(method==='qq/disconnect')connectionScopes.delete(id);
     return result.result;
@@ -90,16 +101,42 @@ const proactive = new ProactiveSender({
       && b.connection === "connected" && b.runtimeGeneration === context.generation && b.connectionEpoch === context.epoch
       && connected?.appId === context.appId && connected.sandbox === context.sandbox && connected.epoch === context.epoch;
   },
+  // Missing or legacy group rows keep both outbound switches closed.
+  groupPolicy: (botId, groupId) => {
+    const bot = controller.config.bots.find(b => b.id === botId);
+    const group = bot?.groups?.find(g => g.groupOpenid === groupId);
+    return { allowImages: group?.allowSendImages === true, allowFiles: group?.allowSendFiles === true };
+  },
+  prepare: async (params, callId) => {
+    const result = await cindy.node.request({ method: "qq/prepare-media", params, callId, timeoutMs: 120000, maxTotalMs: 300000 });
+    if (!result.ok) {
+      const code = mediaErrorCode(result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : result.message);
+      throw fault(code, mediaErrorMessage(code));
+    }
+    return result.result;
+  },
+  cleanupHandoff: async refs => {
+    if (!Array.isArray(refs) || !refs.length) return;
+    try { await cindy.node.request({ method: "qq/cleanup-handoff", params: { refs }, timeoutMs: 30000 }); } catch {}
+  },
   send: async (params, callId) => {
     const result = await cindy.node.request({ method: "qq/send-group", params, callId, timeoutMs: 30000 });
     if (!result.ok) {
-      const code = result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : /^(QQ_API_\d{3,10}|QQ_HTTP_4\d\d|QQ_NOT_CONNECTED|QQ_SEND_UNCERTAIN|INVALID_GROUP_MESSAGE|GROUP_MESSAGE_CONFLICT)$/.test(result.message || "") ? result.message : "QQ_SEND_UNCERTAIN";
+      const code = result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : /^(QQ_API_\d{3,10}|QQ_HTTP_4\d\d|QQ_UPLOAD_[A-Z_]+|QQ_NOT_CONNECTED|QQ_SEND_UNCERTAIN|BOT_CONFIG_INVALID|INVALID_GROUP_MESSAGE|INVALID_MEDIA|GROUP_(?:IMAGE|FILE)_SEND_DISABLED|GROUP_MESSAGE_CONFLICT)$/.test(result.message || "") ? result.message : "QQ_SEND_UNCERTAIN";
       throw fault(code, sendErrorMessage(code));
     }
     return result.result;
   },
 });
-let bootError = null, checkedAt = null, proactiveError = null;
+let bootError = null, checkedAt = null, proactiveError = null, lastHandoffSweepAt = 0;
+const HANDOFF_SWEEP_MS = 15 * 60 * 1000;
+// Maintenance only: a missing worker or an unsupported host must never fail boot.
+async function sweepHandoffs(force = false) {
+  const now = Date.now();
+  if (!force && now - lastHandoffSweepAt < HANDOFF_SWEEP_MS) return;
+  lastHandoffSweepAt = now;
+  try { await cindy.node.request({ method: "qq/sweep-handoff", params: {}, timeoutMs: 30000 }); } catch {}
+}
 const snapshot = () => ({ ...controller.snapshot(), bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError });
 function failBoot(error, message) {
   bootError = { code: error.code || "BOOT_FAILED", message }; checkedAt = Date.now();
@@ -130,7 +167,7 @@ const ready = (async () => {
   try { await proactive.init(); } catch (error) { proactiveError = { code: error.code || "PROACTIVE_STATE_INVALID", message: error.message || "主动消息记录无法读取，请检查插件数据。" }; }
 })().catch(error => { failBoot(error, "插件启动自检未通过，请检查权限或保存的数据；修复后重新启用插件。"); });
 const uiRequests = new Map();
-setInterval(async () => { await ready; if (!bootError) { try { await controller.tick(); } catch (error) { failBoot(error, "状态保存失败，已停止发送，请检查插件数据。"); } } }, 15000);
+setInterval(async () => { await ready; if (!bootError) { try { await controller.tick(); } catch (error) { failBoot(error, "状态保存失败，已停止发送，请检查插件数据。"); } if (!bootError) { try { await sweepHandoffs(); if (!proactiveError) await proactive.prune(); } catch {} } } }, 15000);
 async function selfCheck() {
   await ready;
   if (!bootError) {
@@ -161,6 +198,8 @@ async function selfCheck() {
         else await controller.status({ botId: cfg.id, state: "error", code: "NODE_STOPPED", epoch: b.connectionEpoch });
       } catch (error) { await controller.status({ botId: cfg.id, state: ["PERMISSION_DENIED", "QQ_SECRET_REQUIRED"].includes(error.code) ? "needs_config" : "error", code: error.code || "NODE_REQUEST_FAILED", epoch: b.connectionEpoch }); }
     }
+    await sweepHandoffs(true);
+    if (!proactiveError) { try { await proactive.prune(); } catch {} }
     await controller.tick();
   }
   checkedAt = Date.now(); return snapshot();
@@ -227,7 +266,7 @@ cindy.onHostMessage(async msg => {
     }
     else if (bootError) throw fault(bootError.code, bootError.message);
     else if (msg.tool === "get_question") result = await controller.question(args.request_id, args.session_context?.session_id);
-    else if (msg.tool === "reply_to_qq") result = await controller.reply(args.request_id, args.text, args.session_context?.session_id);
+    else if (msg.tool === "reply_to_qq") result = await controller.reply(args.request_id, args.text, args.session_context?.session_id, args);
     else if (msg.tool === "send_group_message") {
       if (proactiveError) throw fault(proactiveError.code, proactiveError.message);
       if(!await ownerSession(args.session_context?.session_id))throw fault("PROACTIVE_FORBIDDEN","群问答只能回复原请求，不能主动选择群发送。");

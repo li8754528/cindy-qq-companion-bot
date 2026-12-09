@@ -3,11 +3,11 @@
   "minCindyVersion": "0.1.124",
   "id": "qq-companion-bot",
   "name": "QQ 群伙伴",
-  "description": "按群选择项目、模型与推理强度；群成员 @ 即独立续聊，达到设置的空闲时长（默认 120 分钟）后新建，也可用 /new 强制切换。最终答案先回复原消息，明确拒绝后主动补发一次。",
-  "whenToUse": "主人要主动给 QQ 群发通知或文字消息、回复通过 QQ 群机器人转交的问题、查看连接状态和发送回执时使用。",
-  "version": "1.8.0",
+  "description": "按群选择项目、模型与推理强度；群成员 @ 即独立续聊，达到设置的空闲时长（默认 120 分钟）后新建，也可用 /new 强制切换。最终答案先回复原消息，明确拒绝后主动补发一次。可按群开启发送图片与文件，默认关闭。",
+  "whenToUse": "主人要主动给 QQ 群发通知、文字、图片或文件，回复通过 QQ 群机器人转交的问题，查看连接状态和发送回执时使用。发送图片或文件前需在插件设置中为目标群单独开启对应开关。",
+  "version": "1.9.0",
   "kind": "chip",
-  "releaseNotes": "新增群内 /new 指令：带问题时立即使用新会话，仅发指令时从下次提问开始新会话。旧任务仍可回复原消息。",
+  "releaseNotes": "新增向 QQ 群发送图片和文件：回复原消息与主人主动群发均支持文字、图片、文件及组合，单个图片最大 20 MiB、文件最大 64 MiB、单次最多 4 项。每个群需在设置中单独勾选「允许发送图片」「允许发送文件/文档」，默认关闭。图片和文件通过 Cindy 顶层 attachments 交接，发送准备完成后自动清理临时副本。",
   "entry": "main.js",
   "icon": "assets/icon.png",
   "command": "QQ群伙伴",
@@ -23,7 +23,10 @@
   "fs": true,
   "agent": {
     "tasks": true,
-    "targets": true
+    "targets": true,
+    "hostTools": [
+      "storage"
+    ]
   },
   "node": {
     "entry": "node/worker.cjs",
@@ -98,7 +101,7 @@
     },
     {
       "name": "reply_to_qq",
-      "description": "原任务可用同一 request_id 连续回复，每条成功后再发送下一条不同的内容。首条引用原消息，后续引用上次回复，每条都 @ 发起人；缺少引用时仅 @。明确拒绝后向原群补发一次；失败或不确定即终止，不得换编号重试。",
+      "description": "向原 QQ 群回复文字、图片、文件或组合，可只发图片/文件而省略文字。所有图片和文件都放在 ghost_call 顶层 attachments 交接（最多 4 项，不要改用 dir）；仅在目标群已开启对应开关时才会发送（默认关闭）。原任务可用同一 request_id 连续回复，每条成功后再发送下一条不同的内容。首条引用原消息，后续引用上次回复，每条文字都 @ 发起人。明确拒绝后仅对未发出的剩余项向原群补发一次；失败或不确定即终止，不得换编号重试。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -110,18 +113,21 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 1800,
-            "description": "发到 QQ 原群的文字答复，最多 1800 字符。"
+            "description": "发到 QQ 原群的文字答复，最多 1800 字符；仅发图片或文件时可省略。"
+          },
+          "cindy_handoff_files": {
+            "type": "array",
+            "description": "由 Cindy 宿主自动填充的对话非媒体文件交接引用，调用方不要手动填写；所有要发送的图片和文件均放在 ghost_call 顶层 attachments 参数中交接。"
           }
         },
         "required": [
-          "request_id",
-          "text"
+          "request_id"
         ]
       }
     },
     {
       "name": "send_group_message",
-      "description": "按主人的明确指令，用指定机器人主动给一个 QQ 群发送文字。无需原消息编号，目标必须为该机器人对应的 group_openid（不是群号）；可先 get_status 查看。需要机器人已连接、入群及 QQ 主动消息权限。群内问答任务禁止调用。相同 request_key 七天内防重复；结果不确定时检查原群，不要换编号重发。返回机器人、AppID、环境、群和消息回执。",
+      "description": "按主人的明确指令，用指定机器人主动给一个 QQ 群发送文字、图片、文件或组合；仅发图片/文件时可省略文字。无需原消息编号，目标必须为该机器人对应的 group_openid（不是群号）；可先 get_status 查看。所有图片和文件都放在 ghost_call 顶层 attachments 交接（最多 4 项，不要改用 dir），且目标群须先在插件设置中开启对应开关（默认关闭）。需要机器人已连接、入群及 QQ 主动消息权限。群内问答任务禁止调用。相同 request_key 七天内防重复；结果不确定时检查原群，不要换编号重发。返回机器人、AppID、环境、群和消息回执。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -146,7 +152,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 1800,
-            "description": "主人要求发送的文字，最多 1800 字符。"
+            "description": "主人要求发送的文字，最多 1800 字符；仅发图片或文件时可省略。"
           },
           "request_key": {
             "type": "string",
@@ -154,12 +160,15 @@
             "maxLength": 80,
             "pattern": "^[A-Za-z0-9_-]+$",
             "description": "本次发送唯一编号，由 AI 生成；查询同一发送须复用此编号。七天后过期，每次新的发送使用新编号。"
+          },
+          "cindy_handoff_files": {
+            "type": "array",
+            "description": "由 Cindy 宿主自动填充的对话非媒体文件交接引用，调用方不要手动填写；所有要发送的图片和文件均放在 ghost_call 顶层 attachments 参数中交接。"
           }
         },
         "required": [
           "bot_id",
           "group_openid",
-          "text",
           "request_key"
         ]
       }

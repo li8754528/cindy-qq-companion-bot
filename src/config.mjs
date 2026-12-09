@@ -20,7 +20,8 @@ export function groupsFrom(raw) {
     seen.add(g.groupOpenid);
     const projectId = g.projectId || '';
     if (typeof projectId !== 'string' || projectId.length > 4096 || projectId.includes('\u0000')) invalid('项目标识无效。');
-    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route)};
+    // Both outbound switches are opt-in per group; a missing field means closed.
+    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route),allowSendImages:g.allowSendImages===true,allowSendFiles:g.allowSendFiles===true};
   });
 }
 export function fleetConfig(raw = {}) {
