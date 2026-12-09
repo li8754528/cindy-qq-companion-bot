@@ -47,7 +47,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.7.1";
+  var PLUGIN_VERSION = "1.8.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
@@ -175,13 +175,13 @@
       return JSON.stringify([this.host.botId || "bot1", j.appId, !!j.sandbox, j.groupId, j.senderId, j.configKey]);
     }
     bindTalk(j) {
-      const key = this.conversationKey(j);
-      let h = this.histories.findLast((h2) => h2.key === key && this.now() - h2.updatedAt < this.cfg.idleMinutes * 6e4 && !this.jobs.some((x) => x.talkId === h2.id && x.nativeSubmissionUnknown));
-      if (!h) {
-        this.histories = this.histories.filter((h2) => this.now() - h2.updatedAt < this.cfg.idleMinutes * 6e4 || this.jobs.some((j2) => j2.talkId === h2.id && j2.finalEligible));
-        if (this.histories.length >= 80) throw fault("SESSION_LIMIT", "\u8FDE\u7EED\u4F1A\u8BDD\u5DF2\u6EE1\uFF0C\u672A\u521B\u5EFA\u4EFB\u52A1\uFF1B\u8BF7\u7ED3\u675F\u95F2\u7F6E\u4F1A\u8BDD\u3002");
-        h = { id: crypto.randomUUID(), key, groupId: j.groupId, senderId: j.senderId, updatedAt: this.now(), accepted: false };
-        this.histories.push(h);
+      const key = this.conversationKey(j), now = this.now(), idleMs = this.cfg.idleMinutes * 6e4;
+      let h = this.histories.findLast((h2) => h2.key === key);
+      if (!h || now - h.updatedAt >= idleMs || this.jobs.some((x) => x.talkId === h.id && x.nativeSubmissionUnknown)) {
+        const remaining = this.histories.filter((h2) => h2.key !== key && (now - h2.updatedAt < idleMs || this.jobs.some((j2) => j2.talkId === h2.id && j2.finalEligible)));
+        if (remaining.length >= 80) throw fault("SESSION_LIMIT", "\u8FDE\u7EED\u4F1A\u8BDD\u5DF2\u6EE1\uFF0C\u672A\u521B\u5EFA\u4EFB\u52A1\uFF1B\u8BF7\u7ED3\u675F\u95F2\u7F6E\u4F1A\u8BDD\u3002");
+        h = { id: crypto.randomUUID(), key, groupId: j.groupId, senderId: j.senderId, updatedAt: now, accepted: false };
+        this.histories = [...remaining, h];
       }
       j.talkId = h.id;
       return h;
@@ -258,24 +258,22 @@
         await this.save();
         return;
       }
-      const cfg = this.groupConfig(m.groupId), text = typeof m.text === "string" ? m.text.trim() : "";
+      const cfg = this.groupConfig(m.groupId), rawText = typeof m.text === "string" ? m.text.trim() : "";
+      const mention = /^<@!?(\d+)>/.exec(rawText);
+      const commandText = mention?.[1] === m.appId ? rawText.slice(mention[0].length).trimStart() : rawText;
+      const newSession = /^\/new(?:\s|$)/.test(commandText);
+      const text = newSession ? commandText.slice(4).trim() : rawText;
       const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
-      const j = { id, appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount, text, state: "queued", finalEligible: false, ...cfg ? { projectId: cfg.projectId, route: cfg.route, configKey: JSON.stringify([cfg.projectId, cfg.route]) } : {} };
+      const j = { id, appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount, text, ...newSession ? { newSession } : {}, state: "queued", finalEligible: false, ...cfg ? { projectId: cfg.projectId, route: cfg.route, configKey: JSON.stringify([cfg.projectId, cfg.route]) } : {} };
       if (!cfg?.projectId || !cfg.route) {
         j.state = "failed";
         j.code = "GROUP_CONFIG_REQUIRED";
-      } else if (!text && !imageCount || text.length > 12e3 || m.hasAttachments && (!imageCount || m.attachmentCode)) {
+      } else if (!newSession && !text && !imageCount || rawText.length > 12e3 || m.hasAttachments && (!imageCount || m.attachmentCode)) {
         j.state = "failed";
         j.code = m.attachmentCode || "QUESTION_CONTENT_INVALID";
       } else if (this.jobs.filter((j2) => ["queued", "sending"].includes(j2.state)).length >= 12) {
         j.state = "failed";
         j.code = "QUEUE_FULL";
-      }
-      if (j.state === "queued") try {
-        this.bindTalk(j);
-      } catch (e) {
-        j.state = "failed";
-        j.code = e.code;
       }
       this.jobs.push(j);
       await this.save();
@@ -291,43 +289,58 @@
       if (!j) return;
       this.pumping = true;
       const guard = () => {
-        if (!this.jobs.includes(j) || !this.matches(j) || j.state === "cancelled") throw fault("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.jobs.includes(j) || !this.matches(j) || j.state === "cancelled" || j.state === "failed") throw fault("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
       };
       try {
         const current = this.groupConfig(j.groupId);
         if (JSON.stringify([current?.projectId, current?.route]) !== j.configKey) throw fault("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u6216\u6A21\u578B\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0 @\u3002");
-        await this.host.resolve(j.projectId);
-        guard();
-        let attachments;
-        if (j.imageCount) {
-          if (!await this.host.imageSupport?.()) throw fault("IMAGE_HOST_UNSUPPORTED", "\u5BBF\u4E3B\u6CA1\u6709\u56FE\u7247\u6295\u9012\u80FD\u529B\u3002");
-          attachments = await this.host.images(j, this.connectionEpoch);
-          guard();
-          if (attachments?.length !== j.imageCount) throw fault("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u672A\u5B8C\u6574\u83B7\u53D6\u3002");
+        const resetOnly = j.newSession === true && !j.text && !j.imageCount;
+        if (j.newSession === true) {
+          const key = this.conversationKey(j);
+          this.histories = this.histories.filter((h) => h.key !== key);
+          if (resetOnly) {
+            j.state = "cancelled";
+            j.code = "SESSION_RESET";
+            delete j.text;
+          }
+          await this.save();
         }
-        const h = this.jobs.some((x) => x !== j && x.talkId === j.talkId && x.nativeSubmissionUnknown) ? this.bindTalk(j) : this.talkFor(j);
-        if (!h) throw fault("SESSION_UNAVAILABLE", "\u4F1A\u8BDD\u5DF2\u7ED3\u675F\u3002");
-        j.state = "sending";
-        j.sendKey = j.id;
-        await this.save();
-        guard();
-        this.targetFlight = this.host.send({ taskId: h.taskId, projectId: j.projectId, route: j.route, requestKey: j.sendKey, text: this.prompt(j), ...attachments ? { attachments } : {} }, guard);
-        const receipt = await this.targetFlight;
-        guard();
-        if (receipt.accepted !== true || typeof receipt.taskId !== "string" || !receipt.taskId) throw fault("DELIVERY_UNCERTAIN", "\u95EE\u9898\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
-        h.taskId = receipt.taskId;
-        h.updatedAt = this.now();
-        h.accepted = true;
-        j.taskId = receipt.taskId;
-        if (receipt.runId) j.runId = receipt.runId;
-        j.state = "waiting";
-        j.finalEligible = true;
-        j.slotReleased = true;
-        j.blockMember = false;
-        delete j.text;
-        await this.save();
+        if (!resetOnly) {
+          guard();
+          await this.host.resolve(j.projectId);
+          guard();
+          let attachments;
+          if (j.imageCount) {
+            if (!await this.host.imageSupport?.()) throw fault("IMAGE_HOST_UNSUPPORTED", "\u5BBF\u4E3B\u6CA1\u6709\u56FE\u7247\u6295\u9012\u80FD\u529B\u3002");
+            guard();
+            attachments = await this.host.images(j, this.connectionEpoch);
+            guard();
+            if (attachments?.length !== j.imageCount) throw fault("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u672A\u5B8C\u6574\u83B7\u53D6\u3002");
+          }
+          const h = this.bindTalk(j);
+          j.state = "sending";
+          j.sendKey = j.id;
+          await this.save();
+          guard();
+          this.targetFlight = this.host.send({ taskId: h.taskId, projectId: j.projectId, route: j.route, requestKey: j.sendKey, text: this.prompt(j), ...attachments ? { attachments } : {} }, guard);
+          const receipt = await this.targetFlight;
+          guard();
+          if (receipt.accepted !== true || typeof receipt.taskId !== "string" || !receipt.taskId) throw fault("DELIVERY_UNCERTAIN", "\u95EE\u9898\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
+          h.taskId = receipt.taskId;
+          h.updatedAt = this.now();
+          h.accepted = true;
+          j.taskId = receipt.taskId;
+          if (receipt.runId) j.runId = receipt.runId;
+          j.state = "waiting";
+          j.finalEligible = true;
+          j.slotReleased = true;
+          j.blockMember = false;
+          delete j.text;
+          await this.save();
+        }
       } catch (e) {
-        if (j.state !== "cancelled") {
+        if (j.code === "SESSION_RESET") throw e;
+        if (j.state !== "cancelled" && j.state !== "failed") {
           j.nativeSubmissionUnknown = j.state === "sending" && !e.beforeSend;
           j.state = j.nativeSubmissionUnknown ? "uncertain" : "failed";
           j.blockMember = !!j.nativeSubmissionUnknown;
@@ -611,6 +624,11 @@
       const b = this.controllers.get(id);
       if (!b) throw fault("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
       b.histories = [];
+      for (const job of b.jobs) if (job.state === "queued") {
+        job.state = "failed";
+        job.code = "SESSION_UNAVAILABLE";
+        delete job.text;
+      }
       await b.save();
       this.changed();
       return this.snapshot();

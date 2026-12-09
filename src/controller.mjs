@@ -1,5 +1,5 @@
 import {groupsFrom,idleMinutesFrom} from './config.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.7.1',TALK_IDLE_MS=2*60*60*1000;
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.8.0',TALK_IDLE_MS=2*60*60*1000;
 const DONE=new Set(['replied','failed','cancelled','expired','no_reply','uncertain']);
 const SEND_STATES=new Set(['replying','proactive_sending']);
 const STATES=new Set([...DONE,'queued','sending','waiting','replying','reply_rejected','proactive_sending']);
@@ -51,11 +51,14 @@ export class BridgeController {
   groupConfig(id){return this.cfg.groups.find(g=>g.groupOpenid===id);}
   conversationKey(j){return JSON.stringify([this.host.botId||'bot1',j.appId,!!j.sandbox,j.groupId,j.senderId,j.configKey]);}
   bindTalk(j){
-    const key=this.conversationKey(j);let h=this.histories.findLast(h=>h.key===key&&this.now()-h.updatedAt<this.cfg.idleMinutes*60000&&!this.jobs.some(x=>x.talkId===h.id&&x.nativeSubmissionUnknown));
-    if(!h){
-      this.histories=this.histories.filter(h=>this.now()-h.updatedAt<this.cfg.idleMinutes*60000||this.jobs.some(j=>j.talkId===h.id&&j.finalEligible));
-      if(this.histories.length>=80)throw fault('SESSION_LIMIT','连续会话已满，未创建任务；请结束闲置会话。');
-      h={id:crypto.randomUUID(),key,groupId:j.groupId,senderId:j.senderId,updatedAt:this.now(),accepted:false};this.histories.push(h);
+    const key=this.conversationKey(j), now=this.now(), idleMs=this.cfg.idleMinutes*60000;
+    let h=this.histories.findLast(h=>h.key===key);
+    if(!h||now-h.updatedAt>=idleMs||this.jobs.some(x=>x.talkId===h.id&&x.nativeSubmissionUnknown)){
+      // Retire the old routing entry, not the previous task or its QQ requests.
+      const remaining=this.histories.filter(h=>h.key!==key&&(now-h.updatedAt<idleMs||this.jobs.some(j=>j.talkId===h.id&&j.finalEligible)));
+      if(remaining.length>=80)throw fault('SESSION_LIMIT','连续会话已满，未创建任务；请结束闲置会话。');
+      h={id:crypto.randomUUID(),key,groupId:j.groupId,senderId:j.senderId,updatedAt:now,accepted:false};
+      this.histories=[...remaining,h];
     }
     j.talkId=h.id;return h;
   }
@@ -86,13 +89,17 @@ export class BridgeController {
     if(this.jobs.some(j=>j.id===id)||this.jobs.some(j=>j.legacy&&j.appId===m.appId&&j.messageId===m.messageId))return;
     if(!this.groups.some(g=>g.id===m.groupId))this.groups.push({id:m.groupId,firstSeenAt:this.now()});this.groups=this.groups.slice(-40);
     if(this.jobs.length>=200){this.connectionCode='INBOX_FULL';this.changed();await this.save();return;}
-    const cfg=this.groupConfig(m.groupId),text=typeof m.text==='string'?m.text.trim():'';
+    const cfg=this.groupConfig(m.groupId),rawText=typeof m.text==='string'?m.text.trim():'';
+    // QQ can include its own leading @ marker in the text of a trusted group-at event.
+    const mention=/^<@!?(\d+)>/.exec(rawText);
+    const commandText=mention?.[1]===m.appId?rawText.slice(mention[0].length).trimStart():rawText;
+    const newSession=/^\/new(?:\s|$)/.test(commandText);
+    const text=newSession?commandText.slice(4).trim():rawText;
     const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
-    const j={id,appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,state:'queued',finalEligible:false,...cfg?{projectId:cfg.projectId,route:cfg.route,configKey:JSON.stringify([cfg.projectId,cfg.route])}:{}};
+    const j={id,appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,...newSession?{newSession}: {},state:'queued',finalEligible:false,...cfg?{projectId:cfg.projectId,route:cfg.route,configKey:JSON.stringify([cfg.projectId,cfg.route])}:{}};
     if(!cfg?.projectId||!cfg.route){j.state='failed';j.code='GROUP_CONFIG_REQUIRED';}
-    else if((!text&&!imageCount)||text.length>12000||(m.hasAttachments&&(!imageCount||m.attachmentCode))){j.state='failed';j.code=m.attachmentCode||'QUESTION_CONTENT_INVALID';}
+    else if((!newSession&&!text&&!imageCount)||rawText.length>12000||(m.hasAttachments&&(!imageCount||m.attachmentCode))){j.state='failed';j.code=m.attachmentCode||'QUESTION_CONTENT_INVALID';}
     else if(this.jobs.filter(j=>['queued','sending'].includes(j.state)).length>=12){j.state='failed';j.code='QUEUE_FULL';}
-    if(j.state==='queued')try{this.bindTalk(j);}catch(e){j.state='failed';j.code=e.code;}
     this.jobs.push(j);await this.save();this.changed();await this.pump();
   }
   prompt(j){return JSON.stringify({request_id:j.id,question:j.text});}
@@ -101,21 +108,31 @@ export class BridgeController {
     // execution order; a missing final QQ answer must never hold new inputs.
     if(this.pumping||!this.cfg.enabled||this.connection!=='connected')return;
     const j=this.jobs.find(j=>j.state==='queued');if(!j)return;this.pumping=true;
-    const guard=()=>{if(!this.jobs.includes(j)||!this.matches(j)||j.state==='cancelled')throw fault('CONFIG_CHANGED','原机器人配置已改变，未发送。');};
+    const guard=()=>{if(!this.jobs.includes(j)||!this.matches(j)||j.state==='cancelled'||j.state==='failed')throw fault('CONFIG_CHANGED','原机器人配置已改变，未发送。');};
     try{
       const current=this.groupConfig(j.groupId);if(JSON.stringify([current?.projectId,current?.route])!==j.configKey)throw fault('GROUP_CONFIG_CHANGED','群项目或模型配置已改变，请重新 @。');
-      await this.host.resolve(j.projectId);guard();
-      let attachments;if(j.imageCount){if(!await this.host.imageSupport?.())throw fault('IMAGE_HOST_UNSUPPORTED','宿主没有图片投递能力。');attachments=await this.host.images(j,this.connectionEpoch);guard();if(attachments?.length!==j.imageCount)throw fault('IMAGE_TRANSFER_INVALID','图片未完整获取。');}
-      // Inputs may have been buffered before an earlier Host ACK was lost.
-      // Rotate their binding too, rather than reusing an uncertain task.
-      const h=this.jobs.some(x=>x!==j&&x.talkId===j.talkId&&x.nativeSubmissionUnknown)?this.bindTalk(j):this.talkFor(j);if(!h)throw fault('SESSION_UNAVAILABLE','会话已结束。');
-      j.state='sending';j.sendKey=j.id;await this.save();guard();
-      this.targetFlight=this.host.send({taskId:h.taskId,projectId:j.projectId,route:j.route,requestKey:j.sendKey,text:this.prompt(j),...attachments?{attachments}:{}},guard);
-      const receipt=await this.targetFlight;guard();
-      if(receipt.accepted!==true||typeof receipt.taskId!=='string'||!receipt.taskId)throw fault('DELIVERY_UNCERTAIN','问题受理结果不确定，未重发。');
-      h.taskId=receipt.taskId;h.updatedAt=this.now();h.accepted=true;j.taskId=receipt.taskId;if(receipt.runId)j.runId=receipt.runId;
-      j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;delete j.text;await this.save();
-    }catch(e){if(j.state!=='cancelled'){j.nativeSubmissionUnknown=j.state==='sending'&&!e.beforeSend;j.state=j.nativeSubmissionUnknown?'uncertain':'failed';j.blockMember=!!j.nativeSubmissionUnknown;j.code=e.code||'DELIVERY_UNCERTAIN';j.finalEligible=false;delete j.text;await this.save();}}
+      const resetOnly=j.newSession===true&&!j.text&&!j.imageCount;
+      if(j.newSession===true){
+        // Apply the reset in queue order, before any project or image preflight.
+        // Old tasks keep their QQ request bindings even if the new input fails.
+        const key=this.conversationKey(j);
+        this.histories=this.histories.filter(h=>h.key!==key);
+        if(resetOnly){j.state='cancelled';j.code='SESSION_RESET';delete j.text;}
+        await this.save();
+      }
+      if(!resetOnly){
+        guard();await this.host.resolve(j.projectId);guard();
+        let attachments;if(j.imageCount){if(!await this.host.imageSupport?.())throw fault('IMAGE_HOST_UNSUPPORTED','宿主没有图片投递能力。');guard();attachments=await this.host.images(j,this.connectionEpoch);guard();if(attachments?.length!==j.imageCount)throw fault('IMAGE_TRANSFER_INVALID','图片未完整获取。');}
+        // Bind at dispatch so buffered inputs see resets and lost ACKs in FIFO order.
+        const h=this.bindTalk(j);
+        j.state='sending';j.sendKey=j.id;await this.save();guard();
+        this.targetFlight=this.host.send({taskId:h.taskId,projectId:j.projectId,route:j.route,requestKey:j.sendKey,text:this.prompt(j),...attachments?{attachments}:{}},guard);
+        const receipt=await this.targetFlight;guard();
+        if(receipt.accepted!==true||typeof receipt.taskId!=='string'||!receipt.taskId)throw fault('DELIVERY_UNCERTAIN','问题受理结果不确定，未重发。');
+        h.taskId=receipt.taskId;h.updatedAt=this.now();h.accepted=true;j.taskId=receipt.taskId;if(receipt.runId)j.runId=receipt.runId;
+        j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;delete j.text;await this.save();
+      }
+    }catch(e){if(j.code==='SESSION_RESET')throw e;if(j.state!=='cancelled'&&j.state!=='failed'){j.nativeSubmissionUnknown=j.state==='sending'&&!e.beforeSend;j.state=j.nativeSubmissionUnknown?'uncertain':'failed';j.blockMember=!!j.nativeSubmissionUnknown;j.code=e.code||'DELIVERY_UNCERTAIN';j.finalEligible=false;delete j.text;await this.save();}}
     finally{this.targetFlight=null;this.pumping=false;this.changed();}
     await this.pump();
   }

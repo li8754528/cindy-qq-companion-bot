@@ -75,7 +75,17 @@ export class BridgeFleet {
     try { await run; } finally { this.repairing = false; }
   }
   async tick() { await this.recover(); for (const b of this.controllers.values()) await b.tick(); }
-  async clearHistory(id) { const b = this.controllers.get(id); if (!b) throw fault("BOT_CONFIG_INVALID", "机器人编号无效。"); b.histories = []; await b.save(); this.changed(); return this.snapshot(); }
+  async clearHistory(id) {
+    const b = this.controllers.get(id);
+    if (!b) throw fault("BOT_CONFIG_INVALID", "机器人编号无效。");
+    b.histories = [];
+    // Previously bound queue entries lost their route on clear. Preserve that
+    // behavior with dispatch-time routing; only new inputs may start a task.
+    for (const job of b.jobs) if (job.state === 'queued') {
+      job.state = 'failed'; job.code = 'SESSION_UNAVAILABLE'; delete job.text;
+    }
+    await b.save(); this.changed(); return this.snapshot();
+  }
   async clearBot(id) {
     const run = this.configuring.then(async () => {
       const b = this.controllers.get(id);
