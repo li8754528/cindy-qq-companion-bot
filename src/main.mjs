@@ -24,13 +24,36 @@ const defaultSupport = async () => {
   const caps = await cindy.tasks?.capabilities?.();
   if (!['get','send'].every(op=>caps?.operations?.includes(op)&&typeof cindy.tasks?.[op]==='function') || !['list','resolve','send','get'].every(op=>typeof cindy.targets?.[op]==='function')) throw fault('HOST_UNSUPPORTED','当前 Cindy 缺少项目投递或独立任务续聊能力。');
 };
+const beforeSendFault = (code, message) => Object.assign(fault(code, message), {beforeSend:true});
+const quietSubmittingTasks = new Set();
+let quietNoticeTimer, quietNoticePending=false;
+async function warnQuiet() {
+  if(quietNoticeTimer!==undefined){quietNoticePending=true;return;}
+  try {
+    const result=await cindy.send({type:'notify',tone:'warning',text:'QQ 群消息需要处理，请查看 QQ 群伙伴状态或插件详情的「后台任务」。'});
+    if(result?.ok===false && typeof result.message==='string' && result.message.startsWith('提示过于频繁'))quietNoticePending=true;
+  } catch { return; }
+  quietNoticeTimer=setTimeout(()=>{quietNoticeTimer=undefined;if(quietNoticePending){quietNoticePending=false;void warnQuiet();}},5100);
+}
+async function quietProject(projectId) {
+  const caps = await cindy.tasks.capabilities();
+  if (caps?.hiddenTasks !== true || caps?.imProjects !== true || caps?.imProjectOverrides !== true ||
+      !['create','get','send'].every(op=>caps.operations?.includes(op) && typeof cindy.tasks?.[op] === 'function') ||
+      typeof cindy.tasks.imProjects !== 'function')
+    throw beforeSendFault('QUIET_UNAVAILABLE','当前 Cindy 不支持静默后台任务，请更新宿主或关闭静默运行。');
+  const normalize = path => /^[a-z]:[\\/]|^\\\\/i.test(path) ? path.replaceAll('\\','/').replace(/\/+$/,'').toLowerCase() : path.replace(/\/+$/,'');
+  const projects = await cindy.tasks.imProjects({});
+  const project = projects?.projects?.find(p=>typeof p.directory==='string' && normalize(p.directory)===normalize(projectId));
+  if (!project?.id) throw beforeSendFault('QUIET_PROJECT_UNAVAILABLE','项目不在 Cindy 的 IM 项目列表中，请先登记项目。');
+  return project.id;
+}
 // Omit creation permission so the Host applies the owner's task preference.
 async function sendQuestion(params, assertCurrent) {
   assertCurrent();await defaultSupport();assertCurrent();
   let task;
   if(params.taskId)try {
     task=await getHostTask(params.taskId);assertCurrent();
-    if(task.status!=='active')task=null;
+    if(task.status!=='active'||(params.quiet && task.hidden!==true))task=null;
   } catch(error) {if(error.code==='TASK_NOT_FOUND')task=null;else {error.beforeSend=true;throw error;}}
   if(task) {
     const caps=await cindy.tasks.capabilities();
@@ -38,9 +61,25 @@ async function sendQuestion(params, assertCurrent) {
     try {const selected=await cindy.tasks.setModel({taskId:task.taskId,expectedRevision:task.revision,route:params.route});task=selected.task;assertCurrent();}
     catch(error) {error.beforeSend=true;throw error;}
     if(!task||task.taskId!==params.taskId)throw Object.assign(fault('TASK_SOURCE_CONFLICT','任务回执不匹配。'),{beforeSend:true});
-    const run=await cindy.tasks.send({taskId:task.taskId,expectedRevision:task.revision,requestKey:params.requestKey,text:params.text,...(params.attachments?{attachments:params.attachments}:{})});
+    if(params.quiet && task.hidden!==true)throw beforeSendFault('TARGET_NOT_HIDDEN','任务已显示到列表，请重新发送群消息。');
+    if(params.quiet)quietSubmittingTasks.add(task.taskId);
+    let run;try {run=await cindy.tasks.send({taskId:task.taskId,expectedRevision:task.revision,requestKey:params.requestKey,text:params.text,...(params.attachments?{attachments:params.attachments}:{})});}finally{if(params.quiet)quietSubmittingTasks.delete(task.taskId);}
     if(!run?.runId)throw fault('DELIVERY_UNCERTAIN','任务受理结果不确定，未重发。');
     return {accepted:true,taskId:task.taskId,runId:run.runId};
+  }
+  if(params.quiet) {
+    const imProject=await quietProject(params.projectId);assertCurrent();
+    const imOverride={route:params.route,...(params.quietPermission&&params.quietPermission!=='follow'?{permissionMode:params.quietPermission,...(params.quietGrant?{permissionGrant:params.quietGrant}:{})}:{})};
+    const created=await cindy.tasks.create({requestKey:params.requestKey+'-task',title:'QQ 成员连续会话',hidden:true,imProject,imOverride});
+    assertCurrent();
+    if(!created?.taskId||created.hidden!==true||!Number.isInteger(created.revision))throw beforeSendFault('TARGET_NOT_HIDDEN','未取得后台任务，群消息尚未投递。');
+    await recordSource(created.taskId);assertCurrent();
+    const current=await getHostTask(created.taskId);assertCurrent();
+    if(current.hidden!==true||current.status!=='active'||current.revision!==created.revision)throw beforeSendFault('TARGET_NOT_HIDDEN','后台任务已改变，群消息尚未投递。');
+    quietSubmittingTasks.add(created.taskId);
+    let run;try {run=await cindy.tasks.send({taskId:created.taskId,expectedRevision:created.revision,requestKey:params.requestKey,text:params.text,...(params.attachments?{attachments:params.attachments}:{})});}finally{quietSubmittingTasks.delete(created.taskId);}
+    if(!run?.runId||run.taskId!==created.taskId)throw fault('DELIVERY_UNCERTAIN','后台任务受理结果不确定，未重发。');
+    return {accepted:true,taskId:created.taskId,runId:run.runId};
   }
   const receipt=await cindy.targets.send({target:{kind:'project',id:params.projectId},requestKey:params.requestKey,text:params.text,title:'QQ 成员连续会话',route:params.route,delivery:'queue',...(params.attachments?{attachments:params.attachments}:{})});
   if(!receipt?.accepted||!receipt.taskId)throw fault('DELIVERY_UNCERTAIN','项目投递结果不确定，未重发。');
@@ -65,7 +104,7 @@ async function ownerSession(id){
 const controller = new BridgeFleet({forBot:id=>({
   botId:id,read:()=>stores.get(id).read(),write:state=>stores.get(id).write(state),
   resolve:projectId=>cindy.targets.resolve({target:{kind:'project',id:projectId}}),
-  send:sendQuestion,defaultSupport,imageSupport,
+  send:sendQuestion,defaultSupport,imageSupport,warnQuiet,
   getRun:async runId=>{const caps=await cindy.tasks.capabilities();if(!caps.operations?.includes('getRun')||typeof cindy.tasks.getRun!=='function')throw fault('HOST_UNSUPPORTED','缺少原生运行状态读取能力。');return cindy.tasks.getRun({runId});},
   images:(job,epoch)=>collectImages(controller.controllers.get(id).host.node,job,epoch),
   prepareMedia:async params=>{
@@ -173,7 +212,7 @@ async function selfCheck() {
   if (!bootError) {
     // Recover only a proven accepted project receipt. found:false/pending is
     // not evidence of non-submission and never triggers a second send.
-    for(const b of controller.controllers.values())for(const j of b.jobs)if(!j.legacy&&j.nativeSubmissionUnknown&&j.projectId&&j.sendKey){
+    for(const b of controller.controllers.values())for(const j of b.jobs)if(!j.legacy&&!j.quiet&&j.nativeSubmissionUnknown&&j.projectId&&j.sendKey){
       try {
         const receipt=await cindy.targets.get({requestKey:j.sendKey});
         if(receipt.found===true&&receipt.status==='accepted'&&receipt.target?.kind==='project'&&receipt.target.id===j.projectId&&typeof receipt.taskId==='string'&&receipt.taskId&&receipt.taskId.length<=160){
@@ -222,6 +261,21 @@ channel.onmessage = async event => {
         else {
           if (bootError) throw fault(bootError.code, bootError.message);
           if (msg.action === "reload") { await controller.configure(await (await fetch("/kv")).json(), msg.botId); data = snapshot(); }
+          else if(msg.action==='quiet-prepare') {
+            const group=controller.config.bots.find(b=>b.id===msg.botId)?.groups.find(g=>g.groupOpenid===msg.groupId);
+            if(!group?.projectId||!group.route)throw fault('GROUP_CONFIG_REQUIRED','请先为群选择项目和模型。');
+            if(!['follow','ask','auto','bypassPermissions'].includes(msg.permission))throw fault('BOT_CONFIG_INVALID','静默任务权限无效。');
+            const imProject=await quietProject(group.projectId);
+            if(msg.permission==='follow')data={};
+            else {
+              if(typeof cindy.tasks.confirmImPermission!=='function')throw fault('QUIET_UNAVAILABLE','当前 Cindy 不支持确认静默任务权限。');
+              const confirmation=await cindy.tasks.confirmImPermission({imProject,permissionMode:msg.permission,conversation:{label:group.label||'QQ 群',kind:'group'},...(msg.mobilePageId?{mobilePageId:msg.mobilePageId}:{})});
+              if(confirmation?.granted!==true)throw fault('CONFIRMATION_REQUIRED','未确认权限，静默运行设置未更改。');
+              data=confirmation.grant?{grant:confirmation.grant}:{};
+            }
+            const current=controller.config.bots.find(b=>b.id===msg.botId)?.groups.find(g=>g.groupOpenid===msg.groupId);
+            if(!current || current.projectId!==group.projectId || JSON.stringify(current.route)!==JSON.stringify(group.route))throw fault('GROUP_CONFIG_CHANGED','群项目或模型已改变，请重新设置静默运行。');
+          }
           else if(msg.action==='pick-model'){if(typeof cindy.pickModel!=='function')throw fault('HOST_UNSUPPORTED','当前 Cindy 缺少统一模型选择器，请升级客户端。');data=await cindy.pickModel({allowRemote:false,...(msg.initial?{initial:msg.initial}:{}),...(msg.mobilePageId?{mobilePageId:msg.mobilePageId}:{})});}
           else if(msg.action==='release-waiting'){const b=controller.controllers.get(msg.botId);if(!b)throw fault('BOT_CONFIG_INVALID','机器人不存在。');await b.releaseWaiting(msg.requestId);data=snapshot();}
           else if (msg.action === "clear-history") { await controller.clearHistory(msg.botId); data = snapshot(); }
@@ -237,6 +291,11 @@ channel.onmessage = async event => {
 };
 cindy.onHostMessage(async msg => {
   await ready;
+  if(msg.type==='event' && ['did-approval-start','did-user-input-start'].includes(msg.name)) {
+    const sessionId=msg.data?.sessionId;
+    if(sessionId && (quietSubmittingTasks.has(sessionId)||[...controller.controllers.values()].some(b=>b.jobs.some(j=>j.quiet&&j.taskId===sessionId&&j.finalEligible))))void warnQuiet();
+    return;
+  }
   if (msg.type === "event" && msg.name === "node-notification" && !bootError) {
     try {
       if (msg.method === "qq/message") await controller.receive(msg.params);

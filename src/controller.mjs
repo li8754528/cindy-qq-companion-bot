@@ -1,10 +1,12 @@
 import {groupsFrom,idleMinutesFrom} from './config.mjs';
 import {mediaErrorMessage,outboundCatalog,outboundPolicy,preparedItems} from './attachments.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.9.0',TALK_IDLE_MS=2*60*60*1000;
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.10.0',TALK_IDLE_MS=2*60*60*1000;
 const DONE=new Set(['replied','failed','cancelled','expired','no_reply','uncertain']);
 const SEND_STATES=new Set(['replying','proactive_sending']);
 const STATES=new Set([...DONE,'queued','sending','waiting','replying','reply_rejected','proactive_sending']);
 const identifier=x=>typeof x==='string'&&x.length>0&&x.length<=256;
+// Preserve legacy conversation keys for groups that have not enabled quiet mode.
+const groupKey=g=>JSON.stringify(g?.quiet?[g.projectId,g.route,true,g.quietPermission,g.quietGrant||'']:[g?.projectId,g?.route]);
 // A stored send intent carries either trimmed text or a count of prepared media.
 const sendContent=j=>(typeof j.finalText==='string'&&j.finalText.trim().length>0)||(Number.isSafeInteger(j.finalMediaCount)&&j.finalMediaCount>0);
 function validateCurrentState(d){
@@ -101,7 +103,7 @@ export class BridgeController {
     const newSession=/^\/new(?:\s|$)/.test(commandText);
     const text=newSession?commandText.slice(4).trim():rawText;
     const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
-    const j={id,appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,...newSession?{newSession}: {},state:'queued',finalEligible:false,...cfg?{projectId:cfg.projectId,route:cfg.route,configKey:JSON.stringify([cfg.projectId,cfg.route])}:{}};
+    const j={id,appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,...newSession?{newSession}: {},state:'queued',finalEligible:false,...cfg?{projectId:cfg.projectId,route:cfg.route,quiet:cfg.quiet,quietPermission:cfg.quietPermission,...cfg.quietGrant?{quietGrant:cfg.quietGrant}:{},configKey:groupKey(cfg)}:{}};
     if(!cfg?.projectId||!cfg.route){j.state='failed';j.code='GROUP_CONFIG_REQUIRED';}
     else if((!newSession&&!text&&!imageCount)||rawText.length>12000||(m.hasAttachments&&(!imageCount||m.attachmentCode))){j.state='failed';j.code=m.attachmentCode||'QUESTION_CONTENT_INVALID';}
     else if(this.jobs.filter(j=>['queued','sending'].includes(j.state)).length>=12){j.state='failed';j.code='QUEUE_FULL';}
@@ -113,9 +115,9 @@ export class BridgeController {
     // execution order; a missing final QQ answer must never hold new inputs.
     if(this.pumping||!this.cfg.enabled||this.connection!=='connected')return;
     const j=this.jobs.find(j=>j.state==='queued');if(!j)return;this.pumping=true;
-    const guard=()=>{if(!this.jobs.includes(j)||!this.matches(j)||j.state==='cancelled'||j.state==='failed')throw fault('CONFIG_CHANGED','原机器人配置已改变，未发送。');};
+    const guard=()=>{if(!this.jobs.includes(j)||!this.matches(j)||j.state==='cancelled'||j.state==='failed')throw fault('CONFIG_CHANGED','原机器人配置已改变，未发送。');if(groupKey(this.groupConfig(j.groupId))!==j.configKey)throw fault('GROUP_CONFIG_CHANGED','群项目、模型或静默设置已改变。');};
     try{
-      const current=this.groupConfig(j.groupId);if(JSON.stringify([current?.projectId,current?.route])!==j.configKey)throw fault('GROUP_CONFIG_CHANGED','群项目或模型配置已改变，请重新 @。');
+      const current=this.groupConfig(j.groupId);if(groupKey(current)!==j.configKey)throw fault('GROUP_CONFIG_CHANGED','群项目、模型或静默设置已改变，请重新 @。');
       const resetOnly=j.newSession===true&&!j.text&&!j.imageCount;
       if(j.newSession===true){
         // Apply the reset in queue order, before any project or image preflight.
@@ -131,13 +133,13 @@ export class BridgeController {
         // Bind at dispatch so buffered inputs see resets and lost ACKs in FIFO order.
         const h=this.bindTalk(j);
         j.state='sending';j.sendKey=j.id;await this.save();guard();
-        this.targetFlight=this.host.send({taskId:h.taskId,projectId:j.projectId,route:j.route,requestKey:j.sendKey,text:this.prompt(j),...attachments?{attachments}:{}},guard);
+        this.targetFlight=this.host.send({taskId:h.taskId,projectId:j.projectId,route:j.route,quiet:j.quiet,quietPermission:j.quietPermission,quietGrant:j.quietGrant,requestKey:j.sendKey,text:this.prompt(j),...attachments?{attachments}:{}},guard);
         const receipt=await this.targetFlight;guard();
         if(receipt.accepted!==true||typeof receipt.taskId!=='string'||!receipt.taskId)throw fault('DELIVERY_UNCERTAIN','问题受理结果不确定，未重发。');
         h.taskId=receipt.taskId;h.updatedAt=this.now();h.accepted=true;j.taskId=receipt.taskId;if(receipt.runId)j.runId=receipt.runId;
         j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;delete j.text;await this.save();
       }
-    }catch(e){if(j.code==='SESSION_RESET')throw e;if(j.state!=='cancelled'&&j.state!=='failed'){j.nativeSubmissionUnknown=j.state==='sending'&&!e.beforeSend;j.state=j.nativeSubmissionUnknown?'uncertain':'failed';j.blockMember=!!j.nativeSubmissionUnknown;j.code=e.code||'DELIVERY_UNCERTAIN';j.finalEligible=false;delete j.text;await this.save();}}
+    }catch(e){if(j.code==='SESSION_RESET')throw e;if(j.state!=='cancelled'&&j.state!=='failed'){j.nativeSubmissionUnknown=j.state==='sending'&&!e.beforeSend;j.state=j.nativeSubmissionUnknown?'uncertain':'failed';j.blockMember=!!j.nativeSubmissionUnknown;j.code=e.code||'DELIVERY_UNCERTAIN';j.finalEligible=false;delete j.text;await this.save();if(j.quiet)this.host.warnQuiet?.();}}
     finally{this.targetFlight=null;this.pumping=false;this.changed();}
     await this.pump();
   }
@@ -227,8 +229,8 @@ export class BridgeController {
   async tick(){
     let dirty=false;
     for(const j of this.jobs.filter(j=>j.state==='waiting')) {
-      if(j.runId&&this.host.getRun)try{const run=await this.host.getRun(j.runId);if(j.state==='waiting'&&j.finalEligible&&this.jobs.includes(j)&&run.runId===j.runId&&run.taskId===j.taskId&&['completed','failed','cancelled','interrupted'].includes(run.status)&&(!j.slotReleased||j.blockMember!==false||j.code!=='MODEL_ENDED_WITHOUT_REPLY')){j.slotReleased=true;j.blockMember=false;j.code='MODEL_ENDED_WITHOUT_REPLY';dirty=true;}}catch{}
-      if(this.now()-j.createdAt>10*60*1000&&!['WAITING_FINAL_ATTENTION','MODEL_ENDED_WITHOUT_REPLY','WAITING_FINAL_RELEASED'].includes(j.code)){j.code='WAITING_FINAL_ATTENTION';dirty=true;}
+      if(j.runId&&this.host.getRun)try{const run=await this.host.getRun(j.runId);if(j.state==='waiting'&&j.finalEligible&&this.jobs.includes(j)&&run.runId===j.runId&&run.taskId===j.taskId&&['completed','failed','cancelled','interrupted'].includes(run.status)&&(!j.slotReleased||j.blockMember!==false||j.code!=='MODEL_ENDED_WITHOUT_REPLY')){j.slotReleased=true;j.blockMember=false;j.code='MODEL_ENDED_WITHOUT_REPLY';dirty=true;if(j.quiet)this.host.warnQuiet?.();}}catch{}
+      if(this.now()-j.createdAt>10*60*1000&&!['WAITING_FINAL_ATTENTION','MODEL_ENDED_WITHOUT_REPLY','WAITING_FINAL_RELEASED'].includes(j.code)){j.code='WAITING_FINAL_ATTENTION';dirty=true;if(j.quiet)this.host.warnQuiet?.();}
     }
     // Retain unresolved and uncertainty identities; only settled, expired rows
     // are dropped, mirroring the FIFO filter applied when new input arrives.

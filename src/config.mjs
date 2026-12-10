@@ -20,8 +20,11 @@ export function groupsFrom(raw) {
     seen.add(g.groupOpenid);
     const projectId = g.projectId || '';
     if (typeof projectId !== 'string' || projectId.length > 4096 || projectId.includes('\u0000')) invalid('项目标识无效。');
-    // Both outbound switches are opt-in per group; a missing field means closed.
-    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route),allowSendImages:g.allowSendImages===true,allowSendFiles:g.allowSendFiles===true};
+    if (g.quiet !== undefined && typeof g.quiet !== 'boolean') invalid('静默运行设置无效。');
+    if (g.quietPermission !== undefined && !['follow','ask','auto','bypassPermissions'].includes(g.quietPermission)) invalid('静默任务权限无效。');
+    if (g.quietGrant !== undefined && (typeof g.quietGrant !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(g.quietGrant))) invalid('静默任务授权无效。');
+    // Missing switches preserve the behavior of existing groups.
+    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route),allowSendImages:g.allowSendImages===true,allowSendFiles:g.allowSendFiles===true,quiet:g.quiet===true,quietPermission:g.quietPermission||'follow',...(g.quietGrant?{quietGrant:g.quietGrant}:{})};
   });
 }
 export function fleetConfig(raw = {}) {

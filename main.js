@@ -24,7 +24,10 @@
       seen.add(g.groupOpenid);
       const projectId = g.projectId || "";
       if (typeof projectId !== "string" || projectId.length > 4096 || projectId.includes("\0")) invalid("\u9879\u76EE\u6807\u8BC6\u65E0\u6548\u3002");
-      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true };
+      if (g.quiet !== void 0 && typeof g.quiet !== "boolean") invalid("\u9759\u9ED8\u8FD0\u884C\u8BBE\u7F6E\u65E0\u6548\u3002");
+      if (g.quietPermission !== void 0 && !["follow", "ask", "auto", "bypassPermissions"].includes(g.quietPermission)) invalid("\u9759\u9ED8\u4EFB\u52A1\u6743\u9650\u65E0\u6548\u3002");
+      if (g.quietGrant !== void 0 && (typeof g.quietGrant !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(g.quietGrant))) invalid("\u9759\u9ED8\u4EFB\u52A1\u6388\u6743\u65E0\u6548\u3002");
+      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true, quiet: g.quiet === true, quietPermission: g.quietPermission || "follow", ...g.quietGrant ? { quietGrant: g.quietGrant } : {} };
     });
   }
   function fleetConfig(raw = {}) {
@@ -159,12 +162,13 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.9.0";
+  var PLUGIN_VERSION = "1.10.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
   var STATES = /* @__PURE__ */ new Set([...DONE, "queued", "sending", "waiting", "replying", "reply_rejected", "proactive_sending"]);
   var identifier = (x) => typeof x === "string" && x.length > 0 && x.length <= 256;
+  var groupKey = (g) => JSON.stringify(g?.quiet ? [g.projectId, g.route, true, g.quietPermission, g.quietGrant || ""] : [g?.projectId, g?.route]);
   var sendContent = (j) => typeof j.finalText === "string" && j.finalText.trim().length > 0 || Number.isSafeInteger(j.finalMediaCount) && j.finalMediaCount > 0;
   function validateCurrentState(d) {
     if (!Array.isArray(d.histories) || d.histories.length > 80 || new Set(d.jobs.map((j) => j?.id)).size !== d.jobs.length) throw fault2("STATE_INVALID", "\u4F1A\u8BDD\u6216\u8BF7\u6C42\u8EAB\u4EFD\u635F\u574F\u3002");
@@ -383,7 +387,7 @@
       const newSession = /^\/new(?:\s|$)/.test(commandText);
       const text = newSession ? commandText.slice(4).trim() : rawText;
       const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
-      const j = { id, appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount, text, ...newSession ? { newSession } : {}, state: "queued", finalEligible: false, ...cfg ? { projectId: cfg.projectId, route: cfg.route, configKey: JSON.stringify([cfg.projectId, cfg.route]) } : {} };
+      const j = { id, appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount, text, ...newSession ? { newSession } : {}, state: "queued", finalEligible: false, ...cfg ? { projectId: cfg.projectId, route: cfg.route, quiet: cfg.quiet, quietPermission: cfg.quietPermission, ...cfg.quietGrant ? { quietGrant: cfg.quietGrant } : {}, configKey: groupKey(cfg) } : {} };
       if (!cfg?.projectId || !cfg.route) {
         j.state = "failed";
         j.code = "GROUP_CONFIG_REQUIRED";
@@ -409,10 +413,11 @@
       this.pumping = true;
       const guard = () => {
         if (!this.jobs.includes(j) || !this.matches(j) || j.state === "cancelled" || j.state === "failed") throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (groupKey(this.groupConfig(j.groupId)) !== j.configKey) throw fault2("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u3001\u6A21\u578B\u6216\u9759\u9ED8\u8BBE\u7F6E\u5DF2\u6539\u53D8\u3002");
       };
       try {
         const current = this.groupConfig(j.groupId);
-        if (JSON.stringify([current?.projectId, current?.route]) !== j.configKey) throw fault2("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u6216\u6A21\u578B\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0 @\u3002");
+        if (groupKey(current) !== j.configKey) throw fault2("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u3001\u6A21\u578B\u6216\u9759\u9ED8\u8BBE\u7F6E\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0 @\u3002");
         const resetOnly = j.newSession === true && !j.text && !j.imageCount;
         if (j.newSession === true) {
           const key = this.conversationKey(j);
@@ -441,7 +446,7 @@
           j.sendKey = j.id;
           await this.save();
           guard();
-          this.targetFlight = this.host.send({ taskId: h.taskId, projectId: j.projectId, route: j.route, requestKey: j.sendKey, text: this.prompt(j), ...attachments ? { attachments } : {} }, guard);
+          this.targetFlight = this.host.send({ taskId: h.taskId, projectId: j.projectId, route: j.route, quiet: j.quiet, quietPermission: j.quietPermission, quietGrant: j.quietGrant, requestKey: j.sendKey, text: this.prompt(j), ...attachments ? { attachments } : {} }, guard);
           const receipt = await this.targetFlight;
           guard();
           if (receipt.accepted !== true || typeof receipt.taskId !== "string" || !receipt.taskId) throw fault2("DELIVERY_UNCERTAIN", "\u95EE\u9898\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
@@ -467,6 +472,7 @@
           j.finalEligible = false;
           delete j.text;
           await this.save();
+          if (j.quiet) this.host.warnQuiet?.();
         }
       } finally {
         this.targetFlight = null;
@@ -666,12 +672,14 @@
             j.blockMember = false;
             j.code = "MODEL_ENDED_WITHOUT_REPLY";
             dirty = true;
+            if (j.quiet) this.host.warnQuiet?.();
           }
         } catch {
         }
         if (this.now() - j.createdAt > 10 * 60 * 1e3 && !["WAITING_FINAL_ATTENTION", "MODEL_ENDED_WITHOUT_REPLY", "WAITING_FINAL_RELEASED"].includes(j.code)) {
           j.code = "WAITING_FINAL_ATTENTION";
           dirty = true;
+          if (j.quiet) this.host.warnQuiet?.();
         }
       }
       const now = this.now(), idleMs = this.cfg.idleMinutes * 6e4, jobsBefore = this.jobs.length, historiesBefore = this.histories.length;
@@ -1199,6 +1207,39 @@
     const caps = await cindy.tasks?.capabilities?.();
     if (!["get", "send"].every((op) => caps?.operations?.includes(op) && typeof cindy.tasks?.[op] === "function") || !["list", "resolve", "send", "get"].every((op) => typeof cindy.targets?.[op] === "function")) throw fault2("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u9879\u76EE\u6295\u9012\u6216\u72EC\u7ACB\u4EFB\u52A1\u7EED\u804A\u80FD\u529B\u3002");
   };
+  var beforeSendFault = (code, message) => Object.assign(fault2(code, message), { beforeSend: true });
+  var quietSubmittingTasks = /* @__PURE__ */ new Set();
+  var quietNoticeTimer;
+  var quietNoticePending = false;
+  async function warnQuiet() {
+    if (quietNoticeTimer !== void 0) {
+      quietNoticePending = true;
+      return;
+    }
+    try {
+      const result = await cindy.send({ type: "notify", tone: "warning", text: "QQ \u7FA4\u6D88\u606F\u9700\u8981\u5904\u7406\uFF0C\u8BF7\u67E5\u770B QQ \u7FA4\u4F19\u4F34\u72B6\u6001\u6216\u63D2\u4EF6\u8BE6\u60C5\u7684\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u3002" });
+      if (result?.ok === false && typeof result.message === "string" && result.message.startsWith("\u63D0\u793A\u8FC7\u4E8E\u9891\u7E41")) quietNoticePending = true;
+    } catch {
+      return;
+    }
+    quietNoticeTimer = setTimeout(() => {
+      quietNoticeTimer = void 0;
+      if (quietNoticePending) {
+        quietNoticePending = false;
+        void warnQuiet();
+      }
+    }, 5100);
+  }
+  async function quietProject(projectId) {
+    const caps = await cindy.tasks.capabilities();
+    if (caps?.hiddenTasks !== true || caps?.imProjects !== true || caps?.imProjectOverrides !== true || !["create", "get", "send"].every((op) => caps.operations?.includes(op) && typeof cindy.tasks?.[op] === "function") || typeof cindy.tasks.imProjects !== "function")
+      throw beforeSendFault("QUIET_UNAVAILABLE", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u9759\u9ED8\u540E\u53F0\u4EFB\u52A1\uFF0C\u8BF7\u66F4\u65B0\u5BBF\u4E3B\u6216\u5173\u95ED\u9759\u9ED8\u8FD0\u884C\u3002");
+    const normalize = (path) => /^[a-z]:[\\/]|^\\\\/i.test(path) ? path.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase() : path.replace(/\/+$/, "");
+    const projects = await cindy.tasks.imProjects({});
+    const project = projects?.projects?.find((p) => typeof p.directory === "string" && normalize(p.directory) === normalize(projectId));
+    if (!project?.id) throw beforeSendFault("QUIET_PROJECT_UNAVAILABLE", "\u9879\u76EE\u4E0D\u5728 Cindy \u7684 IM \u9879\u76EE\u5217\u8868\u4E2D\uFF0C\u8BF7\u5148\u767B\u8BB0\u9879\u76EE\u3002");
+    return project.id;
+  }
   async function sendQuestion(params, assertCurrent) {
     assertCurrent();
     await defaultSupport();
@@ -1207,7 +1248,7 @@
     if (params.taskId) try {
       task = await getHostTask(params.taskId);
       assertCurrent();
-      if (task.status !== "active") task = null;
+      if (task.status !== "active" || params.quiet && task.hidden !== true) task = null;
     } catch (error2) {
       if (error2.code === "TASK_NOT_FOUND") task = null;
       else {
@@ -1227,9 +1268,38 @@
         throw error2;
       }
       if (!task || task.taskId !== params.taskId) throw Object.assign(fault2("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u56DE\u6267\u4E0D\u5339\u914D\u3002"), { beforeSend: true });
-      const run = await cindy.tasks.send({ taskId: task.taskId, expectedRevision: task.revision, requestKey: params.requestKey, text: params.text, ...params.attachments ? { attachments: params.attachments } : {} });
+      if (params.quiet && task.hidden !== true) throw beforeSendFault("TARGET_NOT_HIDDEN", "\u4EFB\u52A1\u5DF2\u663E\u793A\u5230\u5217\u8868\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u7FA4\u6D88\u606F\u3002");
+      if (params.quiet) quietSubmittingTasks.add(task.taskId);
+      let run;
+      try {
+        run = await cindy.tasks.send({ taskId: task.taskId, expectedRevision: task.revision, requestKey: params.requestKey, text: params.text, ...params.attachments ? { attachments: params.attachments } : {} });
+      } finally {
+        if (params.quiet) quietSubmittingTasks.delete(task.taskId);
+      }
       if (!run?.runId) throw fault2("DELIVERY_UNCERTAIN", "\u4EFB\u52A1\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
       return { accepted: true, taskId: task.taskId, runId: run.runId };
+    }
+    if (params.quiet) {
+      const imProject = await quietProject(params.projectId);
+      assertCurrent();
+      const imOverride = { route: params.route, ...params.quietPermission && params.quietPermission !== "follow" ? { permissionMode: params.quietPermission, ...params.quietGrant ? { permissionGrant: params.quietGrant } : {} } : {} };
+      const created = await cindy.tasks.create({ requestKey: params.requestKey + "-task", title: "QQ \u6210\u5458\u8FDE\u7EED\u4F1A\u8BDD", hidden: true, imProject, imOverride });
+      assertCurrent();
+      if (!created?.taskId || created.hidden !== true || !Number.isInteger(created.revision)) throw beforeSendFault("TARGET_NOT_HIDDEN", "\u672A\u53D6\u5F97\u540E\u53F0\u4EFB\u52A1\uFF0C\u7FA4\u6D88\u606F\u5C1A\u672A\u6295\u9012\u3002");
+      await recordSource(created.taskId);
+      assertCurrent();
+      const current = await getHostTask(created.taskId);
+      assertCurrent();
+      if (current.hidden !== true || current.status !== "active" || current.revision !== created.revision) throw beforeSendFault("TARGET_NOT_HIDDEN", "\u540E\u53F0\u4EFB\u52A1\u5DF2\u6539\u53D8\uFF0C\u7FA4\u6D88\u606F\u5C1A\u672A\u6295\u9012\u3002");
+      quietSubmittingTasks.add(created.taskId);
+      let run;
+      try {
+        run = await cindy.tasks.send({ taskId: created.taskId, expectedRevision: created.revision, requestKey: params.requestKey, text: params.text, ...params.attachments ? { attachments: params.attachments } : {} });
+      } finally {
+        quietSubmittingTasks.delete(created.taskId);
+      }
+      if (!run?.runId || run.taskId !== created.taskId) throw fault2("DELIVERY_UNCERTAIN", "\u540E\u53F0\u4EFB\u52A1\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
+      return { accepted: true, taskId: created.taskId, runId: run.runId };
     }
     const receipt = await cindy.targets.send({ target: { kind: "project", id: params.projectId }, requestKey: params.requestKey, text: params.text, title: "QQ \u6210\u5458\u8FDE\u7EED\u4F1A\u8BDD", route: params.route, delivery: "queue", ...params.attachments ? { attachments: params.attachments } : {} });
     if (!receipt?.accepted || !receipt.taskId) throw fault2("DELIVERY_UNCERTAIN", "\u9879\u76EE\u6295\u9012\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
@@ -1286,6 +1356,7 @@
     send: sendQuestion,
     defaultSupport,
     imageSupport,
+    warnQuiet,
     getRun: async (runId) => {
       const caps = await cindy.tasks.capabilities();
       if (!caps.operations?.includes("getRun") || typeof cindy.tasks.getRun !== "function") throw fault2("HOST_UNSUPPORTED", "\u7F3A\u5C11\u539F\u751F\u8FD0\u884C\u72B6\u6001\u8BFB\u53D6\u80FD\u529B\u3002");
@@ -1452,7 +1523,7 @@
   async function selfCheck() {
     await ready;
     if (!bootError) {
-      for (const b of controller.controllers.values()) for (const j of b.jobs) if (!j.legacy && j.nativeSubmissionUnknown && j.projectId && j.sendKey) {
+      for (const b of controller.controllers.values()) for (const j of b.jobs) if (!j.legacy && !j.quiet && j.nativeSubmissionUnknown && j.projectId && j.sendKey) {
         try {
           const receipt = await cindy.targets.get({ requestKey: j.sendKey });
           if (receipt.found === true && receipt.status === "accepted" && receipt.target?.kind === "project" && receipt.target.id === j.projectId && typeof receipt.taskId === "string" && receipt.taskId && receipt.taskId.length <= 160) {
@@ -1526,6 +1597,20 @@
             if (msg.action === "reload") {
               await controller.configure(await (await fetch("/kv")).json(), msg.botId);
               data = snapshot();
+            } else if (msg.action === "quiet-prepare") {
+              const group = controller.config.bots.find((b) => b.id === msg.botId)?.groups.find((g) => g.groupOpenid === msg.groupId);
+              if (!group?.projectId || !group.route) throw fault2("GROUP_CONFIG_REQUIRED", "\u8BF7\u5148\u4E3A\u7FA4\u9009\u62E9\u9879\u76EE\u548C\u6A21\u578B\u3002");
+              if (!["follow", "ask", "auto", "bypassPermissions"].includes(msg.permission)) throw fault2("BOT_CONFIG_INVALID", "\u9759\u9ED8\u4EFB\u52A1\u6743\u9650\u65E0\u6548\u3002");
+              const imProject = await quietProject(group.projectId);
+              if (msg.permission === "follow") data = {};
+              else {
+                if (typeof cindy.tasks.confirmImPermission !== "function") throw fault2("QUIET_UNAVAILABLE", "\u5F53\u524D Cindy \u4E0D\u652F\u6301\u786E\u8BA4\u9759\u9ED8\u4EFB\u52A1\u6743\u9650\u3002");
+                const confirmation = await cindy.tasks.confirmImPermission({ imProject, permissionMode: msg.permission, conversation: { label: group.label || "QQ \u7FA4", kind: "group" }, ...msg.mobilePageId ? { mobilePageId: msg.mobilePageId } : {} });
+                if (confirmation?.granted !== true) throw fault2("CONFIRMATION_REQUIRED", "\u672A\u786E\u8BA4\u6743\u9650\uFF0C\u9759\u9ED8\u8FD0\u884C\u8BBE\u7F6E\u672A\u66F4\u6539\u3002");
+                data = confirmation.grant ? { grant: confirmation.grant } : {};
+              }
+              const current = controller.config.bots.find((b) => b.id === msg.botId)?.groups.find((g) => g.groupOpenid === msg.groupId);
+              if (!current || current.projectId !== group.projectId || JSON.stringify(current.route) !== JSON.stringify(group.route)) throw fault2("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u6216\u6A21\u578B\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u8BBE\u7F6E\u9759\u9ED8\u8FD0\u884C\u3002");
             } else if (msg.action === "pick-model") {
               if (typeof cindy.pickModel !== "function") throw fault2("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u7EDF\u4E00\u6A21\u578B\u9009\u62E9\u5668\uFF0C\u8BF7\u5347\u7EA7\u5BA2\u6237\u7AEF\u3002");
               data = await cindy.pickModel({ allowRemote: false, ...msg.initial ? { initial: msg.initial } : {}, ...msg.mobilePageId ? { mobilePageId: msg.mobilePageId } : {} });
@@ -1554,6 +1639,11 @@
   };
   cindy.onHostMessage(async (msg) => {
     await ready;
+    if (msg.type === "event" && ["did-approval-start", "did-user-input-start"].includes(msg.name)) {
+      const sessionId = msg.data?.sessionId;
+      if (sessionId && (quietSubmittingTasks.has(sessionId) || [...controller.controllers.values()].some((b) => b.jobs.some((j) => j.quiet && j.taskId === sessionId && j.finalEligible)))) void warnQuiet();
+      return;
+    }
     if (msg.type === "event" && msg.name === "node-notification" && !bootError) {
       try {
         if (msg.method === "qq/message") await controller.receive(msg.params);
