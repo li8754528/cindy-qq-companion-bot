@@ -10,6 +10,10 @@
     if (!Number.isInteger(value) || value < 5 || value > 1200) invalid("\u4F1A\u8BDD\u65F6\u957F\u987B\u4E3A 5 \u5230 1200 \u4E4B\u95F4\u7684\u6574\u6570\u5206\u949F\u3002");
     return value;
   }
+  function waitAttentionMinutesFrom(value = 20) {
+    if (!Number.isInteger(value) || value < 10 || value > 60) invalid("\u7B49\u5F85\u63D0\u9192\u65F6\u957F\u987B\u4E3A 10 \u5230 60 \u4E4B\u95F4\u7684\u6574\u6570\u5206\u949F\u3002");
+    return value;
+  }
   function routeFrom(value) {
     if (value == null) return null;
     if (!["cc", "codex", "pi"].includes(value.agentKind) || typeof value.providerId !== "string" || !value.providerId || value.providerId.length > 128 || typeof value.model !== "string" || !value.model || value.model.length > 256 || typeof value.effort !== "string" || value.effort.length > 32 || ![true, false, "ultrafast"].includes(value.fastMode) || value.agentDeviceId) invalid("\u8BF7\u9009\u62E9\u672C\u673A\u53EF\u7528\u7684\u5B8C\u6574\u6A21\u578B\u4E0E\u63A8\u7406\u5F3A\u5EA6\u3002");
@@ -42,7 +46,7 @@
       if (appId && apps.has(appId)) throw Object.assign(new Error("\u540C\u4E00\u4E2A AppID \u53EA\u80FD\u914D\u7F6E\u4E00\u6B21\u3002"), { code: "BOT_APP_DUPLICATE" });
       if (appId) apps.add(appId);
       const paused = b.paused === true || b.paused !== false && b.enabled === false && !!appId && !!b.targetId;
-      return { id: b.id, idleMinutes: idleMinutesFrom(b.idleMinutes), name: typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, 60) : "\u673A\u5668\u4EBA " + (index + 1), appId, enabled: b.enabled === true && !paused, paused, sandbox: b.sandbox === true, groupMode: "all", groups: raw.schema === 3 ? groupsFrom(b.groups) : [] };
+      return { id: b.id, idleMinutes: idleMinutesFrom(b.idleMinutes), waitAttentionMinutes: waitAttentionMinutesFrom(b.waitAttentionMinutes), name: typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, 60) : "\u673A\u5668\u4EBA " + (index + 1), appId, enabled: b.enabled === true && !paused, paused, sandbox: b.sandbox === true, groupMode: "all", groups: raw.schema === 3 ? groupsFrom(b.groups) : [] };
     });
     const config = { schema: 3, bots };
     if (new TextEncoder().encode(JSON.stringify(config)).length > 64e3) invalid("\u7FA4\u914D\u7F6E\u8D85\u8FC7\u5B58\u50A8\u4E0A\u9650\uFF0C\u8BF7\u51CF\u5C11\u914D\u7F6E\u540E\u4FDD\u5B58\uFF1B\u539F\u914D\u7F6E\u672A\u8986\u76D6\u3002");
@@ -162,7 +166,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.10.0";
+  var PLUGIN_VERSION = "1.11.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
@@ -183,7 +187,7 @@
     return Object.assign(new Error(message), { code });
   }
   function configFrom(raw = {}) {
-    return { idleMinutes: idleMinutesFrom(raw.idleMinutes), appId: typeof raw.appId === "string" ? raw.appId.trim() : "", enabled: raw.enabled === true, sandbox: raw.sandbox === true, groupMode: "all", groups: groupsFrom(raw.groups) };
+    return { idleMinutes: idleMinutesFrom(raw.idleMinutes), waitAttentionMinutes: waitAttentionMinutesFrom(raw.waitAttentionMinutes), appId: typeof raw.appId === "string" ? raw.appId.trim() : "", enabled: raw.enabled === true, sandbox: raw.sandbox === true, groupMode: "all", groups: groupsFrom(raw.groups) };
   }
   async function digest(value) {
     const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
@@ -676,7 +680,7 @@
           }
         } catch {
         }
-        if (this.now() - j.createdAt > 10 * 60 * 1e3 && !["WAITING_FINAL_ATTENTION", "MODEL_ENDED_WITHOUT_REPLY", "WAITING_FINAL_RELEASED"].includes(j.code)) {
+        if (this.now() - j.createdAt > this.cfg.waitAttentionMinutes * 6e4 && !["WAITING_FINAL_ATTENTION", "MODEL_ENDED_WITHOUT_REPLY", "WAITING_FINAL_RELEASED"].includes(j.code)) {
           j.code = "WAITING_FINAL_ATTENTION";
           dirty = true;
           if (j.quiet) this.host.warnQuiet?.();

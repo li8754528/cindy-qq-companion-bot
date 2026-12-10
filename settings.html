@@ -13,6 +13,8 @@
 <label for="secret">AppSecret <span id="secret-state" class="muted"></span></label><input id="secret" type="password" autocomplete="new-password" placeholder="已保存时留空；填写可替换">
 <div class="actions"><button id="save-secret">保存凭证</button><a href="https://q.qq.com/">QQ 开放平台 ↗</a></div>
 <label>会话空闲时长（分钟，5–1200）<input id="idle-minutes" type="number" min="5" max="1200" step="1" value="120" required></label>
+<label>等待提醒时长（分钟，10–60）<input id="wait-attention-minutes" type="number" min="10" max="60" step="1" value="20" required></label>
+<p class="muted">静默运行的后台任务超过该时长仍未给出最终答案时，弹一条提醒；默认 20 分钟。</p>
 <label class="check"><input id="sandbox" type="checkbox">使用 QQ 沙箱环境</label>
 <div class="actions"><button id="connect" class="primary">保存并连接</button><button id="save-config">保存配置</button><button id="pause">暂停此机器人</button></div></section>
 <section><div class="section-heading"><h2>群项目与模型</h2><button id="refresh-projects">刷新项目</button></div>
@@ -22,5 +24,5 @@
 <div id="jobs"></div>
 <details><summary>管理会话与凭证</summary><div class="actions"><button id="clear-history">结束连续会话</button><button id="clear-secret">清除凭证并暂停</button></div><p class="muted">结束会话只影响下一次 @，Cindy 原任务和历史保留。发送记录不被清空。</p></details></section>
 </div>
-<details><summary>等待答案与收发限制</summary><p>旧消息等待最终答案时，你和其他成员都可继续 @。已确认投递的会话立即接收后续消息，由 Cindy 按会话顺序处理；旧投递结果不确定时，后续消息新建会话，不重投旧问题。迟到最终答案仍可回原群。连接暂时中断时最多缓存十二条待投递消息，已受理的等待答案不占这些位置。</p><p>长时间没有最终答案会显示需要处理，但不阻止后续输入。旧版本尚未投递的排队消息没有保存正文，升级重启后需重新 @。接收支持 PNG/JPEG/WebP，最多四张、每张五 MiB；最终答案最多1800字符。有引用索引时带原生引用；尚不承诺真正 @ 提醒。</p><p>发送图片/文件：在每个群配置中单独勾选「允许发送图片」「允许发送文件/文档」，默认关闭。单个图片最大 20 MiB、单个文件最大 64 MiB，单次最多 4 项；图片和文件都通过 Cindy 顶层 attachments 交接。一次性文件副本在发送准备完成（成功、失败或被开关拦截）后自动清理，启动与周期自检也会回收一小时以上的残留副本。修改开关不会中断成员当前连续会话。</p></details>
+<details><summary>等待答案与收发限制</summary><p>旧消息等待最终答案时，你和其他成员都可继续 @。已确认投递的会话立即接收后续消息，由 Cindy 按会话顺序处理；旧投递结果不确定时，后续消息新建会话，不重投旧问题。迟到最终答案仍可回原群。连接暂时中断时最多缓存十二条待投递消息，已受理的等待答案不占这些位置。</p><p>等待最终答案超过设置的提醒时长（默认 20 分钟）会显示需要处理并弹提醒，但不阻止后续输入。旧版本尚未投递的排队消息没有保存正文，升级重启后需重新 @。接收支持 PNG/JPEG/WebP，最多四张、每张五 MiB；最终答案最多1800字符。有引用索引时带原生引用；尚不承诺真正 @ 提醒。</p><p>发送图片/文件：在每个群配置中单独勾选「允许发送图片」「允许发送文件/文档」，默认关闭。单个图片最大 20 MiB、单个文件最大 64 MiB，单次最多 4 项；图片和文件都通过 Cindy 顶层 attachments 交接。一次性文件副本在发送准备完成（成功、失败或被开关拦截）后自动清理，启动与周期自检也会回收一小时以上的残留副本。修改开关不会中断成员当前连续会话。</p></details>
 </main><script src="/settings.js"></script></body></html>
