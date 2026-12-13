@@ -233,6 +233,7 @@ async function selfCheck() {
       if (b.connection === "needs_config") continue;
       try {
         const health = await b.host.node("qq/status", { health: true });
+        if (health.gateway) b.updateGateway(health.gateway, health.epoch);
         if (health.appId === b.cfg.appId && health.epoch === b.connectionEpoch && ["connected", "connecting"].includes(health.state)) await controller.status({ botId: cfg.id, state: health.state, epoch: health.epoch });
         else await controller.status({ botId: cfg.id, state: "error", code: "NODE_STOPPED", epoch: b.connectionEpoch });
       } catch (error) { await controller.status({ botId: cfg.id, state: ["PERMISSION_DENIED", "QQ_SECRET_REQUIRED"].includes(error.code) ? "needs_config" : "error", code: error.code || "NODE_REQUEST_FAILED", epoch: b.connectionEpoch }); }
@@ -300,7 +301,8 @@ cindy.onHostMessage(async msg => {
     try {
       if (msg.method === "qq/message") await controller.receive(msg.params);
       else if (msg.method === "qq/status") await controller.status(msg.params);
-      else if (msg.method === "qq/tick") await controller.tick();
+      else if (msg.method === "qq/gateway") controller.gateway(msg.params);
+      else if (msg.method === "qq/tick") { controller.syncGateways(msg.params?.bots); await controller.tick(); }
     } catch (error) { failBoot(error, "消息处理或保存失败，已停止发送，请保留数据检查；未自动重发。"); }
   }
   if (msg.type === "event" && msg.name === "node-status" && ["stopped", "crashed"].includes(msg.state) && !bootError) {
@@ -315,7 +317,7 @@ cindy.onHostMessage(async msg => {
       let isOwner=false,callerScope={kind:'unverified',code:'CALLER_CONTEXT_REQUIRED'};
       if(caller)try{isOwner=await ownerSession(caller);callerScope={kind:isOwner?'owner':'qq-request'};}catch(error){callerScope={kind:'unverified',code:/^[A-Z][A-Z0-9_]{0,79}$/.test(error.code||'')?error.code:'SOURCE_UNCERTAIN'};}
       if(!isOwner){
-        view.bots=view.bots.map(b=>{const scoped=callerScope.kind==='qq-request'?b.jobs.filter(j=>j.taskId===caller):[],groups=new Set(scoped.map(j=>j.groupId));return {...b,jobs:scoped,groups:(b.groups||[]).filter(g=>groups.has(g.id)),config:{appId:b.config?.appId,enabled:b.config?.enabled,sandbox:b.config?.sandbox},conversationCount:undefined};}).filter(b=>b.jobs.length);
+        view.bots=view.bots.map(b=>{const scoped=callerScope.kind==='qq-request'?b.jobs.filter(j=>j.taskId===caller):[],groups=new Set(scoped.map(j=>j.groupId));return {...b,jobs:scoped,groups:(b.groups||[]).filter(g=>groups.has(g.id)),config:{appId:b.config?.appId,enabled:b.config?.enabled,sandbox:b.config?.sandbox},conversationCount:undefined,gateway:undefined};}).filter(b=>b.jobs.length);
         // This is a caller-scoped request view, not the persisted global KV.
         // An empty visible request list must never impersonate bots:[] in KV.
         delete view.config;

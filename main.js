@@ -165,8 +165,134 @@
     }
   }
 
+  // src/gateway-diagnostics.mjs
+  var MAX_RECENT_EVENTS = 20;
+  var MAX_MAP_KEYS = 32;
+  var ALLOWLISTED_EVENT_TYPE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+  var ALLOWLISTED_REASON_RE = /^[a-z0-9_]{1,48}$/;
+  function sanitizeEventType(value) {
+    if (typeof value !== "string") return "UNKNOWN";
+    const trimmed = value.trim();
+    return ALLOWLISTED_EVENT_TYPE_RE.test(trimmed) ? trimmed : "UNKNOWN";
+  }
+  function sanitizeReason(value) {
+    if (typeof value !== "string") return "unknown";
+    const normalized = value.trim().toLowerCase();
+    return ALLOWLISTED_REASON_RE.test(normalized) ? normalized : "unknown";
+  }
+  function bumpMap(map, key, maxKeys = MAX_MAP_KEYS, delta = 1) {
+    if (!map || typeof map !== "object" || !Number.isInteger(delta) || delta <= 0) return;
+    if (Object.hasOwn(map, key)) {
+      map[key] += delta;
+      return;
+    }
+    if (Object.keys(map).length >= maxKeys) {
+      map.OTHER = (map.OTHER || 0) + delta;
+      return;
+    }
+    map[key] = delta;
+  }
+  function emptyCounts() {
+    return {
+      ready: 0,
+      resumed: 0,
+      disconnected: 0,
+      errors: 0,
+      parseErrors: 0,
+      heartbeatAcks: 0,
+      heartbeatTimeouts: 0,
+      helloTimeouts: 0,
+      sessionResets: 0,
+      inboundForwarded: 0,
+      inboundByType: {},
+      filteredByReason: {}
+    };
+  }
+  function defaultSnapshot() {
+    return {
+      heartbeatIntervalMs: null,
+      lastReadyAt: null,
+      lastResumedAt: null,
+      lastDisconnectedAt: null,
+      lastDisconnectCode: null,
+      lastDisconnectReason: null,
+      lastHeartbeatSentAt: null,
+      lastHeartbeatAckAt: null,
+      lastHeartbeatRttMs: null,
+      missedHeartbeatAcks: 0,
+      lastInboundAt: null,
+      counts: emptyCounts(),
+      recentEvents: []
+    };
+  }
+  function mergeGatewaySnapshots(workerSnap, localState) {
+    const base = defaultSnapshot();
+    if (workerSnap && typeof workerSnap === "object") {
+      for (const field of [
+        "heartbeatIntervalMs",
+        "lastReadyAt",
+        "lastResumedAt",
+        "lastDisconnectedAt",
+        "lastDisconnectCode",
+        "lastDisconnectReason",
+        "lastHeartbeatSentAt",
+        "lastHeartbeatAckAt",
+        "lastHeartbeatRttMs",
+        "lastInboundAt"
+      ]) {
+        if (workerSnap[field] !== void 0) base[field] = workerSnap[field];
+      }
+      if (Number.isInteger(workerSnap.missedHeartbeatAcks) && workerSnap.missedHeartbeatAcks >= 0) {
+        base.missedHeartbeatAcks = workerSnap.missedHeartbeatAcks;
+      }
+      if (workerSnap.counts && typeof workerSnap.counts === "object") {
+        for (const field of [
+          "ready",
+          "resumed",
+          "disconnected",
+          "errors",
+          "parseErrors",
+          "heartbeatAcks",
+          "heartbeatTimeouts",
+          "helloTimeouts",
+          "sessionResets",
+          "inboundForwarded"
+        ]) {
+          if (Number.isInteger(workerSnap.counts[field]) && workerSnap.counts[field] >= 0) {
+            base.counts[field] = workerSnap.counts[field];
+          }
+        }
+        if (workerSnap.counts.inboundByType && typeof workerSnap.counts.inboundByType === "object") {
+          for (const [k, v] of Object.entries(workerSnap.counts.inboundByType)) {
+            if (Number.isInteger(v) && v > 0) bumpMap(base.counts.inboundByType, sanitizeEventType(k), MAX_MAP_KEYS, v);
+          }
+        }
+        if (workerSnap.counts.filteredByReason && typeof workerSnap.counts.filteredByReason === "object") {
+          for (const [k, v] of Object.entries(workerSnap.counts.filteredByReason)) {
+            if (Number.isInteger(v) && v > 0) bumpMap(base.counts.filteredByReason, sanitizeReason(k), MAX_MAP_KEYS, v);
+          }
+        }
+      }
+      if (Array.isArray(workerSnap.recentEvents)) {
+        base.recentEvents = workerSnap.recentEvents.map((ev) => JSON.parse(JSON.stringify(ev)));
+      }
+    }
+    if (localState?.filteredByReason && typeof localState.filteredByReason === "object") {
+      for (const [k, v] of Object.entries(localState.filteredByReason)) {
+        if (Number.isInteger(v) && v > 0) bumpMap(base.counts.filteredByReason, sanitizeReason(k), MAX_MAP_KEYS, v);
+      }
+    }
+    const localEvents = Array.isArray(localState?.recentEvents) ? localState.recentEvents.map((ev) => JSON.parse(JSON.stringify(ev))) : [];
+    if (localEvents.length) {
+      base.recentEvents = [...base.recentEvents, ...localEvents].sort((a, b) => (Number(a?.at) || 0) - (Number(b?.at) || 0)).slice(-MAX_RECENT_EVENTS);
+    } else {
+      base.recentEvents = base.recentEvents.slice(-MAX_RECENT_EVENTS);
+    }
+    return base;
+  }
+
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.11.0";
+  var PLUGIN_VERSION = "1.12.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
@@ -208,12 +334,25 @@
       this.targetFlight = null;
       this.runtimeGeneration = 0;
       this.connectionEpoch = null;
+      this.workerGateway = null;
+      this.localGateway = { filteredByReason: {}, recentEvents: [] };
     }
     now() {
       return this.host.now?.() ?? Date.now();
     }
+    updateGateway(gateway, epoch) {
+      if (epoch !== void 0 && epoch !== this.connectionEpoch) return;
+      if (!gateway || typeof gateway !== "object") return;
+      this.workerGateway = gateway;
+    }
+    recordLocalFilter(rawEventType, reason) {
+      const type = sanitizeEventType(rawEventType), safeReason = sanitizeReason(reason);
+      bumpMap(this.localGateway.filteredByReason, safeReason);
+      this.localGateway.recentEvents.push({ at: this.now(), type: "controller_filtered", rawEventType: type, reason: safeReason });
+      if (this.localGateway.recentEvents.length > MAX_RECENT_EVENTS) this.localGateway.recentEvents = this.localGateway.recentEvents.slice(-MAX_RECENT_EVENTS);
+    }
     snapshot() {
-      return { version: PLUGIN_VERSION, connection: this.connection, connectionCode: this.connectionCode, config: this.cfg, groups: this.groups, conversationCount: this.histories.filter((h) => this.now() - h.updatedAt < this.cfg.idleMinutes * 6e4).length, jobs: this.jobs.filter((j) => j.finalEligible || j.state === "queued").concat(this.jobs.filter((j) => !j.finalEligible && j.state !== "queued").slice(-24)).reverse().map(({ id, groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery }) => ({ id, groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery, mode: "member" })) };
+      return { version: PLUGIN_VERSION, connection: this.connection, connectionCode: this.connectionCode, config: this.cfg, groups: this.groups, conversationCount: this.histories.filter((h) => this.now() - h.updatedAt < this.cfg.idleMinutes * 6e4).length, gateway: mergeGatewaySnapshots(this.workerGateway, this.localGateway), jobs: this.jobs.filter((j) => j.finalEligible || j.state === "queued").concat(this.jobs.filter((j) => !j.finalEligible && j.state !== "queued").slice(-24)).reverse().map(({ id, groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery }) => ({ id, groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery, mode: "member" })) };
     }
     changed() {
       this.host.changed?.(this.snapshot());
@@ -366,20 +505,54 @@
       return run;
     }
     async accept(m) {
-      if (!this.cfg.enabled || m.appId !== this.cfg.appId || m.kind !== "group" || m.rawEventType !== "GROUP_AT_MESSAGE_CREATE" || m.senderIsBot) return;
-      if (![m.messageId, m.groupId, m.senderId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160)) return;
+      if (!this.cfg.enabled) {
+        this.recordLocalFilter(m?.rawEventType, "bot_disabled");
+        this.changed();
+        return;
+      }
+      if (m.appId !== this.cfg.appId) {
+        this.recordLocalFilter(m?.rawEventType, "app_id_mismatch");
+        this.changed();
+        return;
+      }
+      if (m.senderIsBot) {
+        this.recordLocalFilter(m?.rawEventType, "sender_is_bot");
+        this.changed();
+        return;
+      }
+      if (m.kind !== "group") {
+        this.recordLocalFilter(m?.rawEventType, "non_group");
+        this.changed();
+        return;
+      }
+      if (m.rawEventType !== "GROUP_AT_MESSAGE_CREATE") {
+        this.recordLocalFilter(m?.rawEventType, "unsupported_event_type");
+        this.changed();
+        return;
+      }
+      if (![m.messageId, m.groupId, m.senderId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160)) {
+        this.recordLocalFilter(m.rawEventType, "invalid_identifiers");
+        this.changed();
+        return;
+      }
       const messageAt = Date.parse(m.timestamp);
       if (!Number.isFinite(messageAt) || messageAt < this.now() - 864e5 || messageAt > this.now() + 6e4) {
+        this.recordLocalFilter(m.rawEventType, "event_time_invalid");
         this.connectionCode = "EVENT_TIME_INVALID";
         this.changed();
         return;
       }
       this.jobs = this.jobs.filter((j2) => j2.finalEligible || j2.state === "uncertain" || !DONE.has(j2.state) || j2.createdAt >= this.now() - 864e5);
       const id = "qq:" + await digest([this.host.botId || "bot1", m.appId, this.cfg.sandbox, m.groupId, m.messageId]);
-      if (this.jobs.some((j2) => j2.id === id) || this.jobs.some((j2) => j2.legacy && j2.appId === m.appId && j2.messageId === m.messageId)) return;
+      if (this.jobs.some((j2) => j2.id === id) || this.jobs.some((j2) => j2.legacy && j2.appId === m.appId && j2.messageId === m.messageId)) {
+        this.recordLocalFilter(m.rawEventType, "duplicate_message");
+        this.changed();
+        return;
+      }
       if (!this.groups.some((g) => g.id === m.groupId)) this.groups.push({ id: m.groupId, firstSeenAt: this.now() });
       this.groups = this.groups.slice(-40);
       if (this.jobs.length >= 200) {
+        this.recordLocalFilter(m.rawEventType, "inbox_full");
         this.connectionCode = "INBOX_FULL";
         this.changed();
         await this.save();
@@ -395,12 +568,15 @@
       if (!cfg?.projectId || !cfg.route) {
         j.state = "failed";
         j.code = "GROUP_CONFIG_REQUIRED";
+        this.recordLocalFilter(m.rawEventType, "group_config_required");
       } else if (!newSession && !text && !imageCount || rawText.length > 12e3 || m.hasAttachments && (!imageCount || m.attachmentCode)) {
         j.state = "failed";
         j.code = m.attachmentCode || "QUESTION_CONTENT_INVALID";
+        this.recordLocalFilter(m.rawEventType, j.code.toLowerCase());
       } else if (this.jobs.filter((j2) => ["queued", "sending"].includes(j2.state)).length >= 12) {
         j.state = "failed";
         j.code = "QUEUE_FULL";
+        this.recordLocalFilter(m.rawEventType, "queue_full");
       }
       this.jobs.push(j);
       await this.save();
@@ -759,6 +935,24 @@
         this.recovery.delete(id);
       } else this.schedule(id);
     }
+    gateway(params) {
+      const id = params?.botId || "bot1", b = this.controllers.get(id);
+      if (!b || !params?.gateway) return;
+      b.updateGateway(params.gateway, params.epoch);
+      this.changed();
+    }
+    syncGateways(bots) {
+      if (!bots || typeof bots !== "object") return;
+      let updated = false;
+      for (const [id, info] of Object.entries(bots)) {
+        const b = this.controllers.get(id);
+        if (b && info?.gateway) {
+          b.updateGateway(info.gateway, info.epoch);
+          updated = true;
+        }
+      }
+      if (updated) this.changed();
+    }
     async stopped() {
       for (const [id, b] of this.controllers) {
         await b.status("error", "NODE_STOPPED");
@@ -795,6 +989,7 @@
           try {
             const health = await b.host.node("qq/status", { health: true });
             if (!this.repairAllowed(id) || generation !== b.runtimeGeneration) continue;
+            if (health.gateway) b.updateGateway(health.gateway, health.epoch);
             if (health.appId === b.cfg.appId && health.epoch === b.connectionEpoch && ["connected", "connecting"].includes(health.state)) {
               await b.status(health.state, health.state === "connecting" ? "QQ_RECONNECTING" : "", health.epoch);
               if (health.state === "connected") {
@@ -853,6 +1048,8 @@
         b.runtimeGeneration++;
         b.histories = [];
         b.groups = [];
+        b.workerGateway = null;
+        b.localGateway = { filteredByReason: {}, recentEvents: [] };
         await b.save();
         this.recovery.delete(id);
         this.lastRecovery.delete(id);
@@ -1555,6 +1752,7 @@
         if (b.connection === "needs_config") continue;
         try {
           const health = await b.host.node("qq/status", { health: true });
+          if (health.gateway) b.updateGateway(health.gateway, health.epoch);
           if (health.appId === b.cfg.appId && health.epoch === b.connectionEpoch && ["connected", "connecting"].includes(health.state)) await controller.status({ botId: cfg.id, state: health.state, epoch: health.epoch });
           else await controller.status({ botId: cfg.id, state: "error", code: "NODE_STOPPED", epoch: b.connectionEpoch });
         } catch (error2) {
@@ -1652,7 +1850,11 @@
       try {
         if (msg.method === "qq/message") await controller.receive(msg.params);
         else if (msg.method === "qq/status") await controller.status(msg.params);
-        else if (msg.method === "qq/tick") await controller.tick();
+        else if (msg.method === "qq/gateway") controller.gateway(msg.params);
+        else if (msg.method === "qq/tick") {
+          controller.syncGateways(msg.params?.bots);
+          await controller.tick();
+        }
       } catch (error2) {
         failBoot(error2, "\u6D88\u606F\u5904\u7406\u6216\u4FDD\u5B58\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u53D1\u9001\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u68C0\u67E5\uFF1B\u672A\u81EA\u52A8\u91CD\u53D1\u3002");
       }
@@ -1684,7 +1886,7 @@
         if (!isOwner) {
           view.bots = view.bots.map((b) => {
             const scoped = callerScope.kind === "qq-request" ? b.jobs.filter((j) => j.taskId === caller) : [], groups = new Set(scoped.map((j) => j.groupId));
-            return { ...b, jobs: scoped, groups: (b.groups || []).filter((g) => groups.has(g.id)), config: { appId: b.config?.appId, enabled: b.config?.enabled, sandbox: b.config?.sandbox }, conversationCount: void 0 };
+            return { ...b, jobs: scoped, groups: (b.groups || []).filter((g) => groups.has(g.id)), config: { appId: b.config?.appId, enabled: b.config?.enabled, sandbox: b.config?.sandbox }, conversationCount: void 0, gateway: void 0 };
           }).filter((b) => b.jobs.length);
           delete view.config;
         }

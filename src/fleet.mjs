@@ -33,6 +33,16 @@ export class BridgeFleet {
   }
   async receive(message) { const b = this.controllers.get(message.botId || "bot1"); if (b) await b.receive(message); }
   async status(params) { const id = params.botId || "bot1", b = this.controllers.get(id); if (!b) return; await b.status(params.state, params.code, params.epoch); if (b.connection === "connected") { if (this.recovery.has(id)) this.lastRecovery.set(id, b.now()); this.recovery.delete(id); } else this.schedule(id); }
+  gateway(params) { const id = params?.botId || "bot1", b = this.controllers.get(id); if (!b || !params?.gateway) return; b.updateGateway(params.gateway, params.epoch); this.changed(); }
+  syncGateways(bots) {
+    if (!bots || typeof bots !== "object") return;
+    let updated = false;
+    for (const [id, info] of Object.entries(bots)) {
+      const b = this.controllers.get(id);
+      if (b && info?.gateway) { b.updateGateway(info.gateway, info.epoch); updated = true; }
+    }
+    if (updated) this.changed();
+  }
   async stopped() { for (const [id,b] of this.controllers) { await b.status("error", "NODE_STOPPED"); this.schedule(id, true); } this.changed(); }
   repairAllowed(id) {
     const b = this.controllers.get(id), desired = this.desired.bots.find(x => x.id === id);
@@ -57,6 +67,7 @@ export class BridgeFleet {
           // worker before reconnecting so a healthy SDK session is not torn down.
           const health = await b.host.node("qq/status", { health: true });
           if (!this.repairAllowed(id) || generation !== b.runtimeGeneration) continue;
+          if (health.gateway) b.updateGateway(health.gateway, health.epoch);
           if (health.appId === b.cfg.appId && health.epoch === b.connectionEpoch && ["connected", "connecting"].includes(health.state)) {
             await b.status(health.state, health.state === "connecting" ? "QQ_RECONNECTING" : "", health.epoch);
             if (health.state === "connected") { this.recovery.delete(id); this.lastRecovery.set(id, b.now()); }
@@ -94,7 +105,7 @@ export class BridgeFleet {
       // Disabling has already invalidated the runtime generation. Late receipts
       // may finish, but cannot restore removed jobs or dispatch a new message.
       b.runtimeGeneration++;
-      b.histories = []; b.groups = []; await b.save();
+      b.histories = []; b.groups = []; b.workerGateway = null; b.localGateway = { filteredByReason: {}, recentEvents: [] }; await b.save();
       this.recovery.delete(id); this.lastRecovery.delete(id); this.changed(); return this.snapshot();
     });
     this.configuring = run.catch(() => {}); return run;

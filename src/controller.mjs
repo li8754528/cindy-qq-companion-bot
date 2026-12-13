@@ -1,6 +1,7 @@
 import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom} from './config.mjs';
 import {mediaErrorMessage,outboundCatalog,outboundPolicy,preparedItems} from './attachments.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.11.0',TALK_IDLE_MS=2*60*60*1000;
+import {bumpMap,MAX_RECENT_EVENTS,mergeGatewaySnapshots,sanitizeEventType,sanitizeReason} from './gateway-diagnostics.mjs';
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.12.0',TALK_IDLE_MS=2*60*60*1000;
 const DONE=new Set(['replied','failed','cancelled','expired','no_reply','uncertain']);
 const SEND_STATES=new Set(['replying','proactive_sending']);
 const STATES=new Set([...DONE,'queued','sending','waiting','replying','reply_rejected','proactive_sending']);
@@ -22,9 +23,11 @@ export function fault(code,message) {return Object.assign(new Error(message),{co
 export function configFrom(raw={}) {return {idleMinutes:idleMinutesFrom(raw.idleMinutes),waitAttentionMinutes:waitAttentionMinutesFrom(raw.waitAttentionMinutes),appId:typeof raw.appId==='string'?raw.appId.trim():'',enabled:raw.enabled===true,sandbox:raw.sandbox===true,groupMode:'all',groups:groupsFrom(raw.groups)};}
 async function digest(value) {const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(value)));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');}
 export class BridgeController {
-  constructor(host) {this.host=host;this.cfg=configFrom();this.jobs=[];this.groups=[];this.histories=[];this.connection='idle';this.connectionCode='';this.writeChain=Promise.resolve();this.receiving=Promise.resolve();this.pumping=false;this.targetFlight=null;this.runtimeGeneration=0;this.connectionEpoch=null;}
+  constructor(host) {this.host=host;this.cfg=configFrom();this.jobs=[];this.groups=[];this.histories=[];this.connection='idle';this.connectionCode='';this.writeChain=Promise.resolve();this.receiving=Promise.resolve();this.pumping=false;this.targetFlight=null;this.runtimeGeneration=0;this.connectionEpoch=null;this.workerGateway=null;this.localGateway={filteredByReason:{},recentEvents:[]};}
   now(){return this.host.now?.()??Date.now();}
-  snapshot(){return {version:PLUGIN_VERSION,connection:this.connection,connectionCode:this.connectionCode,config:this.cfg,groups:this.groups,conversationCount:this.histories.filter(h=>this.now()-h.updatedAt<this.cfg.idleMinutes*60000).length,jobs:this.jobs.filter(j=>j.finalEligible||j.state==='queued').concat(this.jobs.filter(j=>!j.finalEligible&&j.state!=='queued').slice(-24)).reverse().map(({id,groupId,senderId,imageCount,state,createdAt,code,slotReleased,finalEligible,taskId,runId,delivery})=>({id,groupId,senderId,imageCount,state,createdAt,code,slotReleased,finalEligible,taskId,runId,delivery,mode:'member'}))};}
+  updateGateway(gateway,epoch){if(epoch!==undefined&&epoch!==this.connectionEpoch)return;if(!gateway||typeof gateway!=='object')return;this.workerGateway=gateway;}
+  recordLocalFilter(rawEventType,reason){const type=sanitizeEventType(rawEventType),safeReason=sanitizeReason(reason);bumpMap(this.localGateway.filteredByReason,safeReason);this.localGateway.recentEvents.push({at:this.now(),type:'controller_filtered',rawEventType:type,reason:safeReason});if(this.localGateway.recentEvents.length>MAX_RECENT_EVENTS)this.localGateway.recentEvents=this.localGateway.recentEvents.slice(-MAX_RECENT_EVENTS);}
+  snapshot(){return {version:PLUGIN_VERSION,connection:this.connection,connectionCode:this.connectionCode,config:this.cfg,groups:this.groups,conversationCount:this.histories.filter(h=>this.now()-h.updatedAt<this.cfg.idleMinutes*60000).length,gateway:mergeGatewaySnapshots(this.workerGateway,this.localGateway),jobs:this.jobs.filter(j=>j.finalEligible||j.state==='queued').concat(this.jobs.filter(j=>!j.finalEligible&&j.state!=='queued').slice(-24)).reverse().map(({id,groupId,senderId,imageCount,state,createdAt,code,slotReleased,finalEligible,taskId,runId,delivery})=>({id,groupId,senderId,imageCount,state,createdAt,code,slotReleased,finalEligible,taskId,runId,delivery,mode:'member'}))};}
   changed(){this.host.changed?.(this.snapshot());}
   save(){
     // Prepared file_info entries stay in memory for the current send only and
@@ -85,17 +88,21 @@ export class BridgeController {
   }
   receive(m){const run=this.receiving.then(()=>this.accept(m));this.receiving=run.catch(()=>{});return run;}
   async accept(m){
-    if(!this.cfg.enabled||m.appId!==this.cfg.appId||m.kind!=='group'||m.rawEventType!=='GROUP_AT_MESSAGE_CREATE'||m.senderIsBot)return;
-    if(![m.messageId,m.groupId,m.senderId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160))return;
+    if(!this.cfg.enabled){this.recordLocalFilter(m?.rawEventType,'bot_disabled');this.changed();return;}
+    if(m.appId!==this.cfg.appId){this.recordLocalFilter(m?.rawEventType,'app_id_mismatch');this.changed();return;}
+    if(m.senderIsBot){this.recordLocalFilter(m?.rawEventType,'sender_is_bot');this.changed();return;}
+    if(m.kind!=='group'){this.recordLocalFilter(m?.rawEventType,'non_group');this.changed();return;}
+    if(m.rawEventType!=='GROUP_AT_MESSAGE_CREATE'){this.recordLocalFilter(m?.rawEventType,'unsupported_event_type');this.changed();return;}
+    if(![m.messageId,m.groupId,m.senderId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)){this.recordLocalFilter(m.rawEventType,'invalid_identifiers');this.changed();return;}
     const messageAt=Date.parse(m.timestamp);
-    if(!Number.isFinite(messageAt)||messageAt<this.now()-86400000||messageAt>this.now()+60000){this.connectionCode='EVENT_TIME_INVALID';this.changed();return;}
+    if(!Number.isFinite(messageAt)||messageAt<this.now()-86400000||messageAt>this.now()+60000){this.recordLocalFilter(m.rawEventType,'event_time_invalid');this.connectionCode='EVENT_TIME_INVALID';this.changed();return;}
     this.jobs=this.jobs.filter(j=>j.finalEligible||j.state==='uncertain'||!DONE.has(j.state)||j.createdAt>=this.now()-86400000);
     const id='qq:'+await digest([this.host.botId||'bot1',m.appId,this.cfg.sandbox,m.groupId,m.messageId]);
     // Keep identities rather than evicting unresolved or confirmed sends. At the
     // bounded limit fail closed; clearing history never releases an identity.
-    if(this.jobs.some(j=>j.id===id)||this.jobs.some(j=>j.legacy&&j.appId===m.appId&&j.messageId===m.messageId))return;
+    if(this.jobs.some(j=>j.id===id)||this.jobs.some(j=>j.legacy&&j.appId===m.appId&&j.messageId===m.messageId)){this.recordLocalFilter(m.rawEventType,'duplicate_message');this.changed();return;}
     if(!this.groups.some(g=>g.id===m.groupId))this.groups.push({id:m.groupId,firstSeenAt:this.now()});this.groups=this.groups.slice(-40);
-    if(this.jobs.length>=200){this.connectionCode='INBOX_FULL';this.changed();await this.save();return;}
+    if(this.jobs.length>=200){this.recordLocalFilter(m.rawEventType,'inbox_full');this.connectionCode='INBOX_FULL';this.changed();await this.save();return;}
     const cfg=this.groupConfig(m.groupId),rawText=typeof m.text==='string'?m.text.trim():'';
     // QQ can include its own leading @ marker in the text of a trusted group-at event.
     const mention=/^<@!?(\d+)>/.exec(rawText);
@@ -104,9 +111,9 @@ export class BridgeController {
     const text=newSession?commandText.slice(4).trim():rawText;
     const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
     const j={id,appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,...newSession?{newSession}: {},state:'queued',finalEligible:false,...cfg?{projectId:cfg.projectId,route:cfg.route,quiet:cfg.quiet,quietPermission:cfg.quietPermission,...cfg.quietGrant?{quietGrant:cfg.quietGrant}:{},configKey:groupKey(cfg)}:{}};
-    if(!cfg?.projectId||!cfg.route){j.state='failed';j.code='GROUP_CONFIG_REQUIRED';}
-    else if((!newSession&&!text&&!imageCount)||rawText.length>12000||(m.hasAttachments&&(!imageCount||m.attachmentCode))){j.state='failed';j.code=m.attachmentCode||'QUESTION_CONTENT_INVALID';}
-    else if(this.jobs.filter(j=>['queued','sending'].includes(j.state)).length>=12){j.state='failed';j.code='QUEUE_FULL';}
+    if(!cfg?.projectId||!cfg.route){j.state='failed';j.code='GROUP_CONFIG_REQUIRED';this.recordLocalFilter(m.rawEventType,'group_config_required');}
+    else if((!newSession&&!text&&!imageCount)||rawText.length>12000||(m.hasAttachments&&(!imageCount||m.attachmentCode))){j.state='failed';j.code=m.attachmentCode||'QUESTION_CONTENT_INVALID';this.recordLocalFilter(m.rawEventType,j.code.toLowerCase());}
+    else if(this.jobs.filter(j=>['queued','sending'].includes(j.state)).length>=12){j.state='failed';j.code='QUEUE_FULL';this.recordLocalFilter(m.rawEventType,'queue_full');}
     this.jobs.push(j);await this.save();this.changed();await this.pump();
   }
   prompt(j){return JSON.stringify({request_id:j.id,question:j.text});}

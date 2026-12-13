@@ -30,8 +30,17 @@ export class QQBotFleet {
     // connection so startup sweeps never depend on QQ connectivity.
     if (method === "qq/prepare-media") return b.prepareMedia(params);
     if (method === "qq/cleanup-handoff") return b.cleanupHandoff(params);
-    if (method === "qq/status") return { connected: b.client !== null, appId: b.appId, ...(params.health ? { state: b.connectionState || "idle", code: b.connectionCode || "", epoch: b.epoch } : {}) };
+    if (method === "qq/status") return { connected: b.client !== null, appId: b.appId, ...(params.health ? { state: b.connectionState || "idle", code: b.connectionCode || "", epoch: b.epoch, gateway: b.gatewaySnapshot() } : {}) };
     throw fault("METHOD_NOT_FOUND", "不支持的方法。");
+  }
+  gatewaySnapshots() {
+    const bots = {};
+    for (const [id, b] of this.bridges) {
+      if (b.client !== null || b.lastGatewayAppId) {
+        bots[id] = { epoch: b.epoch, gateway: b.gatewaySnapshot() };
+      }
+    }
+    return bots;
   }
   async sweepHandoff(params = {}) {
     for (const bridge of this.bridges.values()) bridge.pruneInbound();

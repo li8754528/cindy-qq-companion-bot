@@ -1,9 +1,12 @@
 import readline from "node:readline";
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
+import { GatewayConnection } from "@tencent-connect/qqbot-nodejs/protocol";
+import { installGatewayWatchdog } from "./gateway-watchdog.mjs";
 import { QQBotFleet } from "./qq-fleet.mjs";
+installGatewayWatchdog(GatewayConnection);
 const output = value => process.stdout.write(JSON.stringify(value) + "\n");
 const bridge = new QQBotFleet(options => new QQBot(options), (method, params) => output({ jsonrpc: "2.0", method, params }));
-setInterval(() => output({ jsonrpc: "2.0", method: "qq/tick", params: {} }), 15000).unref();
+setInterval(() => output({ jsonrpc: "2.0", method: "qq/tick", params: { bots: bridge.gatewaySnapshots() } }), 15000).unref();
 readline.createInterface({ input: process.stdin }).on("line", async line => {
   let request;
   try { request = JSON.parse(line); } catch { output({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } }); return; }

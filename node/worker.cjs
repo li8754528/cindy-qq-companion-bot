@@ -6821,6 +6821,239 @@ var QQBot = class {
   }
 };
 
+// node_modules/@tencent-connect/qqbot-nodejs/dist/protocol/utils/reply-limiter.js
+var DEFAULT_TTL_MS = 60 * 60 * 1e3;
+
+// node_modules/@tencent-connect/qqbot-nodejs/dist/protocol/utils/media-tags.js
+var VALID_TAGS = ["qqimg", "qqvoice", "qqvideo", "qqfile", "qqmedia"];
+var TAG_ALIASES = {
+  qq_img: "qqimg",
+  qqimage: "qqimg",
+  qq_image: "qqimg",
+  qqpic: "qqimg",
+  qq_pic: "qqimg",
+  qqpicture: "qqimg",
+  qq_picture: "qqimg",
+  qqphoto: "qqimg",
+  qq_photo: "qqimg",
+  img: "qqimg",
+  image: "qqimg",
+  pic: "qqimg",
+  picture: "qqimg",
+  photo: "qqimg",
+  qq_voice: "qqvoice",
+  qqaudio: "qqvoice",
+  qq_audio: "qqvoice",
+  voice: "qqvoice",
+  audio: "qqvoice",
+  qq_video: "qqvideo",
+  video: "qqvideo",
+  qq_file: "qqfile",
+  qqdoc: "qqfile",
+  qq_doc: "qqfile",
+  file: "qqfile",
+  doc: "qqfile",
+  document: "qqfile",
+  qq_media: "qqmedia",
+  media: "qqmedia",
+  attachment: "qqmedia",
+  attach: "qqmedia",
+  qqattachment: "qqmedia",
+  qq_attachment: "qqmedia",
+  qqsend: "qqmedia",
+  qq_send: "qqmedia",
+  send: "qqmedia"
+};
+var ALL_TAG_NAMES = [...VALID_TAGS, ...Object.keys(TAG_ALIASES)];
+ALL_TAG_NAMES.sort((a, b) => b.length - a.length);
+var TAG_NAME_PATTERN = ALL_TAG_NAMES.join("|");
+var LEFT_BRACKET = "(?:[<\uFF1C<]|&lt;)";
+var RIGHT_BRACKET = "(?:[>\uFF1E>]|&gt;)";
+var SELF_CLOSING_TAG_REGEX = new RegExp("`?" + LEFT_BRACKET + "\\s*(" + TAG_NAME_PATTERN + `)(?:\\s+(?!file|src|path|url)[a-z_-]+\\s*=\\s*["']?[^"'\\s\uFF1C<>\uFF1E>]*?["']?)*\\s+(?:file|src|path|url)\\s*=\\s*["']?([^"'\\s>\uFF1E]+?)["']?(?:\\s+[a-z_-]+\\s*=\\s*["']?[^"'\\s\uFF1C<>\uFF1E>]*?["']?)*\\s*/?\\s*` + RIGHT_BRACKET + "`?", "gi");
+var FUZZY_MEDIA_TAG_REGEX = new RegExp("`?" + LEFT_BRACKET + "\\s*(" + TAG_NAME_PATTERN + ")\\s*" + RIGHT_BRACKET + `["']?\\s*([^<\uFF1C<\uFF1E>"'\`]+?)\\s*["']?` + LEFT_BRACKET + "\\s*/?\\s*(?:" + TAG_NAME_PATTERN + ")\\s*" + RIGHT_BRACKET + "`?", "gi");
+var MULTILINE_TAG_CLEANUP = new RegExp("(" + LEFT_BRACKET + "\\s*(?:" + TAG_NAME_PATTERN + ")\\s*" + RIGHT_BRACKET + ")([\\s\\S]*?)(" + LEFT_BRACKET + "\\s*/?\\s*(?:" + TAG_NAME_PATTERN + ")\\s*" + RIGHT_BRACKET + ")", "gi");
+
+// node_modules/@tencent-connect/qqbot-nodejs/dist/protocol/utils/ref-index-store.js
+var DEFAULT_TTL_MS2 = 7 * 24 * 60 * 60 * 1e3;
+
+// node_modules/@tencent-connect/qqbot-nodejs/dist/protocol/utils/session-store.js
+var DEFAULT_EXPIRE_MS = 5 * 60 * 1e3;
+
+// node_modules/@tencent-connect/qqbot-nodejs/dist/protocol/utils/text-parsing.js
+var MAX_FACE_EXT_BYTES = 64 * 1024;
+
+// src/gateway-watchdog.mjs
+var DEFAULT_MAX_MISSED_ACKS = 2;
+var DEFAULT_HELLO_TIMEOUT_MS = 3e4;
+var GATEWAY_OBSERVER = Symbol("qq.gatewayObserver");
+var WATCHDOG_OPTIONS = Symbol("qq.watchdogOptions");
+var WATCHDOG_INSTALLED = Symbol("qq.watchdogInstalled");
+var WS_OPEN = 1;
+function validPositiveInt(value, fallback) {
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+function installGatewayWatchdog(GatewayConnectionClass, defaults = {}) {
+  const proto = GatewayConnectionClass?.prototype;
+  if (!proto) throw new Error("GatewayConnection prototype is missing");
+  if (proto[WATCHDOG_INSTALLED]) return GatewayConnectionClass;
+  for (const method of ["cleanup", "openSocket", "handlePayload", "handleHello", "handleGatewayReconnect"]) {
+    if (typeof proto[method] !== "function") {
+      throw new Error(`GatewayConnection.${method} is missing`);
+    }
+  }
+  const baseMaxMissedAcks = validPositiveInt(defaults.maxMissedAcks, DEFAULT_MAX_MISSED_ACKS);
+  const baseHelloTimeoutMs = validPositiveInt(defaults.helloTimeoutMs, DEFAULT_HELLO_TIMEOUT_MS);
+  const states = /* @__PURE__ */ new WeakMap();
+  const stateOf = (instance) => {
+    let st = states.get(instance);
+    if (!st) {
+      st = { ws: null, unacked: 0, intervalMs: 0, helloTimer: null, awaitingHello: false, lastHeartbeatSentAt: null };
+      states.set(instance, st);
+    }
+    return st;
+  };
+  const optionsOf = (instance) => {
+    const custom = instance.opts?.log?.[WATCHDOG_OPTIONS];
+    return {
+      maxMissedAcks: validPositiveInt(custom?.maxMissedAcks, baseMaxMissedAcks),
+      helloTimeoutMs: validPositiveInt(custom?.helloTimeoutMs, baseHelloTimeoutMs)
+    };
+  };
+  const notify = (instance, event) => {
+    const observer = instance.opts?.log?.[GATEWAY_OBSERVER];
+    if (typeof observer !== "function") return;
+    try {
+      observer(event);
+    } catch {
+    }
+  };
+  const clearHelloTimer = (st) => {
+    if (st.helloTimer) {
+      clearTimeout(st.helloTimer);
+      st.helloTimer = null;
+    }
+  };
+  const origCleanup = proto.cleanup;
+  const origOpenSocket = proto.openSocket;
+  const origHandleHello = proto.handleHello;
+  const origHandlePayload = proto.handlePayload;
+  proto.cleanup = function cleanup() {
+    const st = stateOf(this);
+    clearHelloTimer(st);
+    st.awaitingHello = false;
+    st.ws = null;
+    st.unacked = 0;
+    st.intervalMs = 0;
+    st.lastHeartbeatSentAt = null;
+    return origCleanup.call(this);
+  };
+  proto.openSocket = function openSocket(gatewayUrl, accessToken) {
+    const result = origOpenSocket.call(this, gatewayUrl, accessToken);
+    const ws = this.currentWs;
+    const st = stateOf(this);
+    clearHelloTimer(st);
+    st.ws = ws || null;
+    st.unacked = 0;
+    st.intervalMs = 0;
+    st.lastHeartbeatSentAt = null;
+    st.awaitingHello = Boolean(ws);
+    if (ws && typeof ws.on === "function") {
+      ws.on("open", () => {
+        if (ws !== this.currentWs || this.isAborted || !st.awaitingHello) return;
+        const { helloTimeoutMs } = optionsOf(this);
+        clearHelloTimer(st);
+        st.helloTimer = setTimeout(() => {
+          st.helloTimer = null;
+          if (ws !== this.currentWs || this.isAborted || !st.awaitingHello) return;
+          st.awaitingHello = false;
+          notify(this, { kind: "hello_timeout", timeoutMs: helloTimeoutMs });
+          this.opts?.log?.warn?.(`[${this.opts?.account?.accountId ?? "qqbot"}] Gateway HELLO timeout after ${helloTimeoutMs}ms, reconnecting`);
+          this.handleGatewayReconnect("Gateway HELLO timeout");
+        }, helloTimeoutMs);
+        st.helloTimer.unref?.();
+      });
+    }
+    return result;
+  };
+  proto.handleHello = function handleHello(ws, d, accessToken) {
+    const st = stateOf(this);
+    clearHelloTimer(st);
+    st.awaitingHello = false;
+    st.ws = ws;
+    st.unacked = 0;
+    st.lastHeartbeatSentAt = null;
+    const resuming = Boolean(this.sessionId && this.lastSeq !== null);
+    origHandleHello.call(this, ws, d, accessToken);
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
+    const rawInterval = Number(d?.heartbeat_interval);
+    const interval = Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : null;
+    if (!interval) {
+      st.intervalMs = 0;
+      notify(this, { kind: "hello", resuming, intervalMs: null });
+      return;
+    }
+    st.intervalMs = interval;
+    notify(this, { kind: "hello", resuming, intervalMs: interval });
+    const { maxMissedAcks } = optionsOf(this);
+    this.heartbeatInterval = setInterval(() => {
+      if (ws !== this.currentWs || this.isAborted) {
+        if (this.heartbeatInterval) {
+          clearInterval(this.heartbeatInterval);
+          this.heartbeatInterval = null;
+        }
+        return;
+      }
+      if (st.unacked >= maxMissedAcks) {
+        const missedAcks = st.unacked;
+        notify(this, { kind: "heartbeat_timeout", missedAcks, intervalMs: interval });
+        this.opts?.log?.warn?.(`[${this.opts?.account?.accountId ?? "qqbot"}] Heartbeat ACK timeout (${missedAcks} missed), reconnecting`);
+        this.handleGatewayReconnect(`Heartbeat ACK timeout (${missedAcks} missed)`);
+        return;
+      }
+      st.unacked += 1;
+      const sentAt = Date.now();
+      st.lastHeartbeatSentAt = sentAt;
+      notify(this, { kind: "heartbeat_sent", at: sentAt, unacked: st.unacked, intervalMs: interval });
+      if (ws.readyState !== WS_OPEN) return;
+      const payload = JSON.stringify({ op: 1, d: this.lastSeq });
+      const failSend = () => {
+        if (ws !== this.currentWs || this.isAborted) return;
+        notify(this, { kind: "heartbeat_send_error", intervalMs: interval });
+        this.opts?.log?.warn?.(`[${this.opts?.account?.accountId ?? "qqbot"}] Heartbeat send failed, reconnecting`);
+        this.handleGatewayReconnect("Heartbeat send failed");
+      };
+      try {
+        ws.send(payload, (err) => {
+          if (err) failSend();
+        });
+      } catch {
+        failSend();
+      }
+    }, interval);
+  };
+  proto.handlePayload = function handlePayload(ws, payload, accessToken) {
+    if (ws === this.currentWs && payload && typeof payload === "object") {
+      const st = stateOf(this);
+      if (payload.op === 11) {
+        const now = Date.now();
+        const rttMs = st.lastHeartbeatSentAt !== null ? Math.max(0, now - st.lastHeartbeatSentAt) : null;
+        st.unacked = 0;
+        notify(this, { kind: "heartbeat_ack", at: now, rttMs });
+      } else if (payload.op === 7) {
+        notify(this, { kind: "gateway_reconnect" });
+      } else if (payload.op === 9) {
+        notify(this, { kind: "invalid_session", resumable: Boolean(payload.d) });
+      }
+    }
+    return origHandlePayload.call(this, ws, payload, accessToken);
+  };
+  proto[WATCHDOG_INSTALLED] = true;
+  return GatewayConnectionClass;
+}
+
 // src/config.mjs
 var BOT_IDS = ["bot1", "bot2", "bot3", "bot4"];
 var secretKey = (id) => id === "bot1" ? "qq_app_secret" : "qq_app_secret_" + id.slice(3);
@@ -6880,6 +7113,286 @@ function normalizeHandoff(file) {
     sha256: sha2562
   };
 }
+
+// src/gateway-diagnostics.mjs
+var MAX_RECENT_EVENTS = 20;
+var MAX_MAP_KEYS = 32;
+var ALLOWLISTED_EVENT_TYPE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+var ALLOWLISTED_REASON_RE = /^[a-z0-9_]{1,48}$/;
+var ALLOWLISTED_ERROR_CODE_RE = /^(E[A-Z0-9_]{2,31}|ERR_[A-Z0-9_]{2,40}|GATEWAY_[A-Z0-9_]{2,31}|UNABLE_TO_VERIFY_[A-Z0-9_]{1,32}|CERT_[A-Z0-9_]{1,32}|DEPTH_ZERO_SELF_SIGNED_CERT)$/;
+var KNOWN_CLOSE_REASONS = /* @__PURE__ */ new Map([
+  [1e3, "normal_close"],
+  [1001, "going_away"],
+  [1006, "abnormal_close"],
+  [4004, "invalid_token"],
+  [4006, "invalid_session"],
+  [4007, "seq_out_of_range"],
+  [4008, "rate_limited"],
+  [4009, "session_timeout"],
+  [4914, "insufficient_intents"],
+  [4915, "disallowed_intents"]
+]);
+var VALID_KINDS = /* @__PURE__ */ new Set(["group", "c2c", "guild", "dm"]);
+function sanitizeEventType(value) {
+  if (typeof value !== "string") return "UNKNOWN";
+  const trimmed = value.trim();
+  return ALLOWLISTED_EVENT_TYPE_RE.test(trimmed) ? trimmed : "UNKNOWN";
+}
+function sanitizeReason(value) {
+  if (typeof value !== "string") return "unknown";
+  const normalized = value.trim().toLowerCase();
+  return ALLOWLISTED_REASON_RE.test(normalized) ? normalized : "unknown";
+}
+function bumpMap(map, key, maxKeys = MAX_MAP_KEYS, delta = 1) {
+  if (!map || typeof map !== "object" || !Number.isInteger(delta) || delta <= 0) return;
+  if (Object.hasOwn(map, key)) {
+    map[key] += delta;
+    return;
+  }
+  if (Object.keys(map).length >= maxKeys) {
+    map.OTHER = (map.OTHER || 0) + delta;
+    return;
+  }
+  map[key] = delta;
+}
+function classifyCloseReason(code, rawReason) {
+  if (typeof rawReason === "string") {
+    if (/^Heartbeat ACK timeout/i.test(rawReason)) return "heartbeat_ack_timeout";
+    if (/^Gateway HELLO timeout/i.test(rawReason)) return "hello_timeout";
+    if (/^Heartbeat send failed/i.test(rawReason)) return "heartbeat_send_failed";
+    if (/^Gateway requested reconnect/i.test(rawReason)) return "gateway_requested_reconnect";
+    if (/^Invalid gateway session/i.test(rawReason)) return "invalid_gateway_session";
+  }
+  if (Number.isInteger(code)) {
+    if (KNOWN_CLOSE_REASONS.has(code)) return KNOWN_CLOSE_REASONS.get(code);
+    if (code >= 4900 && code <= 4913) return "server_internal_error";
+    if (code >= 0 && code <= 9999) return "close_code_" + code;
+  }
+  return "disconnected";
+}
+function classifyGatewayError(error) {
+  const rawCode = typeof error?.code === "string" ? error.code : typeof error?.cause?.code === "string" ? error.cause.code : "";
+  const code = ALLOWLISTED_ERROR_CODE_RE.test(rawCode) ? rawCode : void 0;
+  const closeCode = Number.isInteger(error?.closeCode) && error.closeCode >= 1e3 && error.closeCode <= 9999 ? error.closeCode : void 0;
+  const message = typeof error?.message === "string" ? error.message : "";
+  const responseMatch = /Unexpected server response:\s*(\d{3})/.exec(message);
+  const parsedHttp = responseMatch ? Number(responseMatch[1]) : void 0;
+  const httpStatus = Number.isInteger(error?.httpStatus) && error.httpStatus >= 100 && error.httpStatus <= 599 ? error.httpStatus : Number.isInteger(parsedHttp) && parsedHttp >= 100 && parsedHttp <= 599 ? parsedHttp : void 0;
+  const bizCode = Number.isSafeInteger(error?.bizCode) && error.bizCode >= 1 && error.bizCode < 1e10 ? error.bizCode : void 0;
+  let reason = "gateway_error";
+  if (code === "GATEWAY_FATAL_CLOSE") reason = "fatal_close";
+  else if (code === "GATEWAY_RETRY_EXHAUSTED") reason = "retry_exhausted";
+  else if (/Opening handshake has timed out/i.test(message)) reason = "handshake_timeout";
+  else if (/Too many requests|100001/i.test(message)) reason = "rate_limited";
+  else if (httpStatus !== void 0) reason = "http_" + httpStatus;
+  else if (code) reason = "socket_error";
+  return {
+    reason,
+    ...code ? { code } : {},
+    ...closeCode !== void 0 ? { closeCode } : {},
+    ...httpStatus !== void 0 ? { httpStatus } : {},
+    ...bizCode !== void 0 ? { bizCode } : {}
+  };
+}
+function emptyCounts() {
+  return {
+    ready: 0,
+    resumed: 0,
+    disconnected: 0,
+    errors: 0,
+    parseErrors: 0,
+    heartbeatAcks: 0,
+    heartbeatTimeouts: 0,
+    helloTimeouts: 0,
+    sessionResets: 0,
+    inboundForwarded: 0,
+    inboundByType: {},
+    filteredByReason: {}
+  };
+}
+var GatewayDiagnostics = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+    this.heartbeatIntervalMs = null;
+    this.lastReadyAt = null;
+    this.lastResumedAt = null;
+    this.lastDisconnectedAt = null;
+    this.lastDisconnectCode = null;
+    this.lastDisconnectReason = null;
+    this.lastHeartbeatSentAt = null;
+    this.lastHeartbeatAckAt = null;
+    this.lastHeartbeatRttMs = null;
+    this.missedHeartbeatAcks = 0;
+    this.lastInboundAt = null;
+    this.counts = emptyCounts();
+    this.recentEvents = [];
+  }
+  pushEvent(type, details = {}) {
+    const clean = { at: this.now(), type };
+    if (details && typeof details === "object") {
+      for (const [k, v] of Object.entries(details)) {
+        if (v !== void 0) clean[k] = v;
+      }
+    }
+    this.recentEvents.push(clean);
+    if (this.recentEvents.length > MAX_RECENT_EVENTS) {
+      this.recentEvents = this.recentEvents.slice(-MAX_RECENT_EVENTS);
+    }
+  }
+  recordConnectStarted(sandbox) {
+    this.pushEvent("connect_started", { sandbox: !!sandbox });
+  }
+  recordWsOpen() {
+    this.pushEvent("ws_open");
+  }
+  recordHello({ resuming, intervalMs } = {}) {
+    const validInterval = Number.isFinite(intervalMs) && intervalMs > 0 ? Math.round(intervalMs) : null;
+    this.heartbeatIntervalMs = validInterval;
+    this.missedHeartbeatAcks = 0;
+    this.pushEvent("hello", {
+      resuming: !!resuming,
+      ...validInterval !== null ? { heartbeatIntervalMs: validInterval } : {}
+    });
+  }
+  recordReady() {
+    this.lastReadyAt = this.now();
+    this.counts.ready++;
+    this.missedHeartbeatAcks = 0;
+    this.pushEvent("ready");
+  }
+  recordResumed() {
+    this.lastResumedAt = this.now();
+    this.counts.resumed++;
+    this.missedHeartbeatAcks = 0;
+    this.pushEvent("resumed");
+  }
+  recordDisconnected(event) {
+    const code = Number.isInteger(event?.code) && event.code >= 0 && event.code <= 9999 ? event.code : null;
+    const reason = classifyCloseReason(code, event?.reason);
+    const willReconnect = typeof event?.willReconnect === "boolean" ? event.willReconnect : void 0;
+    this.lastDisconnectedAt = this.now();
+    this.lastDisconnectCode = code;
+    this.lastDisconnectReason = reason;
+    this.counts.disconnected++;
+    this.missedHeartbeatAcks = 0;
+    this.pushEvent("disconnected", {
+      ...code !== null ? { code } : {},
+      reason,
+      ...willReconnect !== void 0 ? { willReconnect } : {}
+    });
+  }
+  recordError(err) {
+    this.counts.errors++;
+    this.pushEvent("error", classifyGatewayError(err));
+  }
+  recordParseError() {
+    this.counts.parseErrors++;
+    this.pushEvent("parse_error");
+  }
+  recordHeartbeatSent({ at, unacked } = {}) {
+    this.lastHeartbeatSentAt = Number.isFinite(at) ? at : this.now();
+    this.missedHeartbeatAcks = Math.max(0, (Number.isInteger(unacked) ? unacked : 1) - 1);
+  }
+  recordHeartbeatAck({ at, rttMs } = {}) {
+    this.lastHeartbeatAckAt = Number.isFinite(at) ? at : this.now();
+    this.lastHeartbeatRttMs = Number.isFinite(rttMs) && rttMs >= 0 ? Math.round(rttMs) : null;
+    this.missedHeartbeatAcks = 0;
+    this.counts.heartbeatAcks++;
+  }
+  recordHeartbeatTimeout({ missedAcks, intervalMs } = {}) {
+    const missed = Number.isInteger(missedAcks) && missedAcks >= 0 ? missedAcks : 0;
+    const interval = Number.isFinite(intervalMs) && intervalMs > 0 ? Math.round(intervalMs) : void 0;
+    this.counts.heartbeatTimeouts++;
+    this.missedHeartbeatAcks = missed;
+    this.pushEvent("heartbeat_timeout", {
+      missedAcks: missed,
+      ...interval !== void 0 ? { intervalMs: interval } : {}
+    });
+  }
+  recordHeartbeatSendError({ intervalMs } = {}) {
+    const interval = Number.isFinite(intervalMs) && intervalMs > 0 ? Math.round(intervalMs) : void 0;
+    this.counts.errors++;
+    this.pushEvent("heartbeat_send_error", {
+      ...interval !== void 0 ? { intervalMs: interval } : {}
+    });
+  }
+  recordHelloTimeout({ timeoutMs } = {}) {
+    const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : void 0;
+    this.counts.helloTimeouts++;
+    this.pushEvent("hello_timeout", {
+      ...timeout !== void 0 ? { timeoutMs: timeout } : {}
+    });
+  }
+  recordGatewayReconnect() {
+    this.pushEvent("gateway_reconnect");
+  }
+  recordInvalidSession({ resumable } = {}) {
+    if (!resumable) this.counts.sessionResets++;
+    this.pushEvent("invalid_session", { resumable: !!resumable });
+  }
+  recordSessionReset(code) {
+    this.counts.sessionResets++;
+    this.pushEvent("session_reset", {
+      ...Number.isInteger(code) && code >= 0 && code <= 9999 ? { code } : {}
+    });
+  }
+  recordReconnectScheduled({ delayMs, attempt } = {}) {
+    this.pushEvent("reconnect_scheduled", {
+      ...Number.isFinite(delayMs) && delayMs >= 0 ? { delayMs: Math.round(delayMs) } : {},
+      ...Number.isInteger(attempt) && attempt >= 0 ? { attempt } : {}
+    });
+  }
+  recordQuickDisconnect({ durationMs, count } = {}) {
+    this.pushEvent("quick_disconnect", {
+      ...Number.isFinite(durationMs) && durationMs >= 0 ? { durationMs: Math.round(durationMs) } : {},
+      ...Number.isInteger(count) && count >= 0 ? { count } : {}
+    });
+  }
+  recordInboundForwarded(rawEventType) {
+    bumpMap(this.counts.inboundByType, sanitizeEventType(rawEventType));
+    this.counts.inboundForwarded++;
+    this.lastInboundAt = this.now();
+  }
+  recordInboundFiltered(rawEventType, reason, kind) {
+    const type = sanitizeEventType(rawEventType);
+    const safeReason = sanitizeReason(reason);
+    const validKind = VALID_KINDS.has(kind) ? kind : void 0;
+    bumpMap(this.counts.inboundByType, type);
+    bumpMap(this.counts.filteredByReason, safeReason);
+    this.lastInboundAt = this.now();
+    this.pushEvent("message_filtered", {
+      rawEventType: type,
+      reason: safeReason,
+      ...validKind ? { kind: validKind } : {}
+    });
+  }
+  recordRawEvent(rawEventType) {
+    const type = sanitizeEventType(rawEventType);
+    bumpMap(this.counts.inboundByType, type);
+    bumpMap(this.counts.filteredByReason, "raw_event");
+    this.pushEvent("raw_event", { rawEventType: type });
+  }
+  recordSimple(type, details = {}) {
+    this.pushEvent(type, details);
+  }
+  snapshot() {
+    return JSON.parse(JSON.stringify({
+      heartbeatIntervalMs: this.heartbeatIntervalMs,
+      lastReadyAt: this.lastReadyAt,
+      lastResumedAt: this.lastResumedAt,
+      lastDisconnectedAt: this.lastDisconnectedAt,
+      lastDisconnectCode: this.lastDisconnectCode,
+      lastDisconnectReason: this.lastDisconnectReason,
+      lastHeartbeatSentAt: this.lastHeartbeatSentAt,
+      lastHeartbeatAckAt: this.lastHeartbeatAckAt,
+      lastHeartbeatRttMs: this.lastHeartbeatRttMs,
+      missedHeartbeatAcks: this.missedHeartbeatAcks,
+      lastInboundAt: this.lastInboundAt,
+      counts: this.counts,
+      recentEvents: this.recentEvents
+    }));
+  }
+};
 
 // src/controller.mjs
 var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
@@ -7174,11 +7687,110 @@ async function sweepHandoffCopies(call, { inflight, now = Date.now(), maxAgeMs =
 
 // src/qq-client.mjs
 var import_node_crypto2 = require("node:crypto");
-var quietLogger = { info() {
-}, error() {
-}, warn() {
-}, debug() {
-} };
+function createSdkLogger(bridge2, isCurrent) {
+  return {
+    [GATEWAY_OBSERVER](event) {
+      if (!isCurrent() || !event) return;
+      switch (event.kind) {
+        case "hello":
+          bridge2.gateway.recordHello(event);
+          bridge2.emitGateway();
+          break;
+        case "heartbeat_sent":
+          bridge2.gateway.recordHeartbeatSent(event);
+          break;
+        case "heartbeat_ack":
+          bridge2.gateway.recordHeartbeatAck(event);
+          break;
+        case "heartbeat_timeout":
+          bridge2.gateway.recordHeartbeatTimeout(event);
+          bridge2.emitGateway();
+          break;
+        case "heartbeat_send_error":
+          bridge2.gateway.recordHeartbeatSendError(event);
+          bridge2.emitGateway();
+          break;
+        case "hello_timeout":
+          bridge2.gateway.recordHelloTimeout(event);
+          bridge2.emitGateway();
+          break;
+        case "gateway_reconnect":
+          bridge2.gateway.recordGatewayReconnect();
+          bridge2.emitGateway();
+          break;
+        case "invalid_session":
+          bridge2.gateway.recordInvalidSession(event);
+          bridge2.emitGateway();
+          break;
+      }
+    },
+    info(msg) {
+      if (!isCurrent() || typeof msg !== "string") return;
+      if (msg.includes("WebSocket connected")) {
+        bridge2.gateway.recordWsOpen();
+        bridge2.emitGateway();
+      } else if (msg.includes("Invalid token (4004)")) {
+        bridge2.gateway.recordSimple("token_invalid", { code: 4004 });
+        bridge2.emitGateway();
+      } else if (msg.includes("Rate limited (4008)")) {
+        bridge2.gateway.recordSimple("rate_limited", { code: 4008 });
+        bridge2.emitGateway();
+      } else {
+        const match = /(?:Error|Internal error) \(?(\d{4})\)?.*will re-identify/.exec(msg);
+        if (match) {
+          bridge2.gateway.recordSessionReset(Number(match[1]));
+          bridge2.emitGateway();
+        }
+      }
+    },
+    warn() {
+    },
+    error(msg) {
+      if (!isCurrent() || typeof msg !== "string") return;
+      if (msg.includes("Message parse error")) {
+        bridge2.gateway.recordParseError();
+        bridge2.emitGateway();
+      } else if (msg.includes("Max reconnect attempts reached")) {
+        bridge2.gateway.recordSimple("retry_exhausted");
+        bridge2.emitGateway();
+      } else if (msg.includes("Too many quick disconnects")) {
+        bridge2.gateway.recordSimple("quick_disconnect_limit");
+        bridge2.emitGateway();
+      } else if (msg.includes("Bot is offline/sandbox-only")) {
+        bridge2.gateway.recordSimple("fatal_close", { reason: "insufficient_intents" });
+        bridge2.emitGateway();
+      } else if (msg.includes("Bot is banned")) {
+        bridge2.gateway.recordSimple("fatal_close", { reason: "disallowed_intents" });
+        bridge2.emitGateway();
+      } else if (msg.includes("handler threw") || msg.includes("middleware chain threw")) {
+        bridge2.gateway.recordSimple("handler_error");
+        bridge2.emitGateway();
+      } else if (msg.includes("Background refresh failed") || msg.includes("Background refresh crashed")) {
+        bridge2.gateway.recordSimple("token_refresh_error");
+        bridge2.emitGateway();
+      }
+    },
+    debug(msg) {
+      if (!isCurrent() || typeof msg !== "string") return;
+      if (msg.includes("inbound message has no reply target")) {
+        bridge2.gateway.recordInboundFiltered("UNKNOWN", "no_reply_target");
+        bridge2.emitGateway();
+        return;
+      }
+      const reconnectMatch = /Reconnecting in (\d+)ms \(attempt (\d+)\)/.exec(msg);
+      if (reconnectMatch) {
+        bridge2.gateway.recordReconnectScheduled({ delayMs: Number(reconnectMatch[1]), attempt: Number(reconnectMatch[2]) });
+        bridge2.emitGateway();
+        return;
+      }
+      const quickMatch = /Quick disconnect detected \((\d+)ms\), count: (\d+)/.exec(msg);
+      if (quickMatch) {
+        bridge2.gateway.recordQuickDisconnect({ durationMs: Number(quickMatch[1]), count: Number(quickMatch[2]) });
+        bridge2.emitGateway();
+      }
+    }
+  };
+}
 var GROUP_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
 var REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 var normalizeMedia = (value, code) => {
@@ -7207,6 +7819,14 @@ var QQClientBridge = class {
     this.imageFlight = null;
     this.transferSequence = 0;
     this.inFlightHandoffRefs = inFlightHandoffRefs ?? new HandoffInFlight();
+    this.gateway = new GatewayDiagnostics();
+    this.lastGatewayAppId = "";
+  }
+  gatewaySnapshot() {
+    return this.gateway.snapshot();
+  }
+  emitGateway() {
+    this.notify("qq/gateway", { epoch: this.epoch, gateway: this.gateway.snapshot() });
   }
   status(state, code = "") {
     this.connectionState = state;
@@ -7220,6 +7840,7 @@ var QQClientBridge = class {
     this.generation++;
     this.inboundImages.clear();
     this.imageTransfer = null;
+    if (this.gateway) this.gateway.missedHeartbeatAcks = 0;
     old?.stop();
     this.status("idle");
     return { disconnected: true };
@@ -7231,24 +7852,78 @@ var QQClientBridge = class {
     this.epoch = params.epoch;
     this.sandbox = params.sandbox === true;
     this.botId = params.botId || "bot1";
-    const bot = this.makeBot({ appId: params.appId, appSecret: secret, intents: 1 << 25, markdownSupport: false, logger: quietLogger, ...params.sandbox ? { baseUrl: "https://sandbox.api.sgroup.qq.com" } : {} });
+    if (this.lastGatewayAppId && this.lastGatewayAppId !== params.appId) this.gateway = new GatewayDiagnostics();
+    this.lastGatewayAppId = params.appId;
+    this.gateway.recordConnectStarted(this.sandbox);
+    let bot = null;
+    const logger = createSdkLogger(this, () => (bot === null || this.client === bot) && generation === this.generation);
+    bot = this.makeBot({ appId: params.appId, appSecret: secret, intents: 1 << 25, markdownSupport: false, logger, ...params.sandbox ? { baseUrl: "https://sandbox.api.sgroup.qq.com" } : {} });
     this.client = bot;
     this.appId = params.appId;
     const current = () => this.client === bot && generation === this.generation;
     bot.on("ready", () => {
-      if (current()) this.status("connected");
+      if (current()) {
+        this.gateway.recordReady();
+        this.emitGateway();
+        this.status("connected");
+      }
     });
     bot.on("resumed", () => {
-      if (current()) this.status("connected");
+      if (current()) {
+        this.gateway.recordResumed();
+        this.emitGateway();
+        this.status("connected");
+      }
     });
-    bot.on("disconnected", () => {
-      if (current()) this.status("connecting", "QQ_RECONNECTING");
+    bot.on("disconnected", (event) => {
+      if (current()) {
+        this.gateway.recordDisconnected(event);
+        this.emitGateway();
+        this.status("connecting", "QQ_RECONNECTING");
+      }
     });
-    bot.on("error", () => {
-      if (current()) this.status("error", "QQ_CONNECTION_FAILED");
+    bot.on("error", (err) => {
+      if (current()) {
+        this.gateway.recordError(err);
+        this.emitGateway();
+        this.status("error", "QQ_CONNECTION_FAILED");
+      }
+    });
+    bot.on("rawEvent", (ctx) => {
+      if (current()) {
+        this.gateway.recordRawEvent(ctx?.eventType);
+        this.emitGateway();
+      }
+    });
+    bot.on("interaction", () => {
+      if (current()) {
+        this.gateway.recordInboundFiltered("INTERACTION_CREATE", "interaction_ignored");
+        this.emitGateway();
+      }
     });
     bot.on("message", (_ctx, msg) => {
-      if (!current() || msg.kind !== "group" || msg.rawEventType !== "GROUP_AT_MESSAGE_CREATE" || msg.senderIsBot) return;
+      if (!current()) return;
+      if (!msg || typeof msg !== "object") {
+        this.gateway.recordInboundFiltered("UNKNOWN", "malformed_message");
+        this.emitGateway();
+        return;
+      }
+      if (msg.senderIsBot) {
+        this.gateway.recordInboundFiltered(msg.rawEventType, "sender_is_bot", msg.kind);
+        this.emitGateway();
+        return;
+      }
+      if (msg.kind !== "group") {
+        this.gateway.recordInboundFiltered(msg.rawEventType, "non_group", msg.kind);
+        this.emitGateway();
+        return;
+      }
+      if (msg.rawEventType !== "GROUP_AT_MESSAGE_CREATE") {
+        this.gateway.recordInboundFiltered(msg.rawEventType, "unsupported_event_type", msg.kind);
+        this.emitGateway();
+        return;
+      }
+      this.gateway.recordInboundForwarded(msg.rawEventType);
       const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
       let images = [], attachmentCode = "";
       if (hasAttachments) {
@@ -7266,12 +7941,17 @@ var QQClientBridge = class {
       }
       this.notify("qq/message", { appId: params.appId, kind: "group", rawEventType: msg.rawEventType, senderIsBot: false, groupId: msg.groupOpenid, senderId: msg.senderId, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === "string" && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : void 0, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
     });
+    this.emitGateway();
     this.status("connecting");
     Promise.resolve().then(() => {
       if (current()) return bot.start();
-    }).catch(() => {
+    }).catch((err) => {
       bot.stop();
-      if (current()) this.status("error", "QQ_CONNECTION_FAILED");
+      if (current()) {
+        this.gateway.recordError(err);
+        this.emitGateway();
+        this.status("error", "QQ_CONNECTION_FAILED");
+      }
     });
     return { connecting: true };
   }
@@ -7504,8 +8184,17 @@ var QQBotFleet = class {
     if (method === "qq/images-release") return b.releaseImages(params);
     if (method === "qq/prepare-media") return b.prepareMedia(params);
     if (method === "qq/cleanup-handoff") return b.cleanupHandoff(params);
-    if (method === "qq/status") return { connected: b.client !== null, appId: b.appId, ...params.health ? { state: b.connectionState || "idle", code: b.connectionCode || "", epoch: b.epoch } : {} };
+    if (method === "qq/status") return { connected: b.client !== null, appId: b.appId, ...params.health ? { state: b.connectionState || "idle", code: b.connectionCode || "", epoch: b.epoch, gateway: b.gatewaySnapshot() } : {} };
     throw fault2("METHOD_NOT_FOUND", "\u4E0D\u652F\u6301\u7684\u65B9\u6CD5\u3002");
+  }
+  gatewaySnapshots() {
+    const bots = {};
+    for (const [id, b] of this.bridges) {
+      if (b.client !== null || b.lastGatewayAppId) {
+        bots[id] = { epoch: b.epoch, gateway: b.gatewaySnapshot() };
+      }
+    }
+    return bots;
   }
   async sweepHandoff(params = {}) {
     for (const bridge3 of this.bridges.values()) bridge3.pruneInbound();
@@ -7518,9 +8207,10 @@ var QQBotFleet = class {
 };
 
 // src/worker.mjs
+installGatewayWatchdog(GatewayConnection);
 var output = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 var bridge = new QQBotFleet((options) => new QQBot(options), (method, params) => output({ jsonrpc: "2.0", method, params }));
-setInterval(() => output({ jsonrpc: "2.0", method: "qq/tick", params: {} }), 15e3).unref();
+setInterval(() => output({ jsonrpc: "2.0", method: "qq/tick", params: { bots: bridge.gatewaySnapshots() } }), 15e3).unref();
 import_node_readline.default.createInterface({ input: process.stdin }).on("line", async (line) => {
   let request2;
   try {

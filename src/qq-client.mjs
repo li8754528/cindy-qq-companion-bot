@@ -4,7 +4,111 @@ import { rejectedMessage } from './delivery-policy.mjs';
 import { HANDOFF_REF_RE, outboundCatalog } from './attachments.mjs';
 import { deleteHandoffCopies, HandoffInFlight, hostStorage, prepareOutboundMedia, sweepHandoffCopies } from './outbound-media.mjs';
 import { createHash } from 'node:crypto';
-const quietLogger = { info() {}, error() {}, warn() {}, debug() {} };
+import { GatewayDiagnostics } from './gateway-diagnostics.mjs';
+import { GATEWAY_OBSERVER } from './gateway-watchdog.mjs';
+function createSdkLogger(bridge, isCurrent) {
+  return {
+    [GATEWAY_OBSERVER](event) {
+      if (!isCurrent() || !event) return;
+      switch (event.kind) {
+        case 'hello':
+          bridge.gateway.recordHello(event);
+          bridge.emitGateway();
+          break;
+        case 'heartbeat_sent':
+          bridge.gateway.recordHeartbeatSent(event);
+          break;
+        case 'heartbeat_ack':
+          bridge.gateway.recordHeartbeatAck(event);
+          break;
+        case 'heartbeat_timeout':
+          bridge.gateway.recordHeartbeatTimeout(event);
+          bridge.emitGateway();
+          break;
+        case 'heartbeat_send_error':
+          bridge.gateway.recordHeartbeatSendError(event);
+          bridge.emitGateway();
+          break;
+        case 'hello_timeout':
+          bridge.gateway.recordHelloTimeout(event);
+          bridge.emitGateway();
+          break;
+        case 'gateway_reconnect':
+          bridge.gateway.recordGatewayReconnect();
+          bridge.emitGateway();
+          break;
+        case 'invalid_session':
+          bridge.gateway.recordInvalidSession(event);
+          bridge.emitGateway();
+          break;
+      }
+    },
+    info(msg) {
+      if (!isCurrent() || typeof msg !== 'string') return;
+      if (msg.includes('WebSocket connected')) {
+        bridge.gateway.recordWsOpen();
+        bridge.emitGateway();
+      } else if (msg.includes('Invalid token (4004)')) {
+        bridge.gateway.recordSimple('token_invalid', { code: 4004 });
+        bridge.emitGateway();
+      } else if (msg.includes('Rate limited (4008)')) {
+        bridge.gateway.recordSimple('rate_limited', { code: 4008 });
+        bridge.emitGateway();
+      } else {
+        const match = /(?:Error|Internal error) \(?(\d{4})\)?.*will re-identify/.exec(msg);
+        if (match) {
+          bridge.gateway.recordSessionReset(Number(match[1]));
+          bridge.emitGateway();
+        }
+      }
+    },
+    warn() {},
+    error(msg) {
+      if (!isCurrent() || typeof msg !== 'string') return;
+      if (msg.includes('Message parse error')) {
+        bridge.gateway.recordParseError();
+        bridge.emitGateway();
+      } else if (msg.includes('Max reconnect attempts reached')) {
+        bridge.gateway.recordSimple('retry_exhausted');
+        bridge.emitGateway();
+      } else if (msg.includes('Too many quick disconnects')) {
+        bridge.gateway.recordSimple('quick_disconnect_limit');
+        bridge.emitGateway();
+      } else if (msg.includes('Bot is offline/sandbox-only')) {
+        bridge.gateway.recordSimple('fatal_close', { reason: 'insufficient_intents' });
+        bridge.emitGateway();
+      } else if (msg.includes('Bot is banned')) {
+        bridge.gateway.recordSimple('fatal_close', { reason: 'disallowed_intents' });
+        bridge.emitGateway();
+      } else if (msg.includes('handler threw') || msg.includes('middleware chain threw')) {
+        bridge.gateway.recordSimple('handler_error');
+        bridge.emitGateway();
+      } else if (msg.includes('Background refresh failed') || msg.includes('Background refresh crashed')) {
+        bridge.gateway.recordSimple('token_refresh_error');
+        bridge.emitGateway();
+      }
+    },
+    debug(msg) {
+      if (!isCurrent() || typeof msg !== 'string') return;
+      if (msg.includes('inbound message has no reply target')) {
+        bridge.gateway.recordInboundFiltered('UNKNOWN', 'no_reply_target');
+        bridge.emitGateway();
+        return;
+      }
+      const reconnectMatch = /Reconnecting in (\d+)ms \(attempt (\d+)\)/.exec(msg);
+      if (reconnectMatch) {
+        bridge.gateway.recordReconnectScheduled({ delayMs: Number(reconnectMatch[1]), attempt: Number(reconnectMatch[2]) });
+        bridge.emitGateway();
+        return;
+      }
+      const quickMatch = /Quick disconnect detected \((\d+)ms\), count: (\d+)/.exec(msg);
+      if (quickMatch) {
+        bridge.gateway.recordQuickDisconnect({ durationMs: Number(quickMatch[1]), count: Number(quickMatch[2]) });
+        bridge.emitGateway();
+      }
+    },
+  };
+}
 const GROUP_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
 const REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const normalizeMedia = (value, code) => {
@@ -20,9 +124,11 @@ const normalizeMedia = (value, code) => {
 };
 const sentDescriptor = (kind, result) => ({ kind, messageId: result.id, ...(typeof result.timestamp === 'string' ? { timestamp: result.timestamp } : {}) });
 export class QQClientBridge {
-  constructor(makeBot, notify, loadImages = downloadImages, storage, inFlightHandoffRefs) { this.makeBot = makeBot; this.notify = notify; this.loadImages = loadImages; this.storage = storage; this.client = null; this.appId = ""; this.generation = 0; this.sent = new Map(); this.sending = new Map(); this.epoch = null; this.inboundImages = new Map(); this.imageTransfer = null; this.imageFlight = null; this.transferSequence = 0; this.inFlightHandoffRefs = inFlightHandoffRefs ?? new HandoffInFlight(); }
+  constructor(makeBot, notify, loadImages = downloadImages, storage, inFlightHandoffRefs) { this.makeBot = makeBot; this.notify = notify; this.loadImages = loadImages; this.storage = storage; this.client = null; this.appId = ""; this.generation = 0; this.sent = new Map(); this.sending = new Map(); this.epoch = null; this.inboundImages = new Map(); this.imageTransfer = null; this.imageFlight = null; this.transferSequence = 0; this.inFlightHandoffRefs = inFlightHandoffRefs ?? new HandoffInFlight(); this.gateway = new GatewayDiagnostics(); this.lastGatewayAppId = ""; }
+  gatewaySnapshot() { return this.gateway.snapshot(); }
+  emitGateway() { this.notify("qq/gateway", { epoch: this.epoch, gateway: this.gateway.snapshot() }); }
   status(state, code = "") { this.connectionState = state; this.connectionCode = code; this.notify("qq/status", { state, ...(code ? { code } : {}), epoch: this.epoch }); }
-  disconnect() { const old = this.client; this.client = null; this.appId = ""; this.generation++; this.inboundImages.clear(); this.imageTransfer = null; old?.stop(); this.status("idle"); return { disconnected: true }; }
+  disconnect() { const old = this.client; this.client = null; this.appId = ""; this.generation++; this.inboundImages.clear(); this.imageTransfer = null; if (this.gateway) this.gateway.missedHeartbeatAcks = 0; old?.stop(); this.status("idle"); return { disconnected: true }; }
   connect(params, secret) {
     this.disconnect();
     if (!/^\d{4,30}$/.test(params.appId) || typeof secret !== "string" || !secret) throw fault("QQ_SECRET_REQUIRED", "请在插件设置里保存 AppID 和 AppSecret。");
@@ -30,15 +136,27 @@ export class QQClientBridge {
     this.epoch = params.epoch;
     this.sandbox = params.sandbox === true;
     this.botId = params.botId || 'bot1';
-    const bot = this.makeBot({ appId: params.appId, appSecret: secret, intents: 1 << 25, markdownSupport: false, logger: quietLogger, ...(params.sandbox ? { baseUrl: "https://sandbox.api.sgroup.qq.com" } : {}) });
+    if (this.lastGatewayAppId && this.lastGatewayAppId !== params.appId) this.gateway = new GatewayDiagnostics();
+    this.lastGatewayAppId = params.appId;
+    this.gateway.recordConnectStarted(this.sandbox);
+    let bot = null;
+    const logger = createSdkLogger(this, () => (bot === null || this.client === bot) && generation === this.generation);
+    bot = this.makeBot({ appId: params.appId, appSecret: secret, intents: 1 << 25, markdownSupport: false, logger, ...(params.sandbox ? { baseUrl: "https://sandbox.api.sgroup.qq.com" } : {}) });
     this.client = bot; this.appId = params.appId;
     const current = () => this.client === bot && generation === this.generation;
-    bot.on("ready", () => { if (current()) this.status("connected"); });
-    bot.on("resumed", () => { if (current()) this.status("connected"); });
-    bot.on("disconnected", () => { if (current()) this.status("connecting", "QQ_RECONNECTING"); });
-    bot.on("error", () => { if (current()) this.status("error", "QQ_CONNECTION_FAILED"); });
+    bot.on("ready", () => { if (current()) { this.gateway.recordReady(); this.emitGateway(); this.status("connected"); } });
+    bot.on("resumed", () => { if (current()) { this.gateway.recordResumed(); this.emitGateway(); this.status("connected"); } });
+    bot.on("disconnected", event => { if (current()) { this.gateway.recordDisconnected(event); this.emitGateway(); this.status("connecting", "QQ_RECONNECTING"); } });
+    bot.on("error", err => { if (current()) { this.gateway.recordError(err); this.emitGateway(); this.status("error", "QQ_CONNECTION_FAILED"); } });
+    bot.on("rawEvent", ctx => { if (current()) { this.gateway.recordRawEvent(ctx?.eventType); this.emitGateway(); } });
+    bot.on("interaction", () => { if (current()) { this.gateway.recordInboundFiltered("INTERACTION_CREATE", "interaction_ignored"); this.emitGateway(); } });
     bot.on("message", (_ctx, msg) => {
-      if (!current() || msg.kind !== "group" || msg.rawEventType !== "GROUP_AT_MESSAGE_CREATE" || msg.senderIsBot) return;
+      if (!current()) return;
+      if (!msg || typeof msg !== "object") { this.gateway.recordInboundFiltered("UNKNOWN", "malformed_message"); this.emitGateway(); return; }
+      if (msg.senderIsBot) { this.gateway.recordInboundFiltered(msg.rawEventType, "sender_is_bot", msg.kind); this.emitGateway(); return; }
+      if (msg.kind !== "group") { this.gateway.recordInboundFiltered(msg.rawEventType, "non_group", msg.kind); this.emitGateway(); return; }
+      if (msg.rawEventType !== "GROUP_AT_MESSAGE_CREATE") { this.gateway.recordInboundFiltered(msg.rawEventType, "unsupported_event_type", msg.kind); this.emitGateway(); return; }
+      this.gateway.recordInboundForwarded(msg.rawEventType);
       const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
       let images = [], attachmentCode = "";
       if (hasAttachments) {
@@ -52,8 +170,9 @@ export class QQClientBridge {
       }
       this.notify("qq/message", { appId: params.appId, kind: "group", rawEventType: msg.rawEventType, senderIsBot: false, groupId: msg.groupOpenid, senderId: msg.senderId, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === 'string' && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : undefined, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
     });
+    this.emitGateway();
     this.status("connecting");
-    Promise.resolve().then(() => { if (current()) return bot.start(); }).catch(() => { bot.stop(); if (current()) this.status("error", "QQ_CONNECTION_FAILED"); });
+    Promise.resolve().then(() => { if (current()) return bot.start(); }).catch(err => { bot.stop(); if (current()) { this.gateway.recordError(err); this.emitGateway(); this.status("error", "QQ_CONNECTION_FAILED"); } });
     return { connecting: true };
   }
   async prepareImages(params) {
