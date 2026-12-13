@@ -53,6 +53,7 @@ export function classifyCloseReason(code, rawReason) {
   if (typeof rawReason === 'string') {
     if (/^Heartbeat ACK timeout/i.test(rawReason)) return 'heartbeat_ack_timeout';
     if (/^Gateway HELLO timeout/i.test(rawReason)) return 'hello_timeout';
+    if (rawReason === 'Invalid heartbeat interval') return 'invalid_heartbeat_interval';
     if (/^Heartbeat send failed/i.test(rawReason)) return 'heartbeat_send_failed';
     if (/^Gateway requested reconnect/i.test(rawReason)) return 'gateway_requested_reconnect';
     if (/^Invalid gateway session/i.test(rawReason)) return 'invalid_gateway_session';

@@ -292,7 +292,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.12.0";
+  var PLUGIN_VERSION = "1.12.1";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);

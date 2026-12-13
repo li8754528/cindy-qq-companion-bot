@@ -104,6 +104,14 @@ export function installGatewayWatchdog(GatewayConnectionClass, defaults = {}) {
   };
 
   proto.handleHello = function handleHello(ws, d, accessToken) {
+    // The SDK sends IDENTIFY/RESUME and starts its timer inside handleHello.
+    // Reject invalid delays first, including values Node would clamp to 1 ms.
+    const interval = d?.heartbeat_interval;
+    if (!Number.isInteger(interval) || interval <= 0 || interval > 0x7fffffff) {
+      this.handleGatewayReconnect('Invalid heartbeat interval');
+      return;
+    }
+
     const st = stateOf(this);
     clearHelloTimer(st);
     st.awaitingHello = false;
@@ -117,14 +125,6 @@ export function installGatewayWatchdog(GatewayConnectionClass, defaults = {}) {
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
-    }
-
-    const rawInterval = Number(d?.heartbeat_interval);
-    const interval = Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : null;
-    if (!interval) {
-      st.intervalMs = 0;
-      notify(this, { kind: 'hello', resuming, intervalMs: null });
-      return;
     }
 
     st.intervalMs = interval;

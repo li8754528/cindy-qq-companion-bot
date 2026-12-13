@@ -6976,6 +6976,11 @@ function installGatewayWatchdog(GatewayConnectionClass, defaults = {}) {
     return result;
   };
   proto.handleHello = function handleHello(ws, d, accessToken) {
+    const interval = d?.heartbeat_interval;
+    if (!Number.isInteger(interval) || interval <= 0 || interval > 2147483647) {
+      this.handleGatewayReconnect("Invalid heartbeat interval");
+      return;
+    }
     const st = stateOf(this);
     clearHelloTimer(st);
     st.awaitingHello = false;
@@ -6987,13 +6992,6 @@ function installGatewayWatchdog(GatewayConnectionClass, defaults = {}) {
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
-    }
-    const rawInterval = Number(d?.heartbeat_interval);
-    const interval = Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : null;
-    if (!interval) {
-      st.intervalMs = 0;
-      notify(this, { kind: "hello", resuming, intervalMs: null });
-      return;
     }
     st.intervalMs = interval;
     notify(this, { kind: "hello", resuming, intervalMs: interval });
@@ -7159,6 +7157,7 @@ function classifyCloseReason(code, rawReason) {
   if (typeof rawReason === "string") {
     if (/^Heartbeat ACK timeout/i.test(rawReason)) return "heartbeat_ack_timeout";
     if (/^Gateway HELLO timeout/i.test(rawReason)) return "hello_timeout";
+    if (rawReason === "Invalid heartbeat interval") return "invalid_heartbeat_interval";
     if (/^Heartbeat send failed/i.test(rawReason)) return "heartbeat_send_failed";
     if (/^Gateway requested reconnect/i.test(rawReason)) return "gateway_requested_reconnect";
     if (/^Invalid gateway session/i.test(rawReason)) return "invalid_gateway_session";

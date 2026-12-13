@@ -174,6 +174,46 @@ test('two consecutive missed ACKs terminate half-open socket and reconnect via R
   }
 });
 
+test('invalid HELLO reconnects before identification and restores heartbeat monitoring', async t => {
+  for (const data of [{}, null, ...[0, -1, 1.5, true, '25', 2 ** 31].map(heartbeat_interval => ({ heartbeat_interval }))]) {
+    await t.test(JSON.stringify(data), async () => {
+      const frames = [];
+      const srv = await startMockQQServer((ws, idx) => {
+        frames.push([]);
+        ws.on('message', raw => {
+          const { op } = JSON.parse(raw.toString());
+          frames[idx].push(op);
+          if (op === 2) {
+            ws.send(JSON.stringify({ op: 0, s: 1, t: 'READY', d: { session_id: 'recovered' } }));
+          } else if (op === 1) {
+            ws.send(JSON.stringify({ op: 11 }));
+          }
+        });
+        ws.send(JSON.stringify({ op: 10, d: idx === 0 ? data : { heartbeat_interval: 40 } }));
+      });
+      const bridge = new QQClientBridge(
+        opts => new QQBot({ ...opts, baseUrl: srv.base, tokenBaseUrl: srv.base, reconnect: { delays: [20] } }),
+        () => {},
+      );
+      try {
+        bridge.connect({ botId: 'bot1', appId: '12345', epoch: 'e1' }, 'local-test-secret');
+        await waitFor(() => frames[0]?.length || frames.length > 1);
+        assert.deepEqual(frames[0], [], 'no IDENTIFY, RESUME or heartbeat on invalid HELLO');
+        await waitFor(() => bridge.gatewaySnapshot().counts.heartbeatAcks > 0);
+        const snap = bridge.gatewaySnapshot();
+        assert.equal(frames.length, 2);
+        assert.equal(snap.lastDisconnectReason, 'invalid_heartbeat_interval');
+        assert.equal(snap.counts.ready, 1);
+        assert.equal(snap.counts.disconnected, 1);
+        assert.equal(snap.heartbeatIntervalMs, 40);
+      } finally {
+        bridge.disconnect();
+        await srv.close();
+      }
+    });
+  }
+});
+
 test('HELLO timeout disconnects hung handshake socket and recovers; disconnect stops timers cleanly', async () => {
   const sockets = [];
   const srv = await startMockQQServer((ws, idx) => {
