@@ -292,7 +292,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.12.1";
+  var PLUGIN_VERSION = "1.13.1";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
@@ -640,7 +640,21 @@
           j.slotReleased = true;
           j.blockMember = false;
           delete j.text;
+          const epoch = this.connectionEpoch;
+          j.ackReserved = true;
           await this.save();
+          if (j.state === "waiting" && !j.claim && this.matches(j) && this.connection === "connected" && this.connectionEpoch === epoch && groupKey(this.groupConfig(j.groupId)) === j.configKey) {
+            void this.host.node("qq/ack", {
+              appId: j.appId,
+              sandbox: j.sandbox,
+              epoch,
+              groupId: j.groupId,
+              messageId: j.messageId,
+              msgIdx: j.msgIdx,
+              senderId: j.senderId
+            }).catch(() => {
+            });
+          }
         }
       } catch (e) {
         if (j.code === "SESSION_RESET") throw e;
@@ -728,7 +742,7 @@
         const media = catalog.count ? await this.prepareOutbound(j, catalog, policy) : [];
         const fingerprint = media.length ? await digest([final, media.map((i) => [i.kind, i.sha256, i.fileName])]) : await digest(final);
         if (continuation && j.finalFingerprint === fingerprint) return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
-        const startSeq = continuation ? (j.replySeq || 1) + 1 : 1;
+        const startSeq = continuation ? (j.replySeq || 1) + 1 : j.ackReserved ? 2 : 1;
         j.replySeq = startSeq;
         j.state = "replying";
         j.finalFingerprint = fingerprint;
@@ -771,7 +785,7 @@
       let result;
       try {
         guard();
-        result = await this.host.node(stage === "reply" ? "qq/reply" : "qq/final-active", { appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, requestId: j.id, groupId: j.groupId, messageId: j.messageId, senderId: j.senderId, replySeq: startSeq, msgIdx: j.replySeq === 1 ? j.msgIdx : j.replyRef, text: hasText ? j.finalText : "", media, fromIndex });
+        result = await this.host.node(stage === "reply" ? "qq/reply" : "qq/final-active", { appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, requestId: j.id, groupId: j.groupId, messageId: j.messageId, senderId: j.senderId, replySeq: startSeq, msgIdx: j.replyId ? j.replyRef : j.msgIdx, text: hasText ? j.finalText : "", media, fromIndex });
       } catch (e) {
         j.state = ["CONFIG_CHANGED", "QQ_NOT_CONNECTED", "INVALID_REPLY", "INVALID_MEDIA", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "FINAL_STATE_REQUIRED", "FINAL_INBOX_FULL", "PERMISSION_DENIED"].includes(e.code) ? "failed" : "uncertain";
         j.code = e.code || "QQ_SEND_UNCERTAIN";

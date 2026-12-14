@@ -40,7 +40,7 @@ test('reply_to_qq sends an image-only answer through prepare then msg_type 7 dat
   const reply = nodeCalls(h, 'qq/reply');
   assert.equal(reply.length, 1);
   assert.equal(reply[0].req.params.text, '');
-  assert.equal(reply[0].req.params.replySeq, 1);
+  assert.equal(reply[0].req.params.replySeq, 2);
   assert.equal(reply[0].req.params.fromIndex, 0);
   assert.equal(reply[0].req.params.media.length, 1);
   assert.equal(reply[0].req.params.media[0].kind, 'image');
@@ -71,7 +71,7 @@ test('mixed text + image + file uses three consecutive msg_seq and continuation 
   const next = await h.reply(job, '第二条');
   assert.equal(next.ok, true);
   const sends = nodeCalls(h, 'qq/reply');
-  assert.equal(sends.at(-1).req.params.replySeq, 4);
+  assert.equal(sends.at(-1).req.params.replySeq, 5);
   assert.equal(sends.at(-1).req.params.text, '第二条');
 });
 
@@ -154,7 +154,7 @@ test('a passive rejection mid-way actively retries only the remaining items', as
   assert.equal(active.length, 1);
   assert.equal(active[0].req.params.fromIndex, 1);
   assert.equal(active[0].req.params.text, '答案');
-  assert.equal(active[0].req.params.replySeq, 1);
+  assert.equal(active[0].req.params.replySeq, 2);
   assert.deepEqual(plain(active[0].req.params.media.map(item => item.kind)), ['image', 'file']);
   assert.deepEqual(plain(result.result.message_ids), ['T0', 'A1', 'A2']);
   assert.equal(result.result.message_id, 'T0');

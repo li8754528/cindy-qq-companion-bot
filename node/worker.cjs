@@ -8091,6 +8091,19 @@ var QQClientBridge = class {
       if (this.proactiveSends.size > 200) this.proactiveSends.delete(this.proactiveSends.keys().next().value);
     }
   }
+  async acknowledge(params) {
+    const { appId, sandbox, epoch, groupId, messageId, msgIdx, senderId } = params;
+    if (!this.client || this.appId !== appId || this.connectionState !== "connected" || epoch !== this.epoch || !!sandbox !== !!this.sandbox)
+      throw fault2("QQ_NOT_CONNECTED", "\u539F\u673A\u5668\u4EBA\u8FDE\u63A5\u5DF2\u5931\u6548\uFF0C\u672A\u53D1\u9001\u3002");
+    if (![groupId, messageId, senderId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160) || msgIdx !== void 0 && (typeof msgIdx !== "string" || !msgIdx.trim() || msgIdx.length > 256) || !msgIdx && !/^[a-zA-Z0-9_-]+$/.test(senderId)) throw fault2("INVALID_REPLY", "\u56DE\u6267\u76EE\u6807\u65E0\u6548\u3002");
+    const content = "\u6536\u5230\u5566\uFF0C\u6B63\u5728\u5904\u7406 \u{1F440}";
+    const result = await this.client.send({
+      target: { scope: "group", targetId: groupId, msgId: messageId },
+      ...msgIdx ? { msgType: 0, content, messageReference: { message_id: msgIdx } } : { msgType: 2, markdown: { content: `<qqbot-at-user id="${senderId}" /> ${content}` } },
+      extra: { msg_seq: 1 }
+    });
+    return { sent: typeof result?.id === "string" && !!result.id.trim() };
+  }
   reply(params) {
     return this.sendFinal(params, "reply");
   }
@@ -8175,6 +8188,7 @@ var QQBotFleet = class {
       return b.connect(params, secrets[secretKey(id)]);
     }
     if (method === "qq/disconnect") return b.disconnect();
+    if (method === "qq/ack") return b.acknowledge(params);
     if (method === "qq/reply") return b.reply(params);
     if (method === "qq/final-active") return b.finalActive(params);
     if (method === "qq/send-group") return b.sendGroup(params);

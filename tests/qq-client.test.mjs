@@ -23,3 +23,15 @@ test('each reply mentions the initiator and exposes only the returned quote inde
   assert.deepEqual(h.calls.map(call=>call.extra.msg_seq),[1,2,3]);
   assert.ok(h.calls.every(call=>call.msgType===2 && call.content===undefined && call.markdown.content.startsWith('<qqbot-at-user id="original-member" /> ')));
 });
+
+test('receipt only quotes the original or mentions the author and rejects stale connections',async()=>{
+  const h=await fixture();
+  const params={...h.params,senderId:'member'};
+  await h.bridge.acknowledge(params);
+  await h.bridge.acknowledge({...params,messageId:'other',msgIdx:undefined});
+  assert.deepEqual(h.calls[0],{target:{scope:'group',targetId:'group',msgId:'ROBOT-inbound'},msgType:0,content:'收到啦，正在处理 👀',messageReference:{message_id:'REFIDX_original'},extra:{msg_seq:1}});
+  assert.equal(h.calls[1].markdown.content,'<qqbot-at-user id="member" /> 收到啦，正在处理 👀');
+  assert.equal(h.calls[1].messageReference,undefined);
+  await assert.rejects(h.bridge.acknowledge({...params,epoch:'stale'}),{code:'QQ_NOT_CONNECTED'});
+  assert.equal(h.calls.length,2);
+});

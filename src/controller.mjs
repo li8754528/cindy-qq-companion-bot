@@ -1,7 +1,7 @@
 import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom} from './config.mjs';
 import {mediaErrorMessage,outboundCatalog,outboundPolicy,preparedItems} from './attachments.mjs';
 import {bumpMap,MAX_RECENT_EVENTS,mergeGatewaySnapshots,sanitizeEventType,sanitizeReason} from './gateway-diagnostics.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.12.1',TALK_IDLE_MS=2*60*60*1000;
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.13.1',TALK_IDLE_MS=2*60*60*1000;
 const DONE=new Set(['replied','failed','cancelled','expired','no_reply','uncertain']);
 const SEND_STATES=new Set(['replying','proactive_sending']);
 const STATES=new Set([...DONE,'queued','sending','waiting','replying','reply_rejected','proactive_sending']);
@@ -144,7 +144,17 @@ export class BridgeController {
         const receipt=await this.targetFlight;guard();
         if(receipt.accepted!==true||typeof receipt.taskId!=='string'||!receipt.taskId)throw fault('DELIVERY_UNCERTAIN','问题受理结果不确定，未重发。');
         h.taskId=receipt.taskId;h.updatedAt=this.now();h.accepted=true;j.taskId=receipt.taskId;if(receipt.runId)j.runId=receipt.runId;
-        j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;delete j.text;await this.save();
+        j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;delete j.text;
+        // Reserve the first passive sequence even if the receipt response is lost.
+        const epoch=this.connectionEpoch;
+        j.ackReserved=true;
+        await this.save();
+        if(j.state==='waiting'&&!j.claim&&this.matches(j)&&this.connection==='connected'&&this.connectionEpoch===epoch
+          &&groupKey(this.groupConfig(j.groupId))===j.configKey){
+          // The receipt must never block another submission or trigger active delivery.
+          void this.host.node('qq/ack',{appId:j.appId,sandbox:j.sandbox,epoch,groupId:j.groupId,
+            messageId:j.messageId,msgIdx:j.msgIdx,senderId:j.senderId}).catch(()=>{});
+        }
       }
     }catch(e){if(j.code==='SESSION_RESET')throw e;if(j.state!=='cancelled'&&j.state!=='failed'){j.nativeSubmissionUnknown=j.state==='sending'&&!e.beforeSend;j.state=j.nativeSubmissionUnknown?'uncertain':'failed';j.blockMember=!!j.nativeSubmissionUnknown;j.code=e.code||'DELIVERY_UNCERTAIN';j.finalEligible=false;delete j.text;await this.save();if(j.quiet)this.host.warnQuiet?.();}}
     finally{this.targetFlight=null;this.pumping=false;this.changed();}
@@ -194,7 +204,7 @@ export class BridgeController {
       const media=catalog.count?await this.prepareOutbound(j,catalog,policy):[];
       const fingerprint=media.length?await digest([final,media.map(i=>[i.kind,i.sha256,i.fileName])]):await digest(final);
       if(continuation&&j.finalFingerprint===fingerprint)return {sent:true,duplicate:true,request_id:id,message_id:j.replyId,delivery:j.delivery};
-      const startSeq=continuation?(j.replySeq||1)+1:1;
+      const startSeq=continuation?(j.replySeq||1)+1:(j.ackReserved?2:1);
       j.replySeq=startSeq;j.state='replying';j.finalFingerprint=fingerprint;j.finalMediaCount=media.length;
       if(catalogKey)j.finalCatalogKey=catalogKey;else delete j.finalCatalogKey;
       if(final)j.finalText=final;else delete j.finalText;
@@ -211,7 +221,7 @@ export class BridgeController {
     const count=(hasText?1:0)+media.length;
     const startSeq=j.replySeq||1;
     let result;
-    try{guard();result=await this.host.node(stage==='reply'?'qq/reply':'qq/final-active',{appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,requestId:j.id,groupId:j.groupId,messageId:j.messageId,senderId:j.senderId,replySeq:startSeq,msgIdx:j.replySeq===1?j.msgIdx:j.replyRef,text:hasText?j.finalText:'',media,fromIndex});}
+    try{guard();result=await this.host.node(stage==='reply'?'qq/reply':'qq/final-active',{appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,requestId:j.id,groupId:j.groupId,messageId:j.messageId,senderId:j.senderId,replySeq:startSeq,msgIdx:j.replyId?j.replyRef:j.msgIdx,text:hasText?j.finalText:'',media,fromIndex});}
     catch(e){j.state=['CONFIG_CHANGED','QQ_NOT_CONNECTED','INVALID_REPLY','INVALID_MEDIA','GROUP_IMAGE_SEND_DISABLED','GROUP_FILE_SEND_DISABLED','FINAL_STATE_REQUIRED','FINAL_INBOX_FULL','PERMISSION_DENIED'].includes(e.code)?'failed':'uncertain';j.code=e.code||'QQ_SEND_UNCERTAIN';j.finalEligible=false;delete j.finalText;delete j.finalMediaCount;delete j.finalCatalogKey;await this.save();throw fault(j.code,'最终发送未确认，请查看插件状态与原群；不会重发。');}
     if(result?.sent===true&&typeof result.messageId==='string'&&result.messageId.trim()&&result.messageId.length<=512){
       const sentItems=[...(Array.isArray(j.priorSentItems)?j.priorSentItems:[]),...(Array.isArray(result.sentItems)?result.sentItems:[])];

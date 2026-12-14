@@ -114,3 +114,18 @@ test('pinned SDK dispatches >=5 MiB media through upload_prepare + complete uplo
     assert.ok(!requests.some(request => request.path === '/v2/groups/g2/files' && request.body.file_data));
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+test('pinned SDK sends a quoted passive receipt then answers the same original with a fresh sequence',async()=>{
+  const {server,requests,base}=await sdkServer();
+  try {
+    const bridge=bridgeFor(new QQBot({appId:'12345',appSecret:'local-test-secret',markdownSupport:false,baseUrl:base,tokenBaseUrl:base}),new Map());
+    const params={appId:'12345',sandbox:false,epoch:'epoch',groupId:'g1',messageId:'ROBOT-in',senderId:'member',msgIdx:'REF0'};
+    await bridge.acknowledge(params);
+    await bridge.reply({...params,requestId:'q',replySeq:2,text:'answer'});
+    const bodies=requests.filter(r=>r.path==='/v2/groups/g1/messages').map(r=>r.body);
+    assert.deepEqual(bodies.map(b=>[b.msg_id,b.msg_seq,b.message_reference?.message_id]),[['ROBOT-in',1,'REF0'],['ROBOT-in',2,'REF0']]);
+    assert.equal(bodies[0].content,'收到啦，正在处理 👀');
+    assert.equal(bodies[0].markdown,undefined);
+    assert.equal(bodies[1].markdown.content,'<qqbot-at-user id="member" /> answer');
+  } finally {await new Promise(resolve=>server.close(resolve));}
+});

@@ -296,6 +296,23 @@ export class QQClientBridge {
     }
   }
 
+  async acknowledge(params) {
+    const {appId,sandbox,epoch,groupId,messageId,msgIdx,senderId}=params;
+    if(!this.client||this.appId!==appId||this.connectionState!=='connected'||epoch!==this.epoch||!!sandbox!==!!this.sandbox)
+      throw fault('QQ_NOT_CONNECTED','原机器人连接已失效，未发送。');
+    if(![groupId,messageId,senderId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)
+      ||(msgIdx!==undefined&&(typeof msgIdx!=='string'||!msgIdx.trim()||msgIdx.length>256))
+      ||(!msgIdx&&!/^[a-zA-Z0-9_-]+$/.test(senderId)))throw fault('INVALID_REPLY','回执目标无效。');
+    const content='收到啦，正在处理 👀';
+    const result=await this.client.send({
+      target:{scope:'group',targetId:groupId,msgId:messageId},
+      ...(msgIdx?{msgType:0,content,messageReference:{message_id:msgIdx}}
+        :{msgType:2,markdown:{content:`<qqbot-at-user id="${senderId}" /> ${content}`}}),
+      extra:{msg_seq:1}
+    });
+    return {sent:typeof result?.id==='string'&&!!result.id.trim()};
+  }
+
   reply(params) {return this.sendFinal(params,'reply');}
   finalActive(params) {return this.sendFinal(params,'active');}
   async sendFinal(params,stage) {
