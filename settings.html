@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>QQ 群伙伴</title><link rel="stylesheet" href="/settings.css"></head>
 <body><main>
-<header><h1>QQ 群伙伴</h1><p class="muted">按群配置项目和模型，群成员 @ 即可独立续聊。</p></header>
+<header><h1>QQ 群伙伴</h1><p class="muted">按群配置项目和模型，群成员 @ 即可独立续聊；私聊 Admin 默认关闭，可单独配置项目与模型。</p></header>
 <div id="health-alert" class="health-alert" role="alert" hidden><strong>插件需要处理</strong><p id="health-message"></p></div>
 <div class="section-heading"><div><h2>我的机器人</h2><span id="fleet-summary" class="muted">读取中</span></div><div class="actions"><button id="self-check">重新自检</button><button id="add-bot" class="primary">＋ 添加机器人</button></div></div>
 <nav id="bots" aria-label="选择机器人"></nav><p id="feedback" role="status" aria-live="polite"></p>
@@ -19,6 +19,17 @@
 <div class="actions"><button id="connect" class="primary">保存并连接</button><button id="save-config">保存配置</button><button id="pause">暂停此机器人</button></div></section>
 <section><div class="section-heading"><h2>群项目与模型</h2><button id="refresh-projects">刷新项目</button></div>
 <p class="muted">在群里输入 @，从候选列表点选机器人并发送消息，群标识就会出现在这里。只手打名字可能无法触发。每个群都需选择项目及模型与推理强度；旧伙伴不会自动成为项目。静默运行默认关闭，开启后群消息在后台任务中处理，QQ 回复照常发送。</p><div id="groups"></div></section>
+<section><div class="section-heading"><h2>私聊 Admin</h2></div>
+<p class="muted">开启后，私聊消息默认全部按 Admin 处理；填写 user_openid 白名单后只放行名单内用户。私聊单独使用下面的项目与模型，群配置不受影响。</p>
+<label class="check"><input id="private-enabled" type="checkbox">开启私聊 Admin</label>
+<label>私聊项目 <select id="private-project"></select></label>
+<button id="private-model">选择私聊模型与推理强度</button>
+<label>Admin user_openid 白名单（逗号或换行分隔；留空表示全部私聊用户）<textarea id="private-admins" rows="3" placeholder="留空=全部私聊用户；非空严格匹配"></textarea></label>
+<label class="check"><input id="private-images" type="checkbox">允许私聊发送图片</label>
+<label class="check"><input id="private-files" type="checkbox">允许私聊发送文件/文档</label>
+<div class="actions"><button id="save-private" class="primary">保存私聊设置</button></div>
+<p class="muted">私聊 Admin 可通过插件工具查看本机器人状态和群列表、向本机器人已配置群主动发送文字/图片/文件，以及修改群备注与发送开关、结束指定群续聊。未配置群只显示不能管理，不能操作其它机器人或未知群；撤权、关闭私聊或机器人身份变化后，未完成私聊会取消并拒绝后续发送。</p>
+</section>
 <section><div class="section-heading"><h2>运行与等待</h2><button id="refresh">刷新状态</button></div><p id="connection" class="status-pill"></p><p id="history-state" class="muted"></p>
 <p class="muted">群内发送 <code>@机器人 /new 你的问题</code> 可立即用新会话处理。只发 <code>@机器人 /new</code> 会结束自己的续聊，下次 @ 提问时再新建。超过空闲时长（默认 120 分钟）也会自动新建。最终答案先回复原消息，明确失败后主动补发一次；结果不确定不会补发。</p>
 <div id="jobs"></div>

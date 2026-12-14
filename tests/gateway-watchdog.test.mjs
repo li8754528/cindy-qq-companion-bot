@@ -331,14 +331,13 @@ test('sanitized logger and diagnostics never leak secrets/payloads and preserve 
   assert.equal(snap.counts.parseErrors, 1);
   assert.equal(snap.counts.errors, 1);
   assert.equal(snap.counts.heartbeatAcks, 50);
-  assert.equal(snap.counts.inboundForwarded, 30);
+  assert.equal(snap.counts.inboundForwarded, 31);
   assert.equal(snap.counts.inboundByType.GROUP_AT_MESSAGE_CREATE, 31);
   assert.equal(snap.counts.inboundByType.GROUP_MESSAGE_CREATE, 1);
   assert.equal(snap.counts.inboundByType.C2C_MESSAGE_CREATE, 1);
   assert.equal(snap.counts.inboundByType.FRIEND_ADD, 1);
   assert.deepEqual(snap.counts.filteredByReason, {
     unsupported_event_type: 1,
-    non_group: 1,
     sender_is_bot: 1,
     raw_event: 1,
     interaction_ignored: 1,
@@ -429,7 +428,7 @@ test('bundled runtime merges gateway diagnostics for owner only, strips non-owne
   assert.deepEqual(JSON.parse(JSON.stringify(gw.counts.filteredByReason)), {
     event_time_invalid: 1,
     duplicate_message: 1,
-    non_group: 1,
+    private_chat_disabled: 1,
     sender_is_bot: 1,
     group_config_required: 1,
   });

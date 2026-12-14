@@ -99,8 +99,14 @@ export function outboundPolicy(group) {
   return { allowImages: group?.allowSendImages === true, allowFiles: group?.allowSendFiles === true };
 }
 
+/** Private chat (admin) media switches default to open unless explicitly turned off. */
+export function privateOutboundPolicy(privateChat) {
+  return { allowImages: privateChat?.allowSendImages !== false, allowFiles: privateChat?.allowSendFiles !== false };
+}
+
 const MEDIA_CODES = new Set([
   "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED",
+  "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED",
   "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE",
   "MEDIA_TOO_LARGE", "INVALID_MEDIA", "QQ_UPLOAD_FAILED", "QQ_UPLOAD_DAILY_LIMIT",
   "PERMISSION_DENIED", "QQ_NOT_CONNECTED",
@@ -118,6 +124,8 @@ export function mediaErrorMessage(code) {
   switch (code) {
     case "GROUP_IMAGE_SEND_DISABLED": return "目标群未开启图片发送，请在插件设置中为该群勾选「允许发送图片」。";
     case "GROUP_FILE_SEND_DISABLED": return "目标群未开启文件/文档发送，请在插件设置中为该群勾选「允许发送文件/文档」。";
+    case "C2C_IMAGE_SEND_DISABLED": return "私聊未开启图片发送，请在插件设置中为私聊勾选「允许私聊发送图片」。";
+    case "C2C_FILE_SEND_DISABLED": return "私聊未开启文件/文档发送，请在插件设置中为私聊勾选「允许私聊发送文件/文档」。";
     case "STORAGE_UNSUPPORTED": return "当前 Cindy 宿主不支持存储读取，图片或文件未发送。";
     case "MEDIA_UNAVAILABLE": return "交接的图片或文件已不可读取，请重新发送。";
     case "HANDOFF_UNAVAILABLE": return "交接的文件已过期或已清理，请重新发送。";

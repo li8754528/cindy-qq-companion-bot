@@ -10,17 +10,67 @@ export function waitAttentionMinutesFrom(value = 20) {
   if (!Number.isInteger(value) || value < 10 || value > 60) invalid('等待提醒时长须为 10 到 60 之间的整数分钟。');
   return value;
 }
+const ROUTE_KEYS = ['agentKind','providerId','model','effort','fastMode','agentDeviceId','modelGroup'];
+const OPENID_RE = /^[A-Za-z0-9_-]{1,160}$/;
+export function privateAdmin(privateChat, senderId) {
+  if (privateChat?.enabled !== true || typeof senderId !== 'string' || !OPENID_RE.test(senderId)) return false;
+  return privateChat.adminOpenids.length === 0 || privateChat.adminOpenids.includes(senderId);
+}
 export function routeFrom(value) {
   if (value == null) return null;
-  if (!['cc','codex','pi'].includes(value.agentKind) || typeof value.providerId !== 'string' || !value.providerId || value.providerId.length > 128 || typeof value.model !== 'string' || !value.model || value.model.length > 256 || typeof value.effort !== 'string' || value.effort.length > 32 || ![true,false,'ultrafast'].includes(value.fastMode) || value.agentDeviceId) invalid('请选择本机可用的完整模型与推理强度。');
-  return Object.fromEntries(['agentKind','providerId','model','effort','fastMode'].map(k=>[k,value[k]]));
+  if (typeof value !== 'object' || Array.isArray(value)) invalid('请选择可用的完整模型与推理强度。');
+  if (Object.keys(value).some(k => !ROUTE_KEYS.includes(k))) invalid('模型配置包含不支持的字段。');
+  const text = (k, max) => typeof value[k] === 'string' && value[k].trim().length > 0 && value[k].length <= max;
+  const acpValid = value.agentKind !== 'acp' || (typeof value.providerId === 'string' && value.providerId.startsWith('acp-plugin:') && value.fastMode === false);
+  if (!['cc','codex','pi','acp'].includes(value.agentKind) || !acpValid || !text('providerId', 128) || !text('model', 256) || typeof value.effort !== 'string' || value.effort.length > 32 || ![true,false,'ultrafast'].includes(value.fastMode) || (value.agentDeviceId !== undefined && (!text('agentDeviceId', 128) || value.agentDeviceId === 'local')) || (value.modelGroup !== undefined && !text('modelGroup', 128))) invalid('请选择可用的完整模型与推理强度。');
+  return {
+    agentKind: value.agentKind,
+    providerId: value.providerId,
+    model: value.model,
+    effort: value.effort,
+    fastMode: value.fastMode,
+    ...(value.agentDeviceId !== undefined ? { agentDeviceId: value.agentDeviceId } : {}),
+    ...(value.modelGroup !== undefined ? { modelGroup: value.modelGroup } : {}),
+  };
+}
+export function privateChatFrom(raw) {
+  if (raw == null) return {enabled:false,projectId:'',route:null,allowSendImages:true,allowSendFiles:true,quiet:false,quietPermission:'follow',adminOpenids:[]};
+  if (typeof raw !== 'object' || Array.isArray(raw)) invalid('私聊配置无效。');
+  const projectId = raw.projectId || '';
+  if (typeof projectId !== 'string' || projectId.length > 4096 || projectId.includes('\u0000')) invalid('私聊项目标识无效。');
+  if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') invalid('私聊开关无效。');
+  if (raw.allowSendImages !== undefined && typeof raw.allowSendImages !== 'boolean') invalid('私聊图片发送开关无效。');
+  if (raw.allowSendFiles !== undefined && typeof raw.allowSendFiles !== 'boolean') invalid('私聊文件发送开关无效。');
+  if (raw.quiet !== undefined && typeof raw.quiet !== 'boolean') invalid('私聊静默运行设置无效。');
+  if (raw.quietPermission !== undefined && !['follow','ask','auto','bypassPermissions'].includes(raw.quietPermission)) invalid('私聊静默任务权限无效。');
+  if (raw.quietGrant !== undefined && (typeof raw.quietGrant !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(raw.quietGrant))) invalid('私聊静默任务授权无效。');
+  const rawAdmins = raw.adminOpenids === undefined ? [] : raw.adminOpenids;
+  if (!Array.isArray(rawAdmins) || rawAdmins.length > 40) invalid('私聊管理员白名单最多 40 个。');
+  const seen = new Set(), adminOpenids = [];
+  for (const item of rawAdmins) {
+    if (typeof item !== 'string') invalid('私聊管理员 user_openid 无效。');
+    const id = item.trim();
+    if (!OPENID_RE.test(id)) invalid('私聊管理员 user_openid 格式无效。');
+    if (!seen.has(id)) { seen.add(id); adminOpenids.push(id); }
+  }
+  return {
+    enabled: raw.enabled === true,
+    projectId,
+    route: routeFrom(raw.route),
+    allowSendImages: raw.allowSendImages !== false,
+    allowSendFiles: raw.allowSendFiles !== false,
+    quiet: raw.quiet === true,
+    quietPermission: raw.quietPermission || 'follow',
+    ...(raw.quietGrant ? { quietGrant: raw.quietGrant } : {}),
+    adminOpenids,
+  };
 }
 export function groupsFrom(raw) {
   const groups = Array.isArray(raw) ? raw : [];
   if (groups.length > 40) invalid('每个机器人最多配置 40 个群。');
   const seen = new Set();
   return groups.map(g => {
-    if (!g || typeof g.groupOpenid !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(g.groupOpenid) || seen.has(g.groupOpenid)) invalid('群标识无效或重复。');
+    if (!g || typeof g.groupOpenid !== 'string' || !OPENID_RE.test(g.groupOpenid) || seen.has(g.groupOpenid)) invalid('群标识无效或重复。');
     seen.add(g.groupOpenid);
     const projectId = g.projectId || '';
     if (typeof projectId !== 'string' || projectId.length > 4096 || projectId.includes('\u0000')) invalid('项目标识无效。');
@@ -43,7 +93,8 @@ export function fleetConfig(raw = {}) {
     if (appId && apps.has(appId)) throw Object.assign(new Error('同一个 AppID 只能配置一次。'),{code:'BOT_APP_DUPLICATE'});
     if (appId) apps.add(appId);
     const paused = b.paused === true || (b.paused !== false && b.enabled === false && !!appId && !!b.targetId);
-    return {id:b.id,idleMinutes:idleMinutesFrom(b.idleMinutes),waitAttentionMinutes:waitAttentionMinutesFrom(b.waitAttentionMinutes),name:typeof b.name==='string'&&b.name.trim()?b.name.trim().slice(0,60):'机器人 '+(index+1),appId,enabled:b.enabled===true&&!paused,paused,sandbox:b.sandbox===true,groupMode:'all',groups:raw.schema===3?groupsFrom(b.groups):[]};
+    const privateChat = raw.schema === 3 && b.privateChat !== undefined ? privateChatFrom(b.privateChat) : undefined;
+    return {id:b.id,idleMinutes:idleMinutesFrom(b.idleMinutes),waitAttentionMinutes:waitAttentionMinutesFrom(b.waitAttentionMinutes),name:typeof b.name==='string'&&b.name.trim()?b.name.trim().slice(0,60):'机器人 '+(index+1),appId,enabled:b.enabled===true&&!paused,paused,sandbox:b.sandbox===true,groupMode:'all',groups:raw.schema===3?groupsFrom(b.groups):[],...(privateChat?{privateChat}:{})};
   });
   const config={schema:3,bots};
   if (new TextEncoder().encode(JSON.stringify(config)).length > 64000) invalid('群配置超过存储上限，请减少配置后保存；原配置未覆盖。');

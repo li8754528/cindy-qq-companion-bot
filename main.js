@@ -14,17 +14,70 @@
     if (!Number.isInteger(value) || value < 10 || value > 60) invalid("\u7B49\u5F85\u63D0\u9192\u65F6\u957F\u987B\u4E3A 10 \u5230 60 \u4E4B\u95F4\u7684\u6574\u6570\u5206\u949F\u3002");
     return value;
   }
+  var ROUTE_KEYS = ["agentKind", "providerId", "model", "effort", "fastMode", "agentDeviceId", "modelGroup"];
+  var OPENID_RE = /^[A-Za-z0-9_-]{1,160}$/;
+  function privateAdmin(privateChat, senderId) {
+    if (privateChat?.enabled !== true || typeof senderId !== "string" || !OPENID_RE.test(senderId)) return false;
+    return privateChat.adminOpenids.length === 0 || privateChat.adminOpenids.includes(senderId);
+  }
   function routeFrom(value) {
     if (value == null) return null;
-    if (!["cc", "codex", "pi"].includes(value.agentKind) || typeof value.providerId !== "string" || !value.providerId || value.providerId.length > 128 || typeof value.model !== "string" || !value.model || value.model.length > 256 || typeof value.effort !== "string" || value.effort.length > 32 || ![true, false, "ultrafast"].includes(value.fastMode) || value.agentDeviceId) invalid("\u8BF7\u9009\u62E9\u672C\u673A\u53EF\u7528\u7684\u5B8C\u6574\u6A21\u578B\u4E0E\u63A8\u7406\u5F3A\u5EA6\u3002");
-    return Object.fromEntries(["agentKind", "providerId", "model", "effort", "fastMode"].map((k) => [k, value[k]]));
+    if (typeof value !== "object" || Array.isArray(value)) invalid("\u8BF7\u9009\u62E9\u53EF\u7528\u7684\u5B8C\u6574\u6A21\u578B\u4E0E\u63A8\u7406\u5F3A\u5EA6\u3002");
+    if (Object.keys(value).some((k) => !ROUTE_KEYS.includes(k))) invalid("\u6A21\u578B\u914D\u7F6E\u5305\u542B\u4E0D\u652F\u6301\u7684\u5B57\u6BB5\u3002");
+    const text = (k, max) => typeof value[k] === "string" && value[k].trim().length > 0 && value[k].length <= max;
+    const acpValid = value.agentKind !== "acp" || typeof value.providerId === "string" && value.providerId.startsWith("acp-plugin:") && value.fastMode === false;
+    if (!["cc", "codex", "pi", "acp"].includes(value.agentKind) || !acpValid || !text("providerId", 128) || !text("model", 256) || typeof value.effort !== "string" || value.effort.length > 32 || ![true, false, "ultrafast"].includes(value.fastMode) || value.agentDeviceId !== void 0 && (!text("agentDeviceId", 128) || value.agentDeviceId === "local") || value.modelGroup !== void 0 && !text("modelGroup", 128)) invalid("\u8BF7\u9009\u62E9\u53EF\u7528\u7684\u5B8C\u6574\u6A21\u578B\u4E0E\u63A8\u7406\u5F3A\u5EA6\u3002");
+    return {
+      agentKind: value.agentKind,
+      providerId: value.providerId,
+      model: value.model,
+      effort: value.effort,
+      fastMode: value.fastMode,
+      ...value.agentDeviceId !== void 0 ? { agentDeviceId: value.agentDeviceId } : {},
+      ...value.modelGroup !== void 0 ? { modelGroup: value.modelGroup } : {}
+    };
+  }
+  function privateChatFrom(raw) {
+    if (raw == null) return { enabled: false, projectId: "", route: null, allowSendImages: true, allowSendFiles: true, quiet: false, quietPermission: "follow", adminOpenids: [] };
+    if (typeof raw !== "object" || Array.isArray(raw)) invalid("\u79C1\u804A\u914D\u7F6E\u65E0\u6548\u3002");
+    const projectId = raw.projectId || "";
+    if (typeof projectId !== "string" || projectId.length > 4096 || projectId.includes("\0")) invalid("\u79C1\u804A\u9879\u76EE\u6807\u8BC6\u65E0\u6548\u3002");
+    if (raw.enabled !== void 0 && typeof raw.enabled !== "boolean") invalid("\u79C1\u804A\u5F00\u5173\u65E0\u6548\u3002");
+    if (raw.allowSendImages !== void 0 && typeof raw.allowSendImages !== "boolean") invalid("\u79C1\u804A\u56FE\u7247\u53D1\u9001\u5F00\u5173\u65E0\u6548\u3002");
+    if (raw.allowSendFiles !== void 0 && typeof raw.allowSendFiles !== "boolean") invalid("\u79C1\u804A\u6587\u4EF6\u53D1\u9001\u5F00\u5173\u65E0\u6548\u3002");
+    if (raw.quiet !== void 0 && typeof raw.quiet !== "boolean") invalid("\u79C1\u804A\u9759\u9ED8\u8FD0\u884C\u8BBE\u7F6E\u65E0\u6548\u3002");
+    if (raw.quietPermission !== void 0 && !["follow", "ask", "auto", "bypassPermissions"].includes(raw.quietPermission)) invalid("\u79C1\u804A\u9759\u9ED8\u4EFB\u52A1\u6743\u9650\u65E0\u6548\u3002");
+    if (raw.quietGrant !== void 0 && (typeof raw.quietGrant !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(raw.quietGrant))) invalid("\u79C1\u804A\u9759\u9ED8\u4EFB\u52A1\u6388\u6743\u65E0\u6548\u3002");
+    const rawAdmins = raw.adminOpenids === void 0 ? [] : raw.adminOpenids;
+    if (!Array.isArray(rawAdmins) || rawAdmins.length > 40) invalid("\u79C1\u804A\u7BA1\u7406\u5458\u767D\u540D\u5355\u6700\u591A 40 \u4E2A\u3002");
+    const seen = /* @__PURE__ */ new Set(), adminOpenids = [];
+    for (const item of rawAdmins) {
+      if (typeof item !== "string") invalid("\u79C1\u804A\u7BA1\u7406\u5458 user_openid \u65E0\u6548\u3002");
+      const id = item.trim();
+      if (!OPENID_RE.test(id)) invalid("\u79C1\u804A\u7BA1\u7406\u5458 user_openid \u683C\u5F0F\u65E0\u6548\u3002");
+      if (!seen.has(id)) {
+        seen.add(id);
+        adminOpenids.push(id);
+      }
+    }
+    return {
+      enabled: raw.enabled === true,
+      projectId,
+      route: routeFrom(raw.route),
+      allowSendImages: raw.allowSendImages !== false,
+      allowSendFiles: raw.allowSendFiles !== false,
+      quiet: raw.quiet === true,
+      quietPermission: raw.quietPermission || "follow",
+      ...raw.quietGrant ? { quietGrant: raw.quietGrant } : {},
+      adminOpenids
+    };
   }
   function groupsFrom(raw) {
     const groups = Array.isArray(raw) ? raw : [];
     if (groups.length > 40) invalid("\u6BCF\u4E2A\u673A\u5668\u4EBA\u6700\u591A\u914D\u7F6E 40 \u4E2A\u7FA4\u3002");
     const seen = /* @__PURE__ */ new Set();
     return groups.map((g) => {
-      if (!g || typeof g.groupOpenid !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(g.groupOpenid) || seen.has(g.groupOpenid)) invalid("\u7FA4\u6807\u8BC6\u65E0\u6548\u6216\u91CD\u590D\u3002");
+      if (!g || typeof g.groupOpenid !== "string" || !OPENID_RE.test(g.groupOpenid) || seen.has(g.groupOpenid)) invalid("\u7FA4\u6807\u8BC6\u65E0\u6548\u6216\u91CD\u590D\u3002");
       seen.add(g.groupOpenid);
       const projectId = g.projectId || "";
       if (typeof projectId !== "string" || projectId.length > 4096 || projectId.includes("\0")) invalid("\u9879\u76EE\u6807\u8BC6\u65E0\u6548\u3002");
@@ -46,7 +99,8 @@
       if (appId && apps.has(appId)) throw Object.assign(new Error("\u540C\u4E00\u4E2A AppID \u53EA\u80FD\u914D\u7F6E\u4E00\u6B21\u3002"), { code: "BOT_APP_DUPLICATE" });
       if (appId) apps.add(appId);
       const paused = b.paused === true || b.paused !== false && b.enabled === false && !!appId && !!b.targetId;
-      return { id: b.id, idleMinutes: idleMinutesFrom(b.idleMinutes), waitAttentionMinutes: waitAttentionMinutesFrom(b.waitAttentionMinutes), name: typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, 60) : "\u673A\u5668\u4EBA " + (index + 1), appId, enabled: b.enabled === true && !paused, paused, sandbox: b.sandbox === true, groupMode: "all", groups: raw.schema === 3 ? groupsFrom(b.groups) : [] };
+      const privateChat = raw.schema === 3 && b.privateChat !== void 0 ? privateChatFrom(b.privateChat) : void 0;
+      return { id: b.id, idleMinutes: idleMinutesFrom(b.idleMinutes), waitAttentionMinutes: waitAttentionMinutesFrom(b.waitAttentionMinutes), name: typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, 60) : "\u673A\u5668\u4EBA " + (index + 1), appId, enabled: b.enabled === true && !paused, paused, sandbox: b.sandbox === true, groupMode: "all", groups: raw.schema === 3 ? groupsFrom(b.groups) : [], ...privateChat ? { privateChat } : {} };
     });
     const config = { schema: 3, bots };
     if (new TextEncoder().encode(JSON.stringify(config)).length > 64e3) invalid("\u7FA4\u914D\u7F6E\u8D85\u8FC7\u5B58\u50A8\u4E0A\u9650\uFF0C\u8BF7\u51CF\u5C11\u914D\u7F6E\u540E\u4FDD\u5B58\uFF1B\u539F\u914D\u7F6E\u672A\u8986\u76D6\u3002");
@@ -117,9 +171,14 @@
   function outboundPolicy(group) {
     return { allowImages: group?.allowSendImages === true, allowFiles: group?.allowSendFiles === true };
   }
+  function privateOutboundPolicy(privateChat) {
+    return { allowImages: privateChat?.allowSendImages !== false, allowFiles: privateChat?.allowSendFiles !== false };
+  }
   var MEDIA_CODES = /* @__PURE__ */ new Set([
     "GROUP_IMAGE_SEND_DISABLED",
     "GROUP_FILE_SEND_DISABLED",
+    "C2C_IMAGE_SEND_DISABLED",
+    "C2C_FILE_SEND_DISABLED",
     "STORAGE_UNSUPPORTED",
     "MEDIA_UNAVAILABLE",
     "HANDOFF_UNAVAILABLE",
@@ -142,6 +201,10 @@
         return "\u76EE\u6807\u7FA4\u672A\u5F00\u542F\u56FE\u7247\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u53D1\u9001\u56FE\u7247\u300D\u3002";
       case "GROUP_FILE_SEND_DISABLED":
         return "\u76EE\u6807\u7FA4\u672A\u5F00\u542F\u6587\u4EF6/\u6587\u6863\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u53D1\u9001\u6587\u4EF6/\u6587\u6863\u300D\u3002";
+      case "C2C_IMAGE_SEND_DISABLED":
+        return "\u79C1\u804A\u672A\u5F00\u542F\u56FE\u7247\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u79C1\u804A\u52FE\u9009\u300C\u5141\u8BB8\u79C1\u804A\u53D1\u9001\u56FE\u7247\u300D\u3002";
+      case "C2C_FILE_SEND_DISABLED":
+        return "\u79C1\u804A\u672A\u5F00\u542F\u6587\u4EF6/\u6587\u6863\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u79C1\u804A\u52FE\u9009\u300C\u5141\u8BB8\u79C1\u804A\u53D1\u9001\u6587\u4EF6/\u6587\u6863\u300D\u3002";
       case "STORAGE_UNSUPPORTED":
         return "\u5F53\u524D Cindy \u5BBF\u4E3B\u4E0D\u652F\u6301\u5B58\u50A8\u8BFB\u53D6\uFF0C\u56FE\u7247\u6216\u6587\u4EF6\u672A\u53D1\u9001\u3002";
       case "MEDIA_UNAVAILABLE":
@@ -292,28 +355,30 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.13.1";
+  var PLUGIN_VERSION = "1.14.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
   var STATES = /* @__PURE__ */ new Set([...DONE, "queued", "sending", "waiting", "replying", "reply_rejected", "proactive_sending"]);
   var identifier = (x) => typeof x === "string" && x.length > 0 && x.length <= 256;
+  var CHAT_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
   var groupKey = (g) => JSON.stringify(g?.quiet ? [g.projectId, g.route, true, g.quietPermission, g.quietGrant || ""] : [g?.projectId, g?.route]);
+  var privateKey = (p) => JSON.stringify([p?.enabled === true, p?.projectId || "", p?.route || null, p?.quiet === true, p?.quietPermission || "follow", p?.quietGrant || ""]);
   var sendContent = (j) => typeof j.finalText === "string" && j.finalText.trim().length > 0 || Number.isSafeInteger(j.finalMediaCount) && j.finalMediaCount > 0;
   function validateCurrentState(d) {
     if (!Array.isArray(d.histories) || d.histories.length > 80 || new Set(d.jobs.map((j) => j?.id)).size !== d.jobs.length) throw fault2("STATE_INVALID", "\u4F1A\u8BDD\u6216\u8BF7\u6C42\u8EAB\u4EFD\u635F\u574F\u3002");
     for (const j of d.jobs) {
       if (!j || !identifier(j.id) || !STATES.has(j.state) || !Number.isSafeInteger(j.createdAt) || j.createdAt < 0 || j.taskId !== void 0 && !identifier(j.taskId) || j.finalFingerprint !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalFingerprint) || j.finalCatalogKey !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalCatalogKey) || j.finalText !== void 0 && (typeof j.finalText !== "string" || !j.finalText.trim() || j.finalText.length > 1800) || j.finalMediaCount !== void 0 && (!Number.isSafeInteger(j.finalMediaCount) || j.finalMediaCount < 0 || j.finalMediaCount > 4)) throw fault2("STATE_INVALID", "\u53D1\u9001\u72B6\u6001\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
-      if (!j.legacy && (!identifier(j.appId) || !identifier(j.groupId) || !identifier(j.senderId) || !identifier(j.messageId) || typeof j.finalEligible !== "boolean" || j.finalEligible && (!identifier(j.taskId) || !identifier(j.talkId)))) throw fault2("STATE_INVALID", "\u539F\u8BF7\u6C42\u7ED1\u5B9A\u635F\u574F\u3002");
+      if (!j.legacy && (!identifier(j.appId) || !["group", "c2c"].includes(j.chatType) || !identifier(j.senderId) || !identifier(j.messageId) || j.chatType === "group" && !identifier(j.groupId) || j.chatType === "c2c" && j.groupId !== void 0 || typeof j.finalEligible !== "boolean" || j.finalEligible && (!identifier(j.taskId) || !identifier(j.talkId)))) throw fault2("STATE_INVALID", "\u539F\u8BF7\u6C42\u7ED1\u5B9A\u635F\u574F\u3002");
       if (SEND_STATES.has(j.state) && (!j.finalFingerprint || !sendContent(j))) throw fault2("STATE_INVALID", "\u53D1\u9001\u610F\u56FE\u4E0D\u5B8C\u6574\uFF0C\u672A\u91CD\u653E\u3002");
     }
-    for (const h of d.histories) if (!identifier(h.id) || typeof h.key !== "string" || h.key.length > 16e3 || !Number.isSafeInteger(h.updatedAt) || h.updatedAt < 0 || h.taskId !== void 0 && !identifier(h.taskId)) throw fault2("STATE_INVALID", "\u6210\u5458\u4F1A\u8BDD\u6620\u5C04\u635F\u574F\u3002");
+    for (const h of d.histories) if (!identifier(h.id) || typeof h.key !== "string" || h.key.length > 16e3 || !Number.isSafeInteger(h.updatedAt) || h.updatedAt < 0 || h.taskId !== void 0 && !identifier(h.taskId) || h.chatType !== void 0 && !["group", "c2c"].includes(h.chatType) || h.chatType === "c2c" && !identifier(h.senderId) || h.chatType !== "c2c" && h.groupId !== void 0 && !identifier(h.groupId)) throw fault2("STATE_INVALID", "\u6210\u5458\u4F1A\u8BDD\u6620\u5C04\u635F\u574F\u3002");
   }
   function fault2(code, message) {
     return Object.assign(new Error(message), { code });
   }
   function configFrom(raw = {}) {
-    return { idleMinutes: idleMinutesFrom(raw.idleMinutes), waitAttentionMinutes: waitAttentionMinutesFrom(raw.waitAttentionMinutes), appId: typeof raw.appId === "string" ? raw.appId.trim() : "", enabled: raw.enabled === true, sandbox: raw.sandbox === true, groupMode: "all", groups: groupsFrom(raw.groups) };
+    return { idleMinutes: idleMinutesFrom(raw.idleMinutes), waitAttentionMinutes: waitAttentionMinutesFrom(raw.waitAttentionMinutes), appId: typeof raw.appId === "string" ? raw.appId.trim() : "", enabled: raw.enabled === true, sandbox: raw.sandbox === true, groupMode: "all", groups: groupsFrom(raw.groups), privateChat: privateChatFrom(raw.privateChat) };
   }
   async function digest(value) {
     const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
@@ -352,14 +417,17 @@
       if (this.localGateway.recentEvents.length > MAX_RECENT_EVENTS) this.localGateway.recentEvents = this.localGateway.recentEvents.slice(-MAX_RECENT_EVENTS);
     }
     snapshot() {
-      return { version: PLUGIN_VERSION, connection: this.connection, connectionCode: this.connectionCode, config: this.cfg, groups: this.groups, conversationCount: this.histories.filter((h) => this.now() - h.updatedAt < this.cfg.idleMinutes * 6e4).length, gateway: mergeGatewaySnapshots(this.workerGateway, this.localGateway), jobs: this.jobs.filter((j) => j.finalEligible || j.state === "queued").concat(this.jobs.filter((j) => !j.finalEligible && j.state !== "queued").slice(-24)).reverse().map(({ id, groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery }) => ({ id, groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery, mode: "member" })) };
+      return { version: PLUGIN_VERSION, connection: this.connection, connectionCode: this.connectionCode, config: this.cfg, groups: this.groups, conversationCount: this.histories.filter((h) => this.now() - h.updatedAt < this.cfg.idleMinutes * 6e4).length, gateway: mergeGatewaySnapshots(this.workerGateway, this.localGateway), jobs: this.jobs.filter((j) => j.finalEligible || j.state === "queued").concat(this.jobs.filter((j) => !j.finalEligible && j.state !== "queued").slice(-24)).reverse().map(({ id, chatType, groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery }) => {
+        const type = chatType === "c2c" ? "c2c" : "group";
+        return { id, chatType: type, groupId: type === "group" ? groupId : void 0, userId: type === "c2c" ? senderId : void 0, targetId: type === "c2c" ? senderId : groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery, mode: "member" };
+      }) };
     }
     changed() {
       this.host.changed?.(this.snapshot());
     }
     save() {
       const jobs = this.jobs.map(({ text, preview, questionContent, preparedMedia, priorSentItems, claim, ...j }) => j);
-      const data = JSON.parse(JSON.stringify({ schema: 5, jobs, groups: this.groups, histories: this.histories }));
+      const data = JSON.parse(JSON.stringify({ schema: 6, jobs, groups: this.groups, histories: this.histories }));
       const run = this.writeChain.then(() => this.host.write(data));
       this.writeChain = run.catch(() => {
       });
@@ -371,10 +439,12 @@
         this.changed();
         return;
       }
-      if (![1, 2, 3, 5].includes(d.schema) || !Array.isArray(d.jobs) || !Array.isArray(d.groups) || d.jobs.length > 200) throw fault2("STATE_UNSUPPORTED", "\u63D2\u4EF6\u6570\u636E\u4E0D\u517C\u5BB9\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
+      if (![1, 2, 3, 5, 6].includes(d.schema) || !Array.isArray(d.jobs) || !Array.isArray(d.groups) || d.jobs.length > 200) throw fault2("STATE_UNSUPPORTED", "\u63D2\u4EF6\u6570\u636E\u4E0D\u517C\u5BB9\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
       this.jobs = d.jobs;
       this.groups = d.groups.slice(-40);
-      if (d.schema === 5) {
+      if (d.schema === 5 || d.schema === 6) {
+        for (const j of this.jobs) if (j.chatType === void 0) j.chatType = "group";
+        for (const h of d.histories || []) if (h.chatType === void 0) h.chatType = "group";
         validateCurrentState(d);
         this.histories = d.histories;
         for (const j of this.jobs) {
@@ -413,6 +483,7 @@
       } else {
         this.histories = [];
         for (const j of this.jobs) {
+          j.chatType = "group";
           j.legacy = true;
           j.finalEligible = false;
           if (!DONE.has(j.state)) {
@@ -432,13 +503,22 @@
       return true;
     }
     matches(j) {
-      return this.cfg.enabled && j.appId === this.cfg.appId && !!j.sandbox === this.cfg.sandbox;
+      return this.cfg.enabled && j.appId === this.cfg.appId && !!j.sandbox === this.cfg.sandbox && (this.chatType(j) !== "c2c" || privateAdmin(this.cfg.privateChat, j.senderId));
+    }
+    privateRevoked(j) {
+      return this.chatType(j) === "c2c" && (!this.cfg.privateChat.enabled || !privateAdmin(this.cfg.privateChat, j.senderId));
     }
     groupConfig(id) {
       return this.cfg.groups.find((g) => g.groupOpenid === id);
     }
+    chatType(j) {
+      return j.chatType === "c2c" ? "c2c" : "group";
+    }
+    configKeyFor(j) {
+      return this.chatType(j) === "c2c" ? privateKey(this.cfg.privateChat) : groupKey(this.groupConfig(j.groupId));
+    }
     conversationKey(j) {
-      return JSON.stringify([this.host.botId || "bot1", j.appId, !!j.sandbox, j.groupId, j.senderId, j.configKey]);
+      return this.chatType(j) === "c2c" ? JSON.stringify([this.host.botId || "bot1", j.appId, !!j.sandbox, "c2c", j.senderId, j.configKey]) : JSON.stringify([this.host.botId || "bot1", j.appId, !!j.sandbox, j.groupId, j.senderId, j.configKey]);
     }
     bindTalk(j) {
       const key = this.conversationKey(j), now = this.now(), idleMs = this.cfg.idleMinutes * 6e4;
@@ -446,7 +526,7 @@
       if (!h || now - h.updatedAt >= idleMs || this.jobs.some((x) => x.talkId === h.id && x.nativeSubmissionUnknown)) {
         const remaining = this.histories.filter((h2) => h2.key !== key && (now - h2.updatedAt < idleMs || this.jobs.some((j2) => j2.talkId === h2.id && j2.finalEligible)));
         if (remaining.length >= 80) throw fault2("SESSION_LIMIT", "\u8FDE\u7EED\u4F1A\u8BDD\u5DF2\u6EE1\uFF0C\u672A\u521B\u5EFA\u4EFB\u52A1\uFF1B\u8BF7\u7ED3\u675F\u95F2\u7F6E\u4F1A\u8BDD\u3002");
-        h = { id: crypto.randomUUID(), key, groupId: j.groupId, senderId: j.senderId, updatedAt: now, accepted: false };
+        h = { id: crypto.randomUUID(), key, chatType: this.chatType(j), appId: j.appId, sandbox: !!j.sandbox, groupId: this.chatType(j) === "group" ? j.groupId : void 0, senderId: j.senderId, updatedAt: now, accepted: false };
         this.histories = [...remaining, h];
       }
       j.talkId = h.id;
@@ -455,13 +535,60 @@
     talkFor(j) {
       return this.histories.find((h) => h.id === j.talkId);
     }
+    isPrivateAdmin(senderId) {
+      return privateAdmin(this.cfg.privateChat, senderId);
+    }
+    historyIdentity(h) {
+      if (h.appId !== void 0 && h.sandbox !== void 0) return { appId: h.appId, sandbox: !!h.sandbox };
+      try {
+        const key = JSON.parse(h.key);
+        if (Array.isArray(key) && typeof key[1] === "string" && typeof key[2] === "boolean") return { appId: key[1], sandbox: key[2] };
+      } catch {
+      }
+      return null;
+    }
+    taskScope(taskId) {
+      if (!this.cfg.enabled) return null;
+      const job = this.jobs.find((j) => j.taskId === taskId && j.chatType === "c2c");
+      if (job && this.matches(job)) return { kind: "private-admin", botId: this.host.botId || "bot1", senderId: job.senderId, taskId };
+      const hist = this.histories.find((h) => h.taskId === taskId && h.chatType === "c2c");
+      if (hist) {
+        const id = this.historyIdentity(hist);
+        if (id && id.appId === this.cfg.appId && !!id.sandbox === !!this.cfg.sandbox && privateAdmin(this.cfg.privateChat, hist.senderId)) return { kind: "private-admin", botId: this.host.botId || "bot1", senderId: hist.senderId, taskId };
+      }
+      return null;
+    }
+    taskIdentity(taskId) {
+      const job = this.jobs.find((j) => j.taskId === taskId && j.chatType === "c2c");
+      if (job) return { appId: job.appId, sandbox: !!job.sandbox, senderId: job.senderId };
+      const hist = this.histories.find((h) => h.taskId === taskId && h.chatType === "c2c");
+      if (!hist) return null;
+      const id = this.historyIdentity(hist);
+      return id ? { ...id, senderId: hist.senderId } : null;
+    }
+    async endGroupSession(groupOpenid) {
+      if (typeof groupOpenid !== "string" || !CHAT_ID_RE.test(groupOpenid)) throw fault2("INVALID_GROUP_MESSAGE", "\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+      const before = this.histories.length;
+      this.histories = this.histories.filter((h) => h.chatType === "c2c" || h.groupId !== groupOpenid);
+      let queued_failed = 0;
+      for (const j of this.jobs) if (j.state === "queued" && j.chatType !== "c2c" && j.groupId === groupOpenid) {
+        j.state = "failed";
+        j.code = "SESSION_UNAVAILABLE";
+        delete j.text;
+        queued_failed++;
+      }
+      await this.save();
+      this.changed();
+      await this.pump();
+      return { bot_id: this.host.botId || "bot1", group_openid: groupOpenid, ended: before - this.histories.length, queued_failed };
+    }
     async configure(raw, reconnect = false) {
       const old = this.cfg;
       this.cfg = configFrom(raw);
       const generation = ++this.runtimeGeneration;
       for (const j of this.jobs) if (!this.matches(j) && !DONE.has(j.state)) {
         j.state = "cancelled";
-        j.code = "CONFIG_CHANGED";
+        j.code = this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED";
         j.finalEligible = false;
         delete j.finalText;
         delete j.text;
@@ -520,6 +647,10 @@
         this.changed();
         return;
       }
+      if (m.kind === "c2c") {
+        await this.acceptPrivate(m);
+        return;
+      }
       if (m.kind !== "group") {
         this.recordLocalFilter(m?.rawEventType, "non_group");
         this.changed();
@@ -564,7 +695,7 @@
       const newSession = /^\/new(?:\s|$)/.test(commandText);
       const text = newSession ? commandText.slice(4).trim() : rawText;
       const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
-      const j = { id, appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount, text, ...newSession ? { newSession } : {}, state: "queued", finalEligible: false, ...cfg ? { projectId: cfg.projectId, route: cfg.route, quiet: cfg.quiet, quietPermission: cfg.quietPermission, ...cfg.quietGrant ? { quietGrant: cfg.quietGrant } : {}, configKey: groupKey(cfg) } : {} };
+      const j = { id, chatType: "group", appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount, text, ...newSession ? { newSession } : {}, state: "queued", finalEligible: false, ...cfg ? { projectId: cfg.projectId, route: cfg.route, quiet: cfg.quiet, quietPermission: cfg.quietPermission, ...cfg.quietGrant ? { quietGrant: cfg.quietGrant } : {}, configKey: groupKey(cfg) } : {} };
       if (!cfg?.projectId || !cfg.route) {
         j.state = "failed";
         j.code = "GROUP_CONFIG_REQUIRED";
@@ -583,8 +714,88 @@
       this.changed();
       await this.pump();
     }
+    async acceptPrivate(m) {
+      if (!this.cfg.enabled) {
+        this.recordLocalFilter(m?.rawEventType, "bot_disabled");
+        this.changed();
+        return;
+      }
+      if (m.appId !== this.cfg.appId) {
+        this.recordLocalFilter(m?.rawEventType, "app_id_mismatch");
+        this.changed();
+        return;
+      }
+      if (m.senderIsBot) {
+        this.recordLocalFilter(m?.rawEventType, "sender_is_bot");
+        this.changed();
+        return;
+      }
+      if (m.rawEventType !== "C2C_MESSAGE_CREATE") {
+        this.recordLocalFilter(m?.rawEventType, "unsupported_event_type");
+        this.changed();
+        return;
+      }
+      if (typeof m.messageId !== "string" || !m.messageId.trim() || m.messageId.length > 160 || typeof m.senderId !== "string" || !CHAT_ID_RE.test(m.senderId)) {
+        this.recordLocalFilter(m.rawEventType, "invalid_identifiers");
+        this.changed();
+        return;
+      }
+      if (!this.cfg.privateChat.enabled) {
+        this.recordLocalFilter(m.rawEventType, "private_chat_disabled");
+        this.changed();
+        return;
+      }
+      if (!privateAdmin(this.cfg.privateChat, m.senderId)) {
+        this.recordLocalFilter(m.rawEventType, "private_admin_denied");
+        this.changed();
+        return;
+      }
+      const messageAt = Date.parse(m.timestamp);
+      if (!Number.isFinite(messageAt) || messageAt < this.now() - 864e5 || messageAt > this.now() + 6e4) {
+        this.recordLocalFilter(m.rawEventType, "event_time_invalid");
+        this.connectionCode = "EVENT_TIME_INVALID";
+        this.changed();
+        return;
+      }
+      this.jobs = this.jobs.filter((j2) => j2.finalEligible || j2.state === "uncertain" || !DONE.has(j2.state) || j2.createdAt >= this.now() - 864e5);
+      const id = "qq:" + await digest([this.host.botId || "bot1", m.appId, this.cfg.sandbox, "c2c", m.senderId, m.messageId]);
+      if (this.jobs.some((j2) => j2.id === id)) {
+        this.recordLocalFilter(m.rawEventType, "duplicate_message");
+        this.changed();
+        return;
+      }
+      if (this.jobs.length >= 200) {
+        this.recordLocalFilter(m.rawEventType, "inbox_full");
+        this.connectionCode = "INBOX_FULL";
+        this.changed();
+        await this.save();
+        return;
+      }
+      const pc = this.cfg.privateChat, rawText = typeof m.text === "string" ? m.text.trim() : "";
+      const newSession = /^\/new(?:\s|$)/.test(rawText);
+      const text = newSession ? rawText.slice(4).trim() : rawText;
+      const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
+      const j = { id, chatType: "c2c", appId: m.appId, sandbox: this.cfg.sandbox, senderId: m.senderId, messageId: m.messageId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount, text, ...newSession ? { newSession } : {}, state: "queued", finalEligible: false, admin: true, projectId: pc.projectId, route: pc.route, quiet: pc.quiet === true, quietPermission: pc.quietPermission || "follow", ...pc.quietGrant ? { quietGrant: pc.quietGrant } : {}, configKey: privateKey(pc) };
+      if (!pc.projectId || !pc.route) {
+        j.state = "failed";
+        j.code = "PRIVATE_CHAT_CONFIG_REQUIRED";
+        this.recordLocalFilter(m.rawEventType, "private_chat_config_required");
+      } else if (!newSession && !text && !imageCount || rawText.length > 12e3 || m.hasAttachments && (!imageCount || m.attachmentCode)) {
+        j.state = "failed";
+        j.code = m.attachmentCode || "QUESTION_CONTENT_INVALID";
+        this.recordLocalFilter(m.rawEventType, j.code.toLowerCase());
+      } else if (this.jobs.filter((j2) => ["queued", "sending"].includes(j2.state)).length >= 12) {
+        j.state = "failed";
+        j.code = "QUEUE_FULL";
+        this.recordLocalFilter(m.rawEventType, "queue_full");
+      }
+      this.jobs.push(j);
+      await this.save();
+      this.changed();
+      await this.pump();
+    }
     prompt(j) {
-      return JSON.stringify({ request_id: j.id, question: j.text });
+      return this.chatType(j) === "c2c" ? JSON.stringify({ request_id: j.id, question: j.text, channel: "c2c", bot_id: this.host.botId || "bot1", sender_id: j.senderId, admin: true }) : JSON.stringify({ request_id: j.id, question: j.text });
     }
     async pump() {
       if (this.pumping || !this.cfg.enabled || this.connection !== "connected") return;
@@ -592,12 +803,14 @@
       if (!j) return;
       this.pumping = true;
       const guard = () => {
-        if (!this.jobs.includes(j) || !this.matches(j) || j.state === "cancelled" || j.state === "failed") throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
-        if (groupKey(this.groupConfig(j.groupId)) !== j.configKey) throw fault2("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u3001\u6A21\u578B\u6216\u9759\u9ED8\u8BBE\u7F6E\u5DF2\u6539\u53D8\u3002");
+        if (!this.jobs.includes(j) || j.state === "cancelled" || j.state === "failed") throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (this.configKeyFor(j) !== j.configKey) throw fault2(this.chatType(j) === "c2c" ? "PRIVATE_CHAT_CONFIG_CHANGED" : "GROUP_CONFIG_CHANGED", this.chatType(j) === "c2c" ? "\u79C1\u804A\u9879\u76EE\u3001\u6A21\u578B\u6216\u5F00\u5173\u5DF2\u6539\u53D8\u3002" : "\u7FA4\u9879\u76EE\u3001\u6A21\u578B\u6216\u9759\u9ED8\u8BBE\u7F6E\u5DF2\u6539\u53D8\u3002");
       };
       try {
-        const current = this.groupConfig(j.groupId);
-        if (groupKey(current) !== j.configKey) throw fault2("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u3001\u6A21\u578B\u6216\u9759\u9ED8\u8BBE\u7F6E\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0 @\u3002");
+        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        const current = this.configKeyFor(j);
+        if (current !== j.configKey) throw fault2(this.chatType(j) === "c2c" ? "PRIVATE_CHAT_CONFIG_CHANGED" : "GROUP_CONFIG_CHANGED", this.chatType(j) === "c2c" ? "\u79C1\u804A\u9879\u76EE\u3001\u6A21\u578B\u6216\u5F00\u5173\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002" : "\u7FA4\u9879\u76EE\u3001\u6A21\u578B\u6216\u9759\u9ED8\u8BBE\u7F6E\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0 @\u3002");
         const resetOnly = j.newSession === true && !j.text && !j.imageCount;
         if (j.newSession === true) {
           const key = this.conversationKey(j);
@@ -641,9 +854,9 @@
           j.blockMember = false;
           delete j.text;
           const epoch = this.connectionEpoch;
-          j.ackReserved = true;
+          j.ackReserved = j.chatType !== "c2c";
           await this.save();
-          if (j.state === "waiting" && !j.claim && this.matches(j) && this.connection === "connected" && this.connectionEpoch === epoch && groupKey(this.groupConfig(j.groupId)) === j.configKey) {
+          if (j.chatType !== "c2c" && j.state === "waiting" && !j.claim && this.matches(j) && this.connection === "connected" && this.connectionEpoch === epoch && this.configKeyFor(j) === j.configKey) {
             void this.host.node("qq/ack", {
               appId: j.appId,
               sandbox: j.sandbox,
@@ -680,15 +893,17 @@
       });
       const j = this.jobs.find((j2) => j2.id === id);
       if (!j || j.legacy || !session || j.taskId !== session) throw fault2("QUESTION_FORBIDDEN", "\u4EC5\u63A5\u6536\u539F\u95EE\u9898\u7684\u4EFB\u52A1\u53EF\u5904\u7406\u672C\u8BF7\u6C42\u3002");
+      if (this.chatType(j) === "c2c" && !this.matches(j)) throw fault2("PRIVATE_ADMIN_REVOKED", "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\u6216\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u5904\u7406\u3002");
       return j;
     }
     async question(id, session) {
       const j = await this.forCaller(id, session);
-      const policy = this.outboundPolicyFor(j.groupId);
-      return { request_id: j.id, group_id: j.groupId, sender_id: j.senderId, state: j.state, code: j.code, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles };
+      const policy = this.outboundPolicyFor(j);
+      const common = { request_id: j.id, chat_type: this.chatType(j), sender_id: j.senderId, state: j.state, code: j.code, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles };
+      return this.chatType(j) === "c2c" ? { ...common, user_openid: j.senderId } : { ...common, group_id: j.groupId };
     }
-    outboundPolicyFor(groupId) {
-      return outboundPolicy(this.groupConfig(groupId));
+    outboundPolicyFor(j) {
+      return this.chatType(j) === "c2c" ? privateOutboundPolicy(this.cfg.privateChat) : outboundPolicy(this.groupConfig(j.groupId));
     }
     async cleanupOutbound(catalog) {
       const refs = (catalog?.handoffs || []).map((f) => f.ref);
@@ -698,21 +913,23 @@
       } catch {
       }
     }
-    async assertOutboundAllowed(catalog, policy) {
+    async assertOutboundAllowed(catalog, policy, j) {
+      const c2c = this.chatType(j) === "c2c", fileCode = c2c ? "C2C_FILE_SEND_DISABLED" : "GROUP_FILE_SEND_DISABLED", imageCode = c2c ? "C2C_IMAGE_SEND_DISABLED" : "GROUP_IMAGE_SEND_DISABLED";
       if (catalog.handoffs.length && !policy.allowFiles) {
         await this.cleanupOutbound(catalog);
-        throw fault2("GROUP_FILE_SEND_DISABLED", mediaErrorMessage("GROUP_FILE_SEND_DISABLED"));
+        throw fault2(fileCode, mediaErrorMessage(fileCode));
       }
       if (catalog.media.length && !policy.allowImages && !policy.allowFiles) {
         await this.cleanupOutbound(catalog);
-        throw fault2("GROUP_IMAGE_SEND_DISABLED", mediaErrorMessage("GROUP_IMAGE_SEND_DISABLED"));
+        throw fault2(imageCode, mediaErrorMessage(imageCode));
       }
     }
     async prepareOutbound(j, catalog, policy) {
       if (typeof this.host.prepareMedia !== "function") throw fault2("STORAGE_UNSUPPORTED", mediaErrorMessage("STORAGE_UNSUPPORTED"));
       let result;
+      const c2c = this.chatType(j) === "c2c";
       try {
-        result = await this.host.prepareMedia({ appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, groupId: j.groupId, requestId: j.id, allowImages: policy.allowImages, allowFiles: policy.allowFiles, attachments: catalog.media, cindy_handoff_files: catalog.handoffs });
+        result = await this.host.prepareMedia({ appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, ...c2c ? { scope: "c2c", targetId: j.senderId, senderId: j.senderId } : { groupId: j.groupId }, requestId: j.id, allowImages: policy.allowImages, allowFiles: policy.allowFiles, attachments: catalog.media, cindy_handoff_files: catalog.handoffs });
       } catch (error2) {
         await this.cleanupOutbound(catalog);
         throw error2;
@@ -730,16 +947,17 @@
         if (final.length > 1800) throw fault2("REPLY_TOO_LONG", "\u8BF7\u5C06\u6700\u7EC8\u7B54\u6848\u7F29\u77ED\u52301800\u5B57\u7B26\u4EE5\u5185\u3002");
         const continuation = j.state === "replied";
         if (!continuation && (!j.finalEligible || j.state !== "waiting")) throw fault2("QUESTION_NOT_WAITING", "\u6B64\u8BF7\u6C42\u4E0D\u80FD\u91CD\u590D\u53D1\u9001\uFF0C\u8BF7\u67E5\u770B\u539F\u72B6\u6001\u3002");
-        if (!this.matches(j)) throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u5DF2\u6682\u505C\u6216\u66F4\u6362\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u5DF2\u6682\u505C\u6216\u66F4\u6362\uFF0C\u672A\u53D1\u9001\u3002");
         if (continuation && !catalog.count && j.finalFingerprint === await digest(final)) return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
         const catalogKey = catalog.count ? await digest([final, catalog.identity]) : void 0;
         if (continuation && catalogKey && j.finalCatalogKey === catalogKey) {
           await this.cleanupOutbound(catalog);
           return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
         }
-        const policy = this.outboundPolicyFor(j.groupId);
-        if (catalog.count) await this.assertOutboundAllowed(catalog, policy);
+        const policy = this.outboundPolicyFor(j);
+        if (catalog.count) await this.assertOutboundAllowed(catalog, policy, j);
         const media = catalog.count ? await this.prepareOutbound(j, catalog, policy) : [];
+        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u5DF2\u6682\u505C\u6216\u66F4\u6362\uFF0C\u672A\u53D1\u9001\u3002");
         const fingerprint = media.length ? await digest([final, media.map((i) => [i.kind, i.sha256, i.fileName])]) : await digest(final);
         if (continuation && j.finalFingerprint === fingerprint) return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
         const startSeq = continuation ? (j.replySeq || 1) + 1 : j.ackReserved ? 2 : 1;
@@ -776,25 +994,27 @@
     }
     async deliver(j, stage, fromIndex = 0) {
       const guard = () => {
-        if (!this.matches(j) || !this.jobs.includes(j)) throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.jobs.includes(j)) throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
       };
       const media = Array.isArray(j.preparedMedia) ? j.preparedMedia : [];
       const hasText = typeof j.finalText === "string" && j.finalText.length > 0;
       const count = (hasText ? 1 : 0) + media.length;
-      const startSeq = j.replySeq || 1;
+      const startSeq = j.replySeq || 1, c2c = this.chatType(j) === "c2c";
       let result;
       try {
         guard();
-        result = await this.host.node(stage === "reply" ? "qq/reply" : "qq/final-active", { appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, requestId: j.id, groupId: j.groupId, messageId: j.messageId, senderId: j.senderId, replySeq: startSeq, msgIdx: j.replyId ? j.replyRef : j.msgIdx, text: hasText ? j.finalText : "", media, fromIndex });
+        result = await this.host.node(stage === "reply" ? "qq/reply" : "qq/final-active", { appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, requestId: j.id, chatType: this.chatType(j), scope: c2c ? "c2c" : "group", ...c2c ? { senderId: j.senderId } : { groupId: j.groupId }, messageId: j.messageId, senderId: j.senderId, replySeq: startSeq, msgIdx: j.replyId ? j.replyRef : j.msgIdx, text: hasText ? j.finalText : "", media, fromIndex });
       } catch (e) {
-        j.state = ["CONFIG_CHANGED", "QQ_NOT_CONNECTED", "INVALID_REPLY", "INVALID_MEDIA", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "FINAL_STATE_REQUIRED", "FINAL_INBOX_FULL", "PERMISSION_DENIED"].includes(e.code) ? "failed" : "uncertain";
+        if (j.state === "cancelled") throw e;
+        j.state = ["CONFIG_CHANGED", "PRIVATE_ADMIN_REVOKED", "PRIVATE_CHAT_CONFIG_CHANGED", "QQ_NOT_CONNECTED", "INVALID_REPLY", "INVALID_MEDIA", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED", "FINAL_STATE_REQUIRED", "FINAL_INBOX_FULL", "PERMISSION_DENIED"].includes(e.code) ? "failed" : "uncertain";
         j.code = e.code || "QQ_SEND_UNCERTAIN";
         j.finalEligible = false;
         delete j.finalText;
         delete j.finalMediaCount;
         delete j.finalCatalogKey;
         await this.save();
-        throw fault2(j.code, "\u6700\u7EC8\u53D1\u9001\u672A\u786E\u8BA4\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u72B6\u6001\u4E0E\u539F\u7FA4\uFF1B\u4E0D\u4F1A\u91CD\u53D1\u3002");
+        throw fault2(j.code, "\u6700\u7EC8\u53D1\u9001\u672A\u786E\u8BA4\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u72B6\u6001\u4E0E\u539F\u4F1A\u8BDD\uFF1B\u4E0D\u4F1A\u91CD\u53D1\u3002");
       }
       if (result?.sent === true && typeof result.messageId === "string" && result.messageId.trim() && result.messageId.length <= 512) {
         const sentItems = [...Array.isArray(j.priorSentItems) ? j.priorSentItems : [], ...Array.isArray(result.sentItems) ? result.sentItems : []];
@@ -858,6 +1078,14 @@
     }
     async tick() {
       let dirty = false;
+      for (const j of this.jobs) if (this.chatType(j) === "c2c" && !DONE.has(j.state) && !this.matches(j)) {
+        j.state = "cancelled";
+        j.code = "PRIVATE_ADMIN_REVOKED";
+        j.finalEligible = false;
+        delete j.finalText;
+        delete j.text;
+        dirty = true;
+      }
       for (const j of this.jobs.filter((j2) => j2.state === "waiting")) {
         if (j.runId && this.host.getRun) try {
           const run = await this.host.getRun(j.runId);
@@ -1041,6 +1269,46 @@
       await this.recover();
       for (const b of this.controllers.values()) await b.tick();
     }
+    taskScope(sessionId) {
+      for (const b of this.controllers.values()) {
+        const scope = b.taskScope(sessionId);
+        if (scope) return scope;
+      }
+      return null;
+    }
+    taskIdentity(taskId) {
+      for (const b of this.controllers.values()) {
+        const identity = b.taskIdentity(taskId);
+        if (identity) return identity;
+      }
+      return null;
+    }
+    knownGroups(id) {
+      const b = this.controllers.get(id), cfg = this.config.bots.find((x) => x.id === id);
+      return /* @__PURE__ */ new Set([...(cfg?.groups || []).map((g) => g.groupOpenid), ...(b?.groups || []).map((g) => g.id)]);
+    }
+    knowsGroup(id, groupId) {
+      return this.knownGroups(id).has(groupId);
+    }
+    configuredGroup(id, groupId) {
+      const cfg = this.config.bots.find((x) => x.id === id);
+      return !!cfg?.groups?.some((g) => g.groupOpenid === groupId);
+    }
+    adminView(id) {
+      const b = this.controllers.get(id), cfg = this.config.bots.find((x) => x.id === id);
+      if (!b || !cfg) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
+      const groups = /* @__PURE__ */ new Map();
+      for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || "", configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, quiet: g.quiet === true });
+      for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: "", configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, quiet: false });
+      const pc = cfg.privateChat || {};
+      return { id: cfg.id, name: cfg.name, connection: b.connection, connectionCode: b.connectionCode, config: { appId: cfg.appId, enabled: cfg.enabled, sandbox: cfg.sandbox, privateChat: { enabled: pc.enabled === true, project_configured: !!pc.projectId, route_configured: !!pc.route, model: pc.route?.model || "", effort: pc.route?.effort || "", admin_whitelist_count: Array.isArray(pc.adminOpenids) ? pc.adminOpenids.length : 0, allow_send_images: pc.allowSendImages !== false, allow_send_files: pc.allowSendFiles !== false } }, groups: [...groups.values()], conversation_count: b.histories.filter((h) => b.now() - h.updatedAt < cfg.idleMinutes * 6e4).length, jobs: { queued: b.jobs.filter((j) => j.state === "queued").length, waiting: b.jobs.filter((j) => j.state === "waiting").length, total: b.jobs.length } };
+    }
+    async endGroupSession(id, groupId) {
+      const b = this.controllers.get(id);
+      if (!b) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
+      if (!this.knowsGroup(id, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\u3002");
+      return b.endGroupSession(groupId);
+    }
     async clearHistory(id) {
       const b = this.controllers.get(id);
       if (!b) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
@@ -1089,7 +1357,7 @@
 
   // src/image-transfer.mjs
   async function collectImages(node, job, epoch) {
-    const info = await node("qq/images", { appId: job.appId, requestId: job.id, groupId: job.groupId, messageId: job.messageId, epoch });
+    const info = await node("qq/images", { appId: job.appId, requestId: job.id, ...job.chatType === "c2c" ? { chatType: "c2c", senderId: job.senderId } : { groupId: job.groupId }, messageId: job.messageId, epoch });
     if (typeof info?.transferId !== "string") throw fault2("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u4F20\u8F93\u672A\u80FD\u5F00\u59CB\u3002");
     try {
       if (!Array.isArray(info.images) || info.images.length !== job.imageCount || info.images.length > 4 || info.images.some((i) => !Number.isSafeInteger(i.bytes) || i.bytes < 1 || i.bytes > 5 * 1024 * 1024) || info.images.reduce((n, i) => n + i.bytes, 0) > 20 * 1024 * 1024) throw fault2("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u6570\u91CF\u6216\u5927\u5C0F\u65E0\u6548\u3002");
@@ -1551,18 +1819,6 @@
     });
     await run;
   }
-  async function ownerSession(id) {
-    if (!sourcesReady || typeof id !== "string" || !id) throw fault2("PROACTIVE_FORBIDDEN", "\u6765\u6E90\u672A\u6838\u5B9E\uFF0C\u4E3B\u52A8\u53D1\u9001\u4E0D\u53EF\u7528\u3002");
-    if (migratedQQSessions.has(id) || [...controller.controllers.values()].some((b) => b.jobs.some((j) => j.taskId === id) || b.histories.some((h) => h.taskId === id))) return false;
-    try {
-      const task = await getHostTask(id);
-      if (task?.taskId === id) return false;
-      throw fault2("SOURCE_UNCERTAIN", "\u4EFB\u52A1\u6765\u6E90\u4E0D\u660E\u786E\u3002");
-    } catch (error2) {
-      if (error2.code === "TASK_NOT_FOUND") return true;
-      throw error2;
-    }
-  }
   var controller = new BridgeFleet({ forBot: (id) => ({
     botId: id,
     read: () => stores.get(id).read(),
@@ -1614,7 +1870,7 @@
       const result = await cindy.fs({ op: "write", root: "data", path: "proactive-state.json", content: JSON.stringify(state) });
       if (!result.ok) throw fault2("PROACTIVE_STATE_WRITE_FAILED", "\u65E0\u6CD5\u4FDD\u5B58\u4E3B\u52A8\u6D88\u606F\u72B6\u6001\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u6570\u636E\u3002");
     },
-    isQQSession: (sessionId) => !sourcesReady || migratedQQSessions.has(sessionId) || [...controller.controllers.values()].some((b) => b.jobs.some((j) => j.taskId === sessionId) || b.histories.some((h) => h.taskId === sessionId)),
+    isQQSession: (sessionId) => !sourcesReady || !controller.taskScope(sessionId) && (migratedQQSessions.has(sessionId) || [...controller.controllers.values()].some((b) => b.jobs.some((j) => j.taskId === sessionId) || b.histories.some((h) => h.taskId === sessionId))),
     context: (id) => {
       const cfg = controller.config.bots.find((b2) => b2.id === id), b = controller.controllers.get(id);
       return cfg && b ? { botId: id, appId: cfg.appId, sandbox: cfg.sandbox, enabled: cfg.enabled, connection: b.connection, generation: b.runtimeGeneration, epoch: b.connectionEpoch } : null;
@@ -1653,6 +1909,70 @@
       return result.result;
     }
   });
+  var CHAT_ID_RE2 = /^[A-Za-z0-9_-]{1,160}$/;
+  var anyQQTask = (id) => [...controller.controllers.values()].some((b) => b.jobs.some((j) => j.taskId === id) || b.histories.some((h) => h.taskId === id));
+  async function callerScope(id) {
+    if (!sourcesReady || typeof id !== "string" || !id) throw fault2("PROACTIVE_FORBIDDEN", "\u6765\u6E90\u672A\u6838\u5B9E\uFF0C\u4E3B\u52A8\u53D1\u9001\u4E0D\u53EF\u7528\u3002");
+    const admin = controller.taskScope(id);
+    if (admin) return admin;
+    if (migratedQQSessions.has(id) || anyQQTask(id)) return { kind: "qq-request" };
+    try {
+      const task = await getHostTask(id);
+      if (task?.taskId === id) return { kind: "qq-request" };
+      throw fault2("SOURCE_UNCERTAIN", "\u4EFB\u52A1\u6765\u6E90\u4E0D\u660E\u786E\u3002");
+    } catch (error2) {
+      if (error2.code === "TASK_NOT_FOUND") return { kind: "owner" };
+      throw error2;
+    }
+  }
+  var configWrite = Promise.resolve();
+  async function updateGroupSettings(args, sessionId) {
+    const scope = await callerScope(sessionId);
+    if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u4E0D\u80FD\u4FEE\u6539\u673A\u5668\u4EBA\u914D\u7F6E\u3002");
+    const botId = args.bot_id, groupId = args.group_openid;
+    if (!BOT_IDS.includes(botId) || typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId)) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u6307\u5B9A\u6709\u6548\u7684\u673A\u5668\u4EBA\u548C\u7FA4\u6807\u8BC6\u3002");
+    const hasLabel = args.label !== void 0, hasImages = args.allow_send_images !== void 0, hasFiles = args.allow_send_files !== void 0;
+    if (!hasLabel && !hasImages && !hasFiles) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u81F3\u5C11\u63D0\u4F9B\u5907\u6CE8\u3001\u56FE\u7247\u5F00\u5173\u6216\u6587\u4EF6\u5F00\u5173\u4E4B\u4E00\u3002");
+    if (hasLabel && (typeof args.label !== "string" || args.label.length > 60)) throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5907\u6CE8\u6700\u591A 60 \u5B57\u3002");
+    if (hasImages && typeof args.allow_send_images !== "boolean" || hasFiles && typeof args.allow_send_files !== "boolean") throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u53D1\u9001\u5F00\u5173\u5FC5\u987B\u662F\u5E03\u5C14\u503C\u3002");
+    if (scope.kind === "private-admin" && botId !== scope.botId) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
+    if (scope.kind !== "private-admin" && !controller.knowsGroup(botId, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\uFF0C\u672A\u4FEE\u6539\u914D\u7F6E\u3002");
+    const run = configWrite.then(async () => {
+      const cfg = fleetConfig(await (await fetch("/kv")).json());
+      const bot = cfg.bots.find((b) => b.id === botId);
+      if (!bot) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
+      if (scope.kind === "private-admin") {
+        const identity = controller.taskIdentity(scope.taskId);
+        if (!bot.enabled || !identity || identity.appId !== bot.appId || !!identity.sandbox !== !!bot.sandbox || !privateAdmin(bot.privateChat, scope.senderId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\u6216\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u53D8\u66F4\uFF0C\u672A\u4FEE\u6539\u3002");
+      }
+      if (scope.kind === "private-admin" && !bot.groups.some((g) => g.groupOpenid === groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
+      let group = bot.groups.find((g) => g.groupOpenid === groupId);
+      if (!group) {
+        group = { groupOpenid: groupId, label: "", projectId: "", route: null, allowSendImages: false, allowSendFiles: false, quiet: false, quietPermission: "follow" };
+        bot.groups = [...bot.groups, group];
+      }
+      const next = { ...group, ...hasLabel ? { label: args.label.trim() } : {}, ...hasImages ? { allowSendImages: args.allow_send_images } : {}, ...hasFiles ? { allowSendFiles: args.allow_send_files } : {} };
+      bot.groups = bot.groups.map((g) => g.groupOpenid === groupId ? next : g);
+      const saved = fleetConfig(cfg);
+      const put = await fetch("/kv", { method: "PUT", body: JSON.stringify(saved) });
+      if (!put.ok) throw fault2("CONFIG_SAVE_FAILED", "\u7FA4\u914D\u7F6E\u4FDD\u5B58\u5931\u8D25\uFF0C\u539F\u914D\u7F6E\u672A\u88AB\u66FF\u6362\u3002");
+      await put.json().catch(() => {
+      });
+      await controller.configure(saved);
+      return { ok: true, bot_id: botId, group_openid: groupId, label: next.label, allow_send_images: next.allowSendImages === true, allow_send_files: next.allowSendFiles === true };
+    });
+    configWrite = run.catch(() => {
+    });
+    return run;
+  }
+  async function endGroupSession(args, sessionId) {
+    const scope = await callerScope(sessionId);
+    if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u4E0D\u80FD\u7ED3\u675F\u5176\u5B83\u4F1A\u8BDD\u3002");
+    const botId = args.bot_id, groupId = args.group_openid;
+    if (!BOT_IDS.includes(botId) || typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId)) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u6307\u5B9A\u6709\u6548\u7684\u673A\u5668\u4EBA\u548C\u7FA4\u6807\u8BC6\u3002");
+    if (scope.kind === "private-admin" && (botId !== scope.botId || !controller.configuredGroup(botId, groupId))) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
+    return controller.endGroupSession(botId, groupId);
+  }
   var bootError = null;
   var checkedAt = null;
   var proactiveError = null;
@@ -1829,7 +2149,14 @@
               if (!current || current.projectId !== group.projectId || JSON.stringify(current.route) !== JSON.stringify(group.route)) throw fault2("GROUP_CONFIG_CHANGED", "\u7FA4\u9879\u76EE\u6216\u6A21\u578B\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u8BBE\u7F6E\u9759\u9ED8\u8FD0\u884C\u3002");
             } else if (msg.action === "pick-model") {
               if (typeof cindy.pickModel !== "function") throw fault2("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u7EDF\u4E00\u6A21\u578B\u9009\u62E9\u5668\uFF0C\u8BF7\u5347\u7EA7\u5BA2\u6237\u7AEF\u3002");
-              data = await cindy.pickModel({ allowRemote: false, ...msg.initial ? { initial: msg.initial } : {}, ...msg.mobilePageId ? { mobilePageId: msg.mobilePageId } : {} });
+              const caps = await (async () => {
+                try {
+                  return await cindy.tasks?.capabilities?.();
+                } catch {
+                  return null;
+                }
+              })();
+              data = await cindy.pickModel({ ...caps?.remoteRoutes === true ? { allowRemote: true } : {}, ...msg.initial ? { initial: msg.initial } : {}, ...msg.mobilePageId ? { mobilePageId: msg.mobilePageId } : {} });
             } else if (msg.action === "release-waiting") {
               const b = controller.controllers.get(msg.botId);
               if (!b) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
@@ -1838,6 +2165,8 @@
             } else if (msg.action === "clear-history") {
               await controller.clearHistory(msg.botId);
               data = snapshot();
+            } else if (msg.action === "end-group-session") {
+              data = { ...await controller.endGroupSession(msg.botId, msg.groupId), snapshot: snapshot() };
             } else if (msg.action === "clear-bot") {
               await controller.clearBot(msg.botId);
               data = snapshot();
@@ -1890,36 +2219,45 @@
       const args = msg.args || {};
       if (msg.tool === "get_status") {
         const view = snapshot(), caller = args.session_context?.session_id;
-        let isOwner = false, callerScope = { kind: "unverified", code: "CALLER_CONTEXT_REQUIRED" };
+        let scope = { kind: "unverified", code: "CALLER_CONTEXT_REQUIRED" };
         if (caller) try {
-          isOwner = await ownerSession(caller);
-          callerScope = { kind: isOwner ? "owner" : "qq-request" };
+          scope = await callerScope(caller);
         } catch (error2) {
-          callerScope = { kind: "unverified", code: /^[A-Z][A-Z0-9_]{0,79}$/.test(error2.code || "") ? error2.code : "SOURCE_UNCERTAIN" };
+          scope = { kind: "unverified", code: /^[A-Z][A-Z0-9_]{0,79}$/.test(error2.code || "") ? error2.code : "SOURCE_UNCERTAIN" };
         }
-        if (!isOwner) {
+        const isOwner = scope.kind === "owner", isAdmin = scope.kind === "private-admin";
+        if (isAdmin) {
+          view.bots = [controller.adminView(scope.botId)];
+          delete view.config;
+          view.proactiveMessages = (view.proactiveMessages || []).filter((r) => r.botId === scope.botId);
+          view.proactiveError = null;
+        } else if (!isOwner) {
           view.bots = view.bots.map((b) => {
-            const scoped = callerScope.kind === "qq-request" ? b.jobs.filter((j) => j.taskId === caller) : [], groups = new Set(scoped.map((j) => j.groupId));
+            const scoped = scope.kind === "qq-request" ? b.jobs.filter((j) => j.taskId === caller) : [], groups = new Set(scoped.map((j) => j.groupId));
             return { ...b, jobs: scoped, groups: (b.groups || []).filter((g) => groups.has(g.id)), config: { appId: b.config?.appId, enabled: b.config?.enabled, sandbox: b.config?.sandbox }, conversationCount: void 0, gateway: void 0 };
           }).filter((b) => b.jobs.length);
           delete view.config;
         }
         result = {
           ...view,
-          caller_scope: callerScope,
-          config_visibility: isOwner ? "full" : "not-included",
-          ...!isOwner ? { proactiveMessages: [], proactiveError: null, scope_message: callerScope.kind === "unverified" ? "\u8C03\u7528\u6765\u6E90\u672A\u6838\u5B9E\uFF0C\u672A\u63D0\u4F9B\u5168\u5C40\u673A\u5668\u4EBA\u914D\u7F6E\uFF1B\u7A7A\u7684\u53EF\u89C1\u8BF7\u6C42\u5217\u8868\u4E0D\u4EE3\u8868\u8D26\u53F7\u6216\u51ED\u8BC1\u88AB\u5220\u9664\u3002" : "\u4EC5\u663E\u793A\u672C\u4EFB\u52A1\u8BF7\u6C42\uFF1B\u672A\u63D0\u4F9B\u5168\u5C40\u673A\u5668\u4EBA\u914D\u7F6E\u3002" } : {},
+          caller_scope: isAdmin ? { kind: "private-admin", bot_id: scope.botId } : scope,
+          config_visibility: isOwner ? "full" : isAdmin ? "scoped" : "not-included",
+          ...!isOwner && !isAdmin ? { proactiveMessages: [], proactiveError: null, scope_message: scope.kind === "unverified" ? "\u8C03\u7528\u6765\u6E90\u672A\u6838\u5B9E\uFF0C\u672A\u63D0\u4F9B\u5168\u5C40\u673A\u5668\u4EBA\u914D\u7F6E\uFF1B\u7A7A\u7684\u53EF\u89C1\u8BF7\u6C42\u5217\u8868\u4E0D\u4EE3\u8868\u8D26\u53F7\u6216\u51ED\u8BC1\u88AB\u5220\u9664\u3002" : "\u4EC5\u663E\u793A\u672C\u4EFB\u52A1\u8BF7\u6C42\uFF1B\u672A\u63D0\u4F9B\u5168\u5C40\u673A\u5668\u4EBA\u914D\u7F6E\u3002" } : isAdmin ? { scope_message: "\u4EC5\u663E\u793A\u672C\u673A\u5668\u4EBA\u72B6\u6001\u4E0E\u7FA4\u5217\u8868\uFF1B\u4E0D\u8BFB\u53D6\u6210\u5458\u4F1A\u8BDD\u5386\u53F2\u6216\u5176\u5B83\u673A\u5668\u4EBA\u914D\u7F6E\u3002" } : {},
           hostImageAttachments: await imageSupport().catch(() => false),
-          ...isOwner ? { hostTaskCapabilities: await (async () => cindy.tasks?.capabilities?.())().catch(() => null) } : {}
+          ...isOwner || isAdmin ? { hostTaskCapabilities: await (async () => cindy.tasks?.capabilities?.())().catch(() => null) } : {}
         };
       } else if (bootError) throw fault2(bootError.code, bootError.message);
       else if (msg.tool === "get_question") result = await controller.question(args.request_id, args.session_context?.session_id);
       else if (msg.tool === "reply_to_qq") result = await controller.reply(args.request_id, args.text, args.session_context?.session_id, args);
       else if (msg.tool === "send_group_message") {
         if (proactiveError) throw fault2(proactiveError.code, proactiveError.message);
-        if (!await ownerSession(args.session_context?.session_id)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u53EA\u80FD\u56DE\u590D\u539F\u8BF7\u6C42\uFF0C\u4E0D\u80FD\u4E3B\u52A8\u9009\u62E9\u7FA4\u53D1\u9001\u3002");
+        const scope = await callerScope(args.session_context?.session_id);
+        if (scope.kind !== "owner" && scope.kind !== "private-admin") throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u53EA\u80FD\u56DE\u590D\u539F\u8BF7\u6C42\uFF0C\u4E0D\u80FD\u4E3B\u52A8\u9009\u62E9\u7FA4\u53D1\u9001\u3002");
+        if (scope.kind === "private-admin" && (args.bot_id !== scope.botId || !controller.configuredGroup(scope.botId, args.group_openid))) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u5411\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u53D1\u9001\u3002");
         result = await proactive.send(args, args.session_context?.session_id, msg.callId);
-      } else throw fault2("UNKNOWN_TOOL", "\u4E0D\u652F\u6301\u7684\u5DE5\u5177\u3002");
+      } else if (msg.tool === "update_group_settings") result = await updateGroupSettings(args, args.session_context?.session_id);
+      else if (msg.tool === "end_group_session") result = await endGroupSession(args, args.session_context?.session_id);
+      else throw fault2("UNKNOWN_TOOL", "\u4E0D\u652F\u6301\u7684\u5DE5\u5177\u3002");
       await cindy.send({ type: "tool-result", callId: msg.callId, ok: true, result });
     } catch (error2) {
       await cindy.send({ type: "tool-result", callId: msg.callId, ok: false, errorCode: error2.code || "QQ_PLUGIN_FAILED", message: error2.message || "\u64CD\u4F5C\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u8BBE\u7F6E\u3002" });

@@ -1,46 +1,50 @@
-import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom} from './config.mjs';
-import {mediaErrorMessage,outboundCatalog,outboundPolicy,preparedItems} from './attachments.mjs';
+import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom,privateChatFrom,privateAdmin} from './config.mjs';
+import {mediaErrorMessage,outboundCatalog,outboundPolicy,privateOutboundPolicy,preparedItems} from './attachments.mjs';
 import {bumpMap,MAX_RECENT_EVENTS,mergeGatewaySnapshots,sanitizeEventType,sanitizeReason} from './gateway-diagnostics.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.13.1',TALK_IDLE_MS=2*60*60*1000;
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.14.0',TALK_IDLE_MS=2*60*60*1000;
 const DONE=new Set(['replied','failed','cancelled','expired','no_reply','uncertain']);
 const SEND_STATES=new Set(['replying','proactive_sending']);
 const STATES=new Set([...DONE,'queued','sending','waiting','replying','reply_rejected','proactive_sending']);
 const identifier=x=>typeof x==='string'&&x.length>0&&x.length<=256;
+const CHAT_ID_RE=/^[A-Za-z0-9_-]{1,160}$/;
 // Preserve legacy conversation keys for groups that have not enabled quiet mode.
 const groupKey=g=>JSON.stringify(g?.quiet?[g.projectId,g.route,true,g.quietPermission,g.quietGrant||'']:[g?.projectId,g?.route]);
+const privateKey=p=>JSON.stringify([p?.enabled===true,p?.projectId||'',p?.route||null,p?.quiet===true,p?.quietPermission||'follow',p?.quietGrant||'']);
 // A stored send intent carries either trimmed text or a count of prepared media.
 const sendContent=j=>(typeof j.finalText==='string'&&j.finalText.trim().length>0)||(Number.isSafeInteger(j.finalMediaCount)&&j.finalMediaCount>0);
 function validateCurrentState(d){
   if(!Array.isArray(d.histories)||d.histories.length>80||new Set(d.jobs.map(j=>j?.id)).size!==d.jobs.length)throw fault('STATE_INVALID','会话或请求身份损坏。');
   for(const j of d.jobs){
     if(!j||!identifier(j.id)||!STATES.has(j.state)||!Number.isSafeInteger(j.createdAt)||j.createdAt<0||j.taskId!==undefined&&!identifier(j.taskId)||j.finalFingerprint!==undefined&&!/^[a-f0-9]{64}$/.test(j.finalFingerprint)||j.finalCatalogKey!==undefined&&!/^[a-f0-9]{64}$/.test(j.finalCatalogKey)||j.finalText!==undefined&&(typeof j.finalText!=='string'||!j.finalText.trim()||j.finalText.length>1800)||j.finalMediaCount!==undefined&&(!Number.isSafeInteger(j.finalMediaCount)||j.finalMediaCount<0||j.finalMediaCount>4))throw fault('STATE_INVALID','发送状态损坏，未覆盖或重放。');
-    if(!j.legacy&&(!identifier(j.appId)||!identifier(j.groupId)||!identifier(j.senderId)||!identifier(j.messageId)||typeof j.finalEligible!=='boolean'||j.finalEligible&&(!identifier(j.taskId)||!identifier(j.talkId))))throw fault('STATE_INVALID','原请求绑定损坏。');
+    if(!j.legacy&&(!identifier(j.appId)||!['group','c2c'].includes(j.chatType)||!identifier(j.senderId)||!identifier(j.messageId)||(j.chatType==='group'&&!identifier(j.groupId))||(j.chatType==='c2c'&&j.groupId!==undefined)||typeof j.finalEligible!=='boolean'||j.finalEligible&&(!identifier(j.taskId)||!identifier(j.talkId))))throw fault('STATE_INVALID','原请求绑定损坏。');
     if(SEND_STATES.has(j.state)&&(!j.finalFingerprint||!sendContent(j)))throw fault('STATE_INVALID','发送意图不完整，未重放。');
   }
-  for(const h of d.histories)if(!identifier(h.id)||typeof h.key!=='string'||h.key.length>16000||!Number.isSafeInteger(h.updatedAt)||h.updatedAt<0||h.taskId!==undefined&&!identifier(h.taskId))throw fault('STATE_INVALID','成员会话映射损坏。');
+  for(const h of d.histories)if(!identifier(h.id)||typeof h.key!=='string'||h.key.length>16000||!Number.isSafeInteger(h.updatedAt)||h.updatedAt<0||h.taskId!==undefined&&!identifier(h.taskId)||h.chatType!==undefined&&!['group','c2c'].includes(h.chatType)||h.chatType==='c2c'&&!identifier(h.senderId)||h.chatType!=='c2c'&&h.groupId!==undefined&&!identifier(h.groupId))throw fault('STATE_INVALID','成员会话映射损坏。');
 }
 export function fault(code,message) {return Object.assign(new Error(message),{code});}
-export function configFrom(raw={}) {return {idleMinutes:idleMinutesFrom(raw.idleMinutes),waitAttentionMinutes:waitAttentionMinutesFrom(raw.waitAttentionMinutes),appId:typeof raw.appId==='string'?raw.appId.trim():'',enabled:raw.enabled===true,sandbox:raw.sandbox===true,groupMode:'all',groups:groupsFrom(raw.groups)};}
+export function configFrom(raw={}) {return {idleMinutes:idleMinutesFrom(raw.idleMinutes),waitAttentionMinutes:waitAttentionMinutesFrom(raw.waitAttentionMinutes),appId:typeof raw.appId==='string'?raw.appId.trim():'',enabled:raw.enabled===true,sandbox:raw.sandbox===true,groupMode:'all',groups:groupsFrom(raw.groups),privateChat:privateChatFrom(raw.privateChat)};}
 async function digest(value) {const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(value)));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');}
 export class BridgeController {
   constructor(host) {this.host=host;this.cfg=configFrom();this.jobs=[];this.groups=[];this.histories=[];this.connection='idle';this.connectionCode='';this.writeChain=Promise.resolve();this.receiving=Promise.resolve();this.pumping=false;this.targetFlight=null;this.runtimeGeneration=0;this.connectionEpoch=null;this.workerGateway=null;this.localGateway={filteredByReason:{},recentEvents:[]};}
   now(){return this.host.now?.()??Date.now();}
   updateGateway(gateway,epoch){if(epoch!==undefined&&epoch!==this.connectionEpoch)return;if(!gateway||typeof gateway!=='object')return;this.workerGateway=gateway;}
   recordLocalFilter(rawEventType,reason){const type=sanitizeEventType(rawEventType),safeReason=sanitizeReason(reason);bumpMap(this.localGateway.filteredByReason,safeReason);this.localGateway.recentEvents.push({at:this.now(),type:'controller_filtered',rawEventType:type,reason:safeReason});if(this.localGateway.recentEvents.length>MAX_RECENT_EVENTS)this.localGateway.recentEvents=this.localGateway.recentEvents.slice(-MAX_RECENT_EVENTS);}
-  snapshot(){return {version:PLUGIN_VERSION,connection:this.connection,connectionCode:this.connectionCode,config:this.cfg,groups:this.groups,conversationCount:this.histories.filter(h=>this.now()-h.updatedAt<this.cfg.idleMinutes*60000).length,gateway:mergeGatewaySnapshots(this.workerGateway,this.localGateway),jobs:this.jobs.filter(j=>j.finalEligible||j.state==='queued').concat(this.jobs.filter(j=>!j.finalEligible&&j.state!=='queued').slice(-24)).reverse().map(({id,groupId,senderId,imageCount,state,createdAt,code,slotReleased,finalEligible,taskId,runId,delivery})=>({id,groupId,senderId,imageCount,state,createdAt,code,slotReleased,finalEligible,taskId,runId,delivery,mode:'member'}))};}
+  snapshot(){return {version:PLUGIN_VERSION,connection:this.connection,connectionCode:this.connectionCode,config:this.cfg,groups:this.groups,conversationCount:this.histories.filter(h=>this.now()-h.updatedAt<this.cfg.idleMinutes*60000).length,gateway:mergeGatewaySnapshots(this.workerGateway,this.localGateway),jobs:this.jobs.filter(j=>j.finalEligible||j.state==='queued').concat(this.jobs.filter(j=>!j.finalEligible&&j.state!=='queued').slice(-24)).reverse().map(({id,chatType,groupId,senderId,imageCount,state,createdAt,code,slotReleased,finalEligible,taskId,runId,delivery})=>{const type=chatType==='c2c'?'c2c':'group';return {id,chatType:type,groupId:type==='group'?groupId:undefined,userId:type==='c2c'?senderId:undefined,targetId:type==='c2c'?senderId:groupId,senderId,imageCount,state,createdAt,code,slotReleased,finalEligible,taskId,runId,delivery,mode:'member'};})};}
   changed(){this.host.changed?.(this.snapshot());}
   save(){
     // Prepared file_info entries stay in memory for the current send only and
     // never reach the state store.
     const jobs=this.jobs.map(({text,preview,questionContent,preparedMedia,priorSentItems,claim,...j})=>j);
-    const data=JSON.parse(JSON.stringify({schema:5,jobs,groups:this.groups,histories:this.histories}));
+    const data=JSON.parse(JSON.stringify({schema:6,jobs,groups:this.groups,histories:this.histories}));
     const run=this.writeChain.then(()=>this.host.write(data));this.writeChain=run.catch(()=>{});return run;
   }
   async init(){
     const d=await this.host.read();if(!d){this.changed();return;}
-    if(![1,2,3,5].includes(d.schema)||!Array.isArray(d.jobs)||!Array.isArray(d.groups)||d.jobs.length>200)throw fault('STATE_UNSUPPORTED','插件数据不兼容，未覆盖或重放。');
+    if(![1,2,3,5,6].includes(d.schema)||!Array.isArray(d.jobs)||!Array.isArray(d.groups)||d.jobs.length>200)throw fault('STATE_UNSUPPORTED','插件数据不兼容，未覆盖或重放。');
     this.jobs=d.jobs;this.groups=d.groups.slice(-40);
-    if(d.schema===5) {
+    if(d.schema===5||d.schema===6) {
+      for(const j of this.jobs)if(j.chatType===undefined)j.chatType='group';
+      for(const h of d.histories||[])if(h.chatType===undefined)h.chatType='group';
       validateCurrentState(d);
       this.histories=d.histories;
       for(const j of this.jobs) {
@@ -52,14 +56,17 @@ export class BridgeController {
       }
     } else {
       this.histories=[];
-      for(const j of this.jobs) {j.legacy=true;j.finalEligible=false;if(!DONE.has(j.state)){j.state='uncertain';j.code='MIGRATED_LEGACY_REQUEST';}delete j.text;delete j.questionContent;delete j.preview;delete j.finalText;}
+      for(const j of this.jobs) {j.chatType='group';j.legacy=true;j.finalEligible=false;if(!DONE.has(j.state)){j.state='uncertain';j.code='MIGRATED_LEGACY_REQUEST';}delete j.text;delete j.questionContent;delete j.preview;delete j.finalText;}
     }
     await this.save();this.changed();
   }
   allows(){return true;}
-  matches(j){return this.cfg.enabled&&j.appId===this.cfg.appId&&!!j.sandbox===this.cfg.sandbox;}
+  matches(j){return this.cfg.enabled&&j.appId===this.cfg.appId&&!!j.sandbox===this.cfg.sandbox&&(this.chatType(j)!=='c2c'||privateAdmin(this.cfg.privateChat,j.senderId));}
+  privateRevoked(j){return this.chatType(j)==='c2c'&&(!this.cfg.privateChat.enabled||!privateAdmin(this.cfg.privateChat,j.senderId));}
   groupConfig(id){return this.cfg.groups.find(g=>g.groupOpenid===id);}
-  conversationKey(j){return JSON.stringify([this.host.botId||'bot1',j.appId,!!j.sandbox,j.groupId,j.senderId,j.configKey]);}
+  chatType(j){return j.chatType==='c2c'?'c2c':'group';}
+  configKeyFor(j){return this.chatType(j)==='c2c'?privateKey(this.cfg.privateChat):groupKey(this.groupConfig(j.groupId));}
+  conversationKey(j){return this.chatType(j)==='c2c'?JSON.stringify([this.host.botId||'bot1',j.appId,!!j.sandbox,'c2c',j.senderId,j.configKey]):JSON.stringify([this.host.botId||'bot1',j.appId,!!j.sandbox,j.groupId,j.senderId,j.configKey]);}
   bindTalk(j){
     const key=this.conversationKey(j), now=this.now(), idleMs=this.cfg.idleMinutes*60000;
     let h=this.histories.findLast(h=>h.key===key);
@@ -67,15 +74,46 @@ export class BridgeController {
       // Retire the old routing entry, not the previous task or its QQ requests.
       const remaining=this.histories.filter(h=>h.key!==key&&(now-h.updatedAt<idleMs||this.jobs.some(j=>j.talkId===h.id&&j.finalEligible)));
       if(remaining.length>=80)throw fault('SESSION_LIMIT','连续会话已满，未创建任务；请结束闲置会话。');
-      h={id:crypto.randomUUID(),key,groupId:j.groupId,senderId:j.senderId,updatedAt:now,accepted:false};
+      h={id:crypto.randomUUID(),key,chatType:this.chatType(j),appId:j.appId,sandbox:!!j.sandbox,groupId:this.chatType(j)==='group'?j.groupId:undefined,senderId:j.senderId,updatedAt:now,accepted:false};
       this.histories=[...remaining,h];
     }
     j.talkId=h.id;return h;
   }
   talkFor(j){return this.histories.find(h=>h.id===j.talkId);}
+  isPrivateAdmin(senderId){return privateAdmin(this.cfg.privateChat,senderId);}
+  historyIdentity(h){
+    if(h.appId!==undefined&&h.sandbox!==undefined)return {appId:h.appId,sandbox:!!h.sandbox};
+    try{const key=JSON.parse(h.key);if(Array.isArray(key)&&typeof key[1]==='string'&&typeof key[2]==='boolean')return {appId:key[1],sandbox:key[2]};}catch{}
+    return null;
+  }
+  taskScope(taskId){
+    if(!this.cfg.enabled)return null;
+    const job=this.jobs.find(j=>j.taskId===taskId&&j.chatType==='c2c');
+    if(job&&this.matches(job))return {kind:'private-admin',botId:this.host.botId||'bot1',senderId:job.senderId,taskId};
+    const hist=this.histories.find(h=>h.taskId===taskId&&h.chatType==='c2c');
+    if(hist){const id=this.historyIdentity(hist);if(id&&id.appId===this.cfg.appId&&!!id.sandbox===!!this.cfg.sandbox&&privateAdmin(this.cfg.privateChat,hist.senderId))return {kind:'private-admin',botId:this.host.botId||'bot1',senderId:hist.senderId,taskId};}
+    return null;
+  }
+  taskIdentity(taskId){
+    const job=this.jobs.find(j=>j.taskId===taskId&&j.chatType==='c2c');
+    if(job)return {appId:job.appId,sandbox:!!job.sandbox,senderId:job.senderId};
+    const hist=this.histories.find(h=>h.taskId===taskId&&h.chatType==='c2c');
+    if(!hist)return null;
+    const id=this.historyIdentity(hist);
+    return id?{...id,senderId:hist.senderId}:null;
+  }
+  async endGroupSession(groupOpenid){
+    if(typeof groupOpenid!=='string'||!CHAT_ID_RE.test(groupOpenid))throw fault('INVALID_GROUP_MESSAGE','群标识无效。');
+    const before=this.histories.length;
+    this.histories=this.histories.filter(h=>h.chatType==='c2c'||h.groupId!==groupOpenid);
+    let queued_failed=0;
+    for(const j of this.jobs)if(j.state==='queued'&&j.chatType!=='c2c'&&j.groupId===groupOpenid){j.state='failed';j.code='SESSION_UNAVAILABLE';delete j.text;queued_failed++;}
+    await this.save();this.changed();await this.pump();
+    return {bot_id:this.host.botId||'bot1',group_openid:groupOpenid,ended:before-this.histories.length,queued_failed};
+  }
   async configure(raw,reconnect=false){
     const old=this.cfg;this.cfg=configFrom(raw);const generation=++this.runtimeGeneration;
-    for(const j of this.jobs)if(!this.matches(j)&&!DONE.has(j.state)){j.state='cancelled';j.code='CONFIG_CHANGED';j.finalEligible=false;delete j.finalText;delete j.text;}
+    for(const j of this.jobs)if(!this.matches(j)&&!DONE.has(j.state)){j.state='cancelled';j.code=this.privateRevoked(j)?'PRIVATE_ADMIN_REVOKED':'CONFIG_CHANGED';j.finalEligible=false;delete j.finalText;delete j.text;}
     await this.save();if(generation!==this.runtimeGeneration)return this.snapshot();
     if(!this.cfg.enabled||!/^[0-9]{4,30}$/.test(this.cfg.appId)) {
       try{if(old.enabled||this.connectionEpoch)await this.host.node('qq/disconnect',{});this.connectionEpoch=null;this.connection=this.cfg.enabled?'needs_config':'idle';this.connectionCode=this.cfg.enabled?'CONFIG_REQUIRED':'';}catch(e){this.connection='error';this.connectionCode=e.code||'NODE_REQUEST_FAILED';}
@@ -91,6 +129,7 @@ export class BridgeController {
     if(!this.cfg.enabled){this.recordLocalFilter(m?.rawEventType,'bot_disabled');this.changed();return;}
     if(m.appId!==this.cfg.appId){this.recordLocalFilter(m?.rawEventType,'app_id_mismatch');this.changed();return;}
     if(m.senderIsBot){this.recordLocalFilter(m?.rawEventType,'sender_is_bot');this.changed();return;}
+    if(m.kind==='c2c'){await this.acceptPrivate(m);return;}
     if(m.kind!=='group'){this.recordLocalFilter(m?.rawEventType,'non_group');this.changed();return;}
     if(m.rawEventType!=='GROUP_AT_MESSAGE_CREATE'){this.recordLocalFilter(m?.rawEventType,'unsupported_event_type');this.changed();return;}
     if(![m.messageId,m.groupId,m.senderId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)){this.recordLocalFilter(m.rawEventType,'invalid_identifiers');this.changed();return;}
@@ -110,21 +149,46 @@ export class BridgeController {
     const newSession=/^\/new(?:\s|$)/.test(commandText);
     const text=newSession?commandText.slice(4).trim():rawText;
     const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
-    const j={id,appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,...newSession?{newSession}: {},state:'queued',finalEligible:false,...cfg?{projectId:cfg.projectId,route:cfg.route,quiet:cfg.quiet,quietPermission:cfg.quietPermission,...cfg.quietGrant?{quietGrant:cfg.quietGrant}:{},configKey:groupKey(cfg)}:{}};
+    const j={id,chatType:'group',appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,...newSession?{newSession}: {},state:'queued',finalEligible:false,...cfg?{projectId:cfg.projectId,route:cfg.route,quiet:cfg.quiet,quietPermission:cfg.quietPermission,...cfg.quietGrant?{quietGrant:cfg.quietGrant}:{},configKey:groupKey(cfg)}:{}};
     if(!cfg?.projectId||!cfg.route){j.state='failed';j.code='GROUP_CONFIG_REQUIRED';this.recordLocalFilter(m.rawEventType,'group_config_required');}
     else if((!newSession&&!text&&!imageCount)||rawText.length>12000||(m.hasAttachments&&(!imageCount||m.attachmentCode))){j.state='failed';j.code=m.attachmentCode||'QUESTION_CONTENT_INVALID';this.recordLocalFilter(m.rawEventType,j.code.toLowerCase());}
     else if(this.jobs.filter(j=>['queued','sending'].includes(j.state)).length>=12){j.state='failed';j.code='QUEUE_FULL';this.recordLocalFilter(m.rawEventType,'queue_full');}
     this.jobs.push(j);await this.save();this.changed();await this.pump();
   }
-  prompt(j){return JSON.stringify({request_id:j.id,question:j.text});}
+  async acceptPrivate(m){
+    if(!this.cfg.enabled){this.recordLocalFilter(m?.rawEventType,'bot_disabled');this.changed();return;}
+    if(m.appId!==this.cfg.appId){this.recordLocalFilter(m?.rawEventType,'app_id_mismatch');this.changed();return;}
+    if(m.senderIsBot){this.recordLocalFilter(m?.rawEventType,'sender_is_bot');this.changed();return;}
+    if(m.rawEventType!=='C2C_MESSAGE_CREATE'){this.recordLocalFilter(m?.rawEventType,'unsupported_event_type');this.changed();return;}
+    if(typeof m.messageId!=='string'||!m.messageId.trim()||m.messageId.length>160||typeof m.senderId!=='string'||!CHAT_ID_RE.test(m.senderId)){this.recordLocalFilter(m.rawEventType,'invalid_identifiers');this.changed();return;}
+    if(!this.cfg.privateChat.enabled){this.recordLocalFilter(m.rawEventType,'private_chat_disabled');this.changed();return;}
+    if(!privateAdmin(this.cfg.privateChat,m.senderId)){this.recordLocalFilter(m.rawEventType,'private_admin_denied');this.changed();return;}
+    const messageAt=Date.parse(m.timestamp);
+    if(!Number.isFinite(messageAt)||messageAt<this.now()-86400000||messageAt>this.now()+60000){this.recordLocalFilter(m.rawEventType,'event_time_invalid');this.connectionCode='EVENT_TIME_INVALID';this.changed();return;}
+    this.jobs=this.jobs.filter(j=>j.finalEligible||j.state==='uncertain'||!DONE.has(j.state)||j.createdAt>=this.now()-86400000);
+    const id='qq:'+await digest([this.host.botId||'bot1',m.appId,this.cfg.sandbox,'c2c',m.senderId,m.messageId]);
+    if(this.jobs.some(j=>j.id===id)){this.recordLocalFilter(m.rawEventType,'duplicate_message');this.changed();return;}
+    if(this.jobs.length>=200){this.recordLocalFilter(m.rawEventType,'inbox_full');this.connectionCode='INBOX_FULL';this.changed();await this.save();return;}
+    const pc=this.cfg.privateChat,rawText=typeof m.text==='string'?m.text.trim():'';
+    const newSession=/^\/new(?:\s|$)/.test(rawText);
+    const text=newSession?rawText.slice(4).trim():rawText;
+    const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
+    const j={id,chatType:'c2c',appId:m.appId,sandbox:this.cfg.sandbox,senderId:m.senderId,messageId:m.messageId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,...newSession?{newSession}:{},state:'queued',finalEligible:false,admin:true,projectId:pc.projectId,route:pc.route,quiet:pc.quiet===true,quietPermission:pc.quietPermission||'follow',...pc.quietGrant?{quietGrant:pc.quietGrant}:{},configKey:privateKey(pc)};
+    if(!pc.projectId||!pc.route){j.state='failed';j.code='PRIVATE_CHAT_CONFIG_REQUIRED';this.recordLocalFilter(m.rawEventType,'private_chat_config_required');}
+    else if((!newSession&&!text&&!imageCount)||rawText.length>12000||(m.hasAttachments&&(!imageCount||m.attachmentCode))){j.state='failed';j.code=m.attachmentCode||'QUESTION_CONTENT_INVALID';this.recordLocalFilter(m.rawEventType,j.code.toLowerCase());}
+    else if(this.jobs.filter(j=>['queued','sending'].includes(j.state)).length>=12){j.state='failed';j.code='QUEUE_FULL';this.recordLocalFilter(m.rawEventType,'queue_full');}
+    this.jobs.push(j);await this.save();this.changed();await this.pump();
+  }
+  prompt(j){return this.chatType(j)==='c2c'?JSON.stringify({request_id:j.id,question:j.text,channel:'c2c',bot_id:this.host.botId||'bot1',sender_id:j.senderId,admin:true}):JSON.stringify({request_id:j.id,question:j.text});}
   async pump(){
     // Serialize only Host submissions. Once accepted, the native task owns
     // execution order; a missing final QQ answer must never hold new inputs.
     if(this.pumping||!this.cfg.enabled||this.connection!=='connected')return;
     const j=this.jobs.find(j=>j.state==='queued');if(!j)return;this.pumping=true;
-    const guard=()=>{if(!this.jobs.includes(j)||!this.matches(j)||j.state==='cancelled'||j.state==='failed')throw fault('CONFIG_CHANGED','原机器人配置已改变，未发送。');if(groupKey(this.groupConfig(j.groupId))!==j.configKey)throw fault('GROUP_CONFIG_CHANGED','群项目、模型或静默设置已改变。');};
+    const guard=()=>{if(!this.jobs.includes(j)||j.state==='cancelled'||j.state==='failed')throw fault('CONFIG_CHANGED','原机器人配置已改变，未发送。');if(!this.matches(j))throw fault(this.privateRevoked(j)?'PRIVATE_ADMIN_REVOKED':'CONFIG_CHANGED',this.privateRevoked(j)?'私聊 Admin 授权已撤销，未发送。':'原机器人配置已改变，未发送。');if(this.configKeyFor(j)!==j.configKey)throw fault(this.chatType(j)==='c2c'?'PRIVATE_CHAT_CONFIG_CHANGED':'GROUP_CONFIG_CHANGED',this.chatType(j)==='c2c'?'私聊项目、模型或开关已改变。':'群项目、模型或静默设置已改变。');};
     try{
-      const current=this.groupConfig(j.groupId);if(groupKey(current)!==j.configKey)throw fault('GROUP_CONFIG_CHANGED','群项目、模型或静默设置已改变，请重新 @。');
+      if(!this.matches(j))throw fault(this.privateRevoked(j)?'PRIVATE_ADMIN_REVOKED':'CONFIG_CHANGED',this.privateRevoked(j)?'私聊 Admin 授权已撤销，未发送。':'原机器人配置已改变，未发送。');
+      const current=this.configKeyFor(j);if(current!==j.configKey)throw fault(this.chatType(j)==='c2c'?'PRIVATE_CHAT_CONFIG_CHANGED':'GROUP_CONFIG_CHANGED',this.chatType(j)==='c2c'?'私聊项目、模型或开关已改变，请重新发送。':'群项目、模型或静默设置已改变，请重新 @。');
       const resetOnly=j.newSession===true&&!j.text&&!j.imageCount;
       if(j.newSession===true){
         // Apply the reset in queue order, before any project or image preflight.
@@ -147,10 +211,10 @@ export class BridgeController {
         j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;delete j.text;
         // Reserve the first passive sequence even if the receipt response is lost.
         const epoch=this.connectionEpoch;
-        j.ackReserved=true;
+        j.ackReserved=j.chatType!=='c2c';
         await this.save();
-        if(j.state==='waiting'&&!j.claim&&this.matches(j)&&this.connection==='connected'&&this.connectionEpoch===epoch
-          &&groupKey(this.groupConfig(j.groupId))===j.configKey){
+        if(j.chatType!=='c2c'&&j.state==='waiting'&&!j.claim&&this.matches(j)&&this.connection==='connected'&&this.connectionEpoch===epoch
+          &&this.configKeyFor(j)===j.configKey){
           // The receipt must never block another submission or trigger active delivery.
           void this.host.node('qq/ack',{appId:j.appId,sandbox:j.sandbox,epoch,groupId:j.groupId,
             messageId:j.messageId,msgIdx:j.msgIdx,senderId:j.senderId}).catch(()=>{});
@@ -160,22 +224,24 @@ export class BridgeController {
     finally{this.targetFlight=null;this.pumping=false;this.changed();}
     await this.pump();
   }
-  async forCaller(id,session){if(this.targetFlight)await this.targetFlight.catch(()=>{});const j=this.jobs.find(j=>j.id===id);if(!j||j.legacy||!session||j.taskId!==session)throw fault('QUESTION_FORBIDDEN','仅接收原问题的任务可处理本请求。');return j;}
-  async question(id,session){const j=await this.forCaller(id,session);const policy=this.outboundPolicyFor(j.groupId);return {request_id:j.id,group_id:j.groupId,sender_id:j.senderId,state:j.state,code:j.code,image_count:j.imageCount,allow_send_images:policy.allowImages,allow_send_files:policy.allowFiles};}
-  outboundPolicyFor(groupId){return outboundPolicy(this.groupConfig(groupId));}
+  async forCaller(id,session){if(this.targetFlight)await this.targetFlight.catch(()=>{});const j=this.jobs.find(j=>j.id===id);if(!j||j.legacy||!session||j.taskId!==session)throw fault('QUESTION_FORBIDDEN','仅接收原问题的任务可处理本请求。');if(this.chatType(j)==='c2c'&&!this.matches(j))throw fault('PRIVATE_ADMIN_REVOKED','私聊 Admin 授权已撤销或机器人配置已改变，未处理。');return j;}
+  async question(id,session){const j=await this.forCaller(id,session);const policy=this.outboundPolicyFor(j);const common={request_id:j.id,chat_type:this.chatType(j),sender_id:j.senderId,state:j.state,code:j.code,image_count:j.imageCount,allow_send_images:policy.allowImages,allow_send_files:policy.allowFiles};return this.chatType(j)==='c2c'?{...common,user_openid:j.senderId}:{...common,group_id:j.groupId};}
+  outboundPolicyFor(j){return this.chatType(j)==='c2c'?privateOutboundPolicy(this.cfg.privateChat):outboundPolicy(this.groupConfig(j.groupId));}
   async cleanupOutbound(catalog){
     const refs=(catalog?.handoffs||[]).map(f=>f.ref);
     if(!refs.length||typeof this.host.cleanupHandoff!=='function')return;
     try{await this.host.cleanupHandoff(refs);}catch{}
   }
-  async assertOutboundAllowed(catalog,policy){
-    if(catalog.handoffs.length&&!policy.allowFiles){await this.cleanupOutbound(catalog);throw fault('GROUP_FILE_SEND_DISABLED',mediaErrorMessage('GROUP_FILE_SEND_DISABLED'));}
-    if(catalog.media.length&&!policy.allowImages&&!policy.allowFiles){await this.cleanupOutbound(catalog);throw fault('GROUP_IMAGE_SEND_DISABLED',mediaErrorMessage('GROUP_IMAGE_SEND_DISABLED'));}
+  async assertOutboundAllowed(catalog,policy,j){
+    const c2c=this.chatType(j)==='c2c',fileCode=c2c?'C2C_FILE_SEND_DISABLED':'GROUP_FILE_SEND_DISABLED',imageCode=c2c?'C2C_IMAGE_SEND_DISABLED':'GROUP_IMAGE_SEND_DISABLED';
+    if(catalog.handoffs.length&&!policy.allowFiles){await this.cleanupOutbound(catalog);throw fault(fileCode,mediaErrorMessage(fileCode));}
+    if(catalog.media.length&&!policy.allowImages&&!policy.allowFiles){await this.cleanupOutbound(catalog);throw fault(imageCode,mediaErrorMessage(imageCode));}
   }
   async prepareOutbound(j,catalog,policy){
     if(typeof this.host.prepareMedia!=='function')throw fault('STORAGE_UNSUPPORTED',mediaErrorMessage('STORAGE_UNSUPPORTED'));
     let result;
-    try{result=await this.host.prepareMedia({appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,groupId:j.groupId,requestId:j.id,allowImages:policy.allowImages,allowFiles:policy.allowFiles,attachments:catalog.media,cindy_handoff_files:catalog.handoffs});}
+    const c2c=this.chatType(j)==='c2c';
+    try{result=await this.host.prepareMedia({appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,...(c2c?{scope:'c2c',targetId:j.senderId,senderId:j.senderId}:{groupId:j.groupId}),requestId:j.id,allowImages:policy.allowImages,allowFiles:policy.allowFiles,attachments:catalog.media,cindy_handoff_files:catalog.handoffs});}
     // An IPC failure can happen before the worker's own finally runs; reclaim
     // the one-shot copies here as well (host delete is idempotent).
     catch(error){await this.cleanupOutbound(catalog);throw error;}
@@ -193,15 +259,16 @@ export class BridgeController {
       if(final.length>1800)throw fault('REPLY_TOO_LONG','请将最终答案缩短到1800字符以内。');
       const continuation=j.state==='replied';
       if(!continuation&&(!j.finalEligible||j.state!=='waiting'))throw fault('QUESTION_NOT_WAITING','此请求不能重复发送，请查看原状态。');
-      if(!this.matches(j))throw fault('CONFIG_CHANGED','原机器人已暂停或更换，未发送。');
+      if(!this.matches(j))throw fault(this.privateRevoked(j)?'PRIVATE_ADMIN_REVOKED':'CONFIG_CHANGED',this.privateRevoked(j)?'私聊 Admin 授权已撤销，未发送。':'原机器人已暂停或更换，未发送。');
       // Text-only duplicates keep the exact 1.8 semantics; media duplicates are
       // recognized by a content catalog key before any QQ upload happens.
       if(continuation&&!catalog.count&&j.finalFingerprint===await digest(final))return {sent:true,duplicate:true,request_id:id,message_id:j.replyId,delivery:j.delivery};
       const catalogKey=catalog.count?await digest([final,catalog.identity]):undefined;
       if(continuation&&catalogKey&&j.finalCatalogKey===catalogKey){await this.cleanupOutbound(catalog);return {sent:true,duplicate:true,request_id:id,message_id:j.replyId,delivery:j.delivery};}
-      const policy=this.outboundPolicyFor(j.groupId);
-      if(catalog.count)await this.assertOutboundAllowed(catalog,policy);
+      const policy=this.outboundPolicyFor(j);
+      if(catalog.count)await this.assertOutboundAllowed(catalog,policy,j);
       const media=catalog.count?await this.prepareOutbound(j,catalog,policy):[];
+      if(!this.matches(j))throw fault(this.privateRevoked(j)?'PRIVATE_ADMIN_REVOKED':'CONFIG_CHANGED',this.privateRevoked(j)?'私聊 Admin 授权已撤销，未发送。':'原机器人已暂停或更换，未发送。');
       const fingerprint=media.length?await digest([final,media.map(i=>[i.kind,i.sha256,i.fileName])]):await digest(final);
       if(continuation&&j.finalFingerprint===fingerprint)return {sent:true,duplicate:true,request_id:id,message_id:j.replyId,delivery:j.delivery};
       const startSeq=continuation?(j.replySeq||1)+1:(j.ackReserved?2:1);
@@ -215,14 +282,14 @@ export class BridgeController {
     finally{delete j.claim;delete j.preparedMedia;delete j.priorSentItems;this.changed();await this.pump();}
   }
   async deliver(j,stage,fromIndex=0){
-    const guard=()=>{if(!this.matches(j)||!this.jobs.includes(j))throw fault('CONFIG_CHANGED','原机器人已改变，未发送。');};
+    const guard=()=>{if(!this.jobs.includes(j))throw fault('CONFIG_CHANGED','原机器人已改变，未发送。');if(!this.matches(j))throw fault(this.privateRevoked(j)?'PRIVATE_ADMIN_REVOKED':'CONFIG_CHANGED',this.privateRevoked(j)?'私聊 Admin 授权已撤销，未发送。':'原机器人已改变，未发送。');};
     const media=Array.isArray(j.preparedMedia)?j.preparedMedia:[];
     const hasText=typeof j.finalText==='string'&&j.finalText.length>0;
     const count=(hasText?1:0)+media.length;
-    const startSeq=j.replySeq||1;
+    const startSeq=j.replySeq||1,c2c=this.chatType(j)==='c2c';
     let result;
-    try{guard();result=await this.host.node(stage==='reply'?'qq/reply':'qq/final-active',{appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,requestId:j.id,groupId:j.groupId,messageId:j.messageId,senderId:j.senderId,replySeq:startSeq,msgIdx:j.replyId?j.replyRef:j.msgIdx,text:hasText?j.finalText:'',media,fromIndex});}
-    catch(e){j.state=['CONFIG_CHANGED','QQ_NOT_CONNECTED','INVALID_REPLY','INVALID_MEDIA','GROUP_IMAGE_SEND_DISABLED','GROUP_FILE_SEND_DISABLED','FINAL_STATE_REQUIRED','FINAL_INBOX_FULL','PERMISSION_DENIED'].includes(e.code)?'failed':'uncertain';j.code=e.code||'QQ_SEND_UNCERTAIN';j.finalEligible=false;delete j.finalText;delete j.finalMediaCount;delete j.finalCatalogKey;await this.save();throw fault(j.code,'最终发送未确认，请查看插件状态与原群；不会重发。');}
+    try{guard();result=await this.host.node(stage==='reply'?'qq/reply':'qq/final-active',{appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,requestId:j.id,chatType:this.chatType(j),scope:c2c?'c2c':'group',...(c2c?{senderId:j.senderId}:{groupId:j.groupId}),messageId:j.messageId,senderId:j.senderId,replySeq:startSeq,msgIdx:j.replyId?j.replyRef:j.msgIdx,text:hasText?j.finalText:'',media,fromIndex});}
+    catch(e){if(j.state==='cancelled')throw e;j.state=['CONFIG_CHANGED','PRIVATE_ADMIN_REVOKED','PRIVATE_CHAT_CONFIG_CHANGED','QQ_NOT_CONNECTED','INVALID_REPLY','INVALID_MEDIA','GROUP_IMAGE_SEND_DISABLED','GROUP_FILE_SEND_DISABLED','C2C_IMAGE_SEND_DISABLED','C2C_FILE_SEND_DISABLED','FINAL_STATE_REQUIRED','FINAL_INBOX_FULL','PERMISSION_DENIED'].includes(e.code)?'failed':'uncertain';j.code=e.code||'QQ_SEND_UNCERTAIN';j.finalEligible=false;delete j.finalText;delete j.finalMediaCount;delete j.finalCatalogKey;await this.save();throw fault(j.code,'最终发送未确认，请查看插件状态与原会话；不会重发。');}
     if(result?.sent===true&&typeof result.messageId==='string'&&result.messageId.trim()&&result.messageId.length<=512){
       const sentItems=[...(Array.isArray(j.priorSentItems)?j.priorSentItems:[]),...(Array.isArray(result.sentItems)?result.sentItems:[])];
       const lastRef=sentItems.map(i=>i.refIdx).filter(Boolean).at(-1)??(typeof result.refIdx==='string'&&result.refIdx?result.refIdx:undefined);
@@ -245,6 +312,7 @@ export class BridgeController {
   async status(state,code='',epoch){if(epoch!==undefined&&epoch!==this.connectionEpoch)return;if(!this.cfg.enabled&&state!=='idle')return;this.connection=state;this.connectionCode=code;this.changed();await this.pump();}
   async tick(){
     let dirty=false;
+    for(const j of this.jobs)if(this.chatType(j)==='c2c'&&!DONE.has(j.state)&&!this.matches(j)){j.state='cancelled';j.code='PRIVATE_ADMIN_REVOKED';j.finalEligible=false;delete j.finalText;delete j.text;dirty=true;}
     for(const j of this.jobs.filter(j=>j.state==='waiting')) {
       if(j.runId&&this.host.getRun)try{const run=await this.host.getRun(j.runId);if(j.state==='waiting'&&j.finalEligible&&this.jobs.includes(j)&&run.runId===j.runId&&run.taskId===j.taskId&&['completed','failed','cancelled','interrupted'].includes(run.status)&&(!j.slotReleased||j.blockMember!==false||j.code!=='MODEL_ENDED_WITHOUT_REPLY')){j.slotReleased=true;j.blockMember=false;j.code='MODEL_ENDED_WITHOUT_REPLY';dirty=true;if(j.quiet)this.host.warnQuiet?.();}}catch{}
       // Per-bot wait-notice delay (default 20 minutes) keeps slow requests from paging the owner early.

@@ -86,6 +86,35 @@ export class BridgeFleet {
     try { await run; } finally { this.repairing = false; }
   }
   async tick() { await this.recover(); for (const b of this.controllers.values()) await b.tick(); }
+  taskScope(sessionId) {
+    for (const b of this.controllers.values()) { const scope = b.taskScope(sessionId); if (scope) return scope; }
+    return null;
+  }
+  taskIdentity(taskId) {
+    for (const b of this.controllers.values()) { const identity = b.taskIdentity(taskId); if (identity) return identity; }
+    return null;
+  }
+  knownGroups(id) {
+    const b = this.controllers.get(id), cfg = this.config.bots.find(x => x.id === id);
+    return new Set([...(cfg?.groups || []).map(g => g.groupOpenid), ...(b?.groups || []).map(g => g.id)]);
+  }
+  knowsGroup(id, groupId) { return this.knownGroups(id).has(groupId); }
+  configuredGroup(id, groupId) { const cfg = this.config.bots.find(x => x.id === id); return !!cfg?.groups?.some(g => g.groupOpenid === groupId); }
+  adminView(id) {
+    const b = this.controllers.get(id), cfg = this.config.bots.find(x => x.id === id);
+    if (!b || !cfg) throw fault('BOT_CONFIG_INVALID', '机器人不存在。');
+    const groups = new Map();
+    for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || '', configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, quiet: g.quiet === true });
+    for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: '', configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, quiet: false });
+    const pc = cfg.privateChat || {};
+    return { id: cfg.id, name: cfg.name, connection: b.connection, connectionCode: b.connectionCode, config: { appId: cfg.appId, enabled: cfg.enabled, sandbox: cfg.sandbox, privateChat: { enabled: pc.enabled === true, project_configured: !!pc.projectId, route_configured: !!pc.route, model: pc.route?.model || '', effort: pc.route?.effort || '', admin_whitelist_count: Array.isArray(pc.adminOpenids) ? pc.adminOpenids.length : 0, allow_send_images: pc.allowSendImages !== false, allow_send_files: pc.allowSendFiles !== false } }, groups: [...groups.values()], conversation_count: b.histories.filter(h => b.now() - h.updatedAt < cfg.idleMinutes * 60000).length, jobs: { queued: b.jobs.filter(j => j.state === 'queued').length, waiting: b.jobs.filter(j => j.state === 'waiting').length, total: b.jobs.length } };
+  }
+  async endGroupSession(id, groupId) {
+    const b = this.controllers.get(id);
+    if (!b) throw fault('BOT_CONFIG_INVALID', '机器人不存在。');
+    if (!this.knowsGroup(id, groupId)) throw fault('GROUP_NOT_FOUND', '该群不属于此机器人。');
+    return b.endGroupSession(groupId);
+  }
   async clearHistory(id) {
     const b = this.controllers.get(id);
     if (!b) throw fault("BOT_CONFIG_INVALID", "机器人编号无效。");

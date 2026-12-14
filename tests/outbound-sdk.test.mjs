@@ -129,3 +129,45 @@ test('pinned SDK sends a quoted passive receipt then answers the same original w
     assert.equal(bodies[1].markdown.content,'<qqbot-at-user id="member" /> answer');
   } finally {await new Promise(resolve=>server.close(resolve));}
 });
+
+test('pinned SDK sends C2C text and media to the user path without any group target', async () => {
+  const { server, requests, base } = await sdkServer();
+  try {
+    const api = new QQBot({ appId: '12345', appSecret: 'local-test-secret', markdownSupport: false, baseUrl: base, tokenBaseUrl: base });
+    const hash = sha256(png);
+    const files = new Map([['cindy-media://blobs/' + hash + '.png', png]]);
+    const bridge = bridgeFor(api, files);
+    const { items } = await bridge.prepareMedia({ appId: '12345', sandbox: false, epoch: 'epoch', scope: 'c2c', targetId: 'user-1', senderId: 'user-1', requestId: 'r-c2c', allowImages: true, allowFiles: true, attachments: [hash] });
+    assert.equal(items[0].kind, 'image');
+    const upload = requests.find(request => request.path === '/v2/users/user-1/files');
+    assert.ok(upload);
+    assert.deepEqual({ file_type: upload.body.file_type, srv_send_msg: upload.body.srv_send_msg }, { file_type: 1, srv_send_msg: false });
+    const media = { kind: 'image', fileInfo: 'FI-c2c', fileName: 'x.png', sha256: 'a'.repeat(64) };
+    const sent = await bridge.sendFinal({ appId: '12345', sandbox: false, epoch: 'epoch', chatType: 'c2c', scope: 'c2c', senderId: 'user-1', messageId: 'ROBOT-in', msgIdx: 'REF0', requestId: 'r-c2c', replySeq: 1, text: 'hi', media: [media] }, 'reply');
+    assert.equal(sent.sent, true);
+    const messages = requests.filter(request => request.path === '/v2/users/user-1/messages');
+    assert.equal(messages.length, 2);
+    assert.deepEqual(mediaBody(messages[0].body), { msgId: 'ROBOT-in', msg_type: 0, content: 'hi', message_reference: { message_id: 'REF0' }, msg_seq: 1 });
+    assert.equal(messages[0].body.markdown, undefined);
+    assert.deepEqual(mediaBody(messages[1].body), { msgId: 'ROBOT-in', msg_type: 7, media: { file_info: 'FI-c2c' }, msg_seq: 2 });
+    assert.ok(!requests.some(request => request.path.startsWith('/v2/groups/')));
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('C2C platform rejection is trusted and allows exactly one proactive fallback', async () => {
+  const calls = [];
+  const bot = { on() {}, start() {}, stop() {}, uploadMedia: async () => ({ file_info: 'FI' }), send: async options => { calls.push(options); if (calls.length === 1) throw Object.assign(new Error('private detail'), { name: 'ApiError', httpStatus: 400, path: '/v2/users/user-1/messages', bizCode: 40034005 }); return { id: 'active-id' }; } };
+  const bridge = new QQClientBridge(() => bot, () => {});
+  bridge.connect({ appId: '12345', sandbox: false, epoch: 'epoch' }, 'local-test-secret');
+  bridge.status('connected');
+  const params = { appId: '12345', sandbox: false, epoch: 'epoch', chatType: 'c2c', scope: 'c2c', senderId: 'user-1', messageId: 'ROBOT-in', msgIdx: 'REF0', requestId: 'r-c2c-reject', replySeq: 1, text: 'same', media: [] };
+  const rejected = await bridge.reply(params);
+  assert.equal(rejected.outcome, 'rejected');
+  const active = await bridge.finalActive(params);
+  assert.equal(active.sent, true);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].target, { scope: 'c2c', targetId: 'user-1', msgId: 'ROBOT-in' });
+  assert.deepEqual(calls[1].target, { scope: 'c2c', targetId: 'user-1' });
+  assert.equal(calls[0].content, 'same');
+  assert.equal(calls[1].content, 'same');
+});

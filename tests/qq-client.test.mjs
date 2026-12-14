@@ -35,3 +35,15 @@ test('receipt only quotes the original or mentions the author and rejects stale 
   await assert.rejects(h.bridge.acknowledge({...params,epoch:'stale'}),{code:'QQ_NOT_CONNECTED'});
   assert.equal(h.calls.length,2);
 });
+
+test('C2C events forward the trusted user identity and never invent a group id', async () => {
+  const h = await fixture();
+  h.bot.emit('message', {}, { kind: 'c2c', rawEventType: 'C2C_MESSAGE_CREATE', senderId: 'user-1', messageId: 'dm-1', content: '你好', timestamp: '2026-11-07T00:00:00Z', msgIdx: 'REFIDX_dm', raw: { private: 'DO_NOT_LEAK' } });
+  const event = h.events.find(e => e.method === 'qq/message');
+  assert.equal(event.params.kind, 'c2c');
+  assert.equal(event.params.chatType, 'c2c');
+  assert.equal(event.params.senderId, 'user-1');
+  assert.equal(event.params.groupId, undefined);
+  assert.equal(event.params.msgIdx, 'REFIDX_dm');
+  assert.ok(!JSON.stringify(h.events).includes('DO_NOT_LEAK'));
+});

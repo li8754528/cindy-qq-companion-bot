@@ -1,7 +1,7 @@
 import { fault } from "./controller.mjs";
 // Keep every worker response comfortably under the host's 1 MiB stdio limit.
 export async function collectImages(node, job, epoch) {
-  const info = await node("qq/images", { appId: job.appId, requestId: job.id, groupId: job.groupId, messageId: job.messageId, epoch });
+  const info = await node("qq/images", { appId: job.appId, requestId: job.id, ...(job.chatType === "c2c" ? { chatType: "c2c", senderId: job.senderId } : { groupId: job.groupId }), messageId: job.messageId, epoch });
   if (typeof info?.transferId !== "string") throw fault("IMAGE_TRANSFER_INVALID", "图片传输未能开始。");
   try {
     if (!Array.isArray(info.images) || info.images.length !== job.imageCount || info.images.length > 4 || info.images.some(i => !Number.isSafeInteger(i.bytes) || i.bytes < 1 || i.bytes > 5 * 1024 * 1024) || info.images.reduce((n, i) => n + i.bytes, 0) > 20 * 1024 * 1024) throw fault("IMAGE_TRANSFER_INVALID", "图片数量或大小无效。");

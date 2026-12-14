@@ -127,12 +127,12 @@ function uploadError(error) {
   return fault("QQ_UPLOAD_FAILED", "QQ 上传未完成，消息未发送；请稍后重新发送。");
 }
 
-async function uploadItem(bot, groupId, item, onProgress) {
+async function uploadItem(bot, scope, targetId, item, onProgress) {
   const fileType = item.kind === "image" ? MediaFileType.IMAGE : MediaFileType.FILE;
   let result;
   try {
-    // srvSendMsg stays false: prepare-time upload must never post to the group.
-    result = await bot.uploadMedia({ target: { scope: "group", targetId: groupId }, fileType, buffer: item.buffer, fileName: item.fileName, srvSendMsg: false,
+    // srvSendMsg stays false: prepare-time upload must never post to the chat.
+    result = await bot.uploadMedia({ target: { scope, targetId }, fileType, buffer: item.buffer, fileName: item.fileName, srvSendMsg: false,
       ...(typeof onProgress === "function" ? { onProgress: () => onProgress() } : {}) });
   } catch (error) { throw uploadError(error); }
   if (!result || typeof result.file_info !== "string" || !result.file_info || result.file_info.length > 4096) throw fault("QQ_UPLOAD_FAILED", "QQ 上传回执无效，未发送。");
@@ -143,7 +143,11 @@ async function uploadItem(bot, groupId, item, onProgress) {
  * Read, gate and upload every catalog entry serially. Each buffer is dropped
  * as soon as file_info is minted, so peak memory stays at one file.
  */
-export async function prepareOutboundMedia({ bot, groupId, catalog, allowImages, allowFiles, call, notify }) {
+export async function prepareOutboundMedia({ bot, scope = "group", targetId, groupId, catalog, allowImages, allowFiles, call, notify }) {
+  const chatScope = scope === "c2c" ? "c2c" : "group";
+  const resolvedTarget = targetId || groupId;
+  const imageDisabledCode = chatScope === "c2c" ? "C2C_IMAGE_SEND_DISABLED" : "GROUP_IMAGE_SEND_DISABLED";
+  const fileDisabledCode = chatScope === "c2c" ? "C2C_FILE_SEND_DISABLED" : "GROUP_FILE_SEND_DISABLED";
   const entries = [
     ...catalog.media.map(hash => ({ type: "media", hash })),
     ...catalog.handoffs.map(file => ({ type: "handoff", file })),
@@ -158,12 +162,12 @@ export async function prepareOutboundMedia({ bot, groupId, catalog, allowImages,
     const source = entry.type === "media"
       ? await readMedia(call, entry.hash, onChunk)
       : await readHandoff(call, entry.file, onChunk);
-    // Exact type is only known after probing; enforce the per-group switch
-    // before any QQ upload happens.
-    if (source.kind === "image" && !allowImages) throw fault("GROUP_IMAGE_SEND_DISABLED", "目标群未开启图片发送，请在插件设置中为该群勾选「允许发送图片」。");
-    if (source.kind === "file" && !allowFiles) throw fault("GROUP_FILE_SEND_DISABLED", "目标群未开启文件/文档发送，请在插件设置中为该群勾选「允许发送文件/文档」。");
+    // Exact type is only known after probing; enforce the chat switch before
+    // any QQ upload happens.
+    if (source.kind === "image" && !allowImages) throw fault(imageDisabledCode, chatScope === "c2c" ? "私聊未开启图片发送，请在插件设置中为私聊勾选「允许私聊发送图片」。" : "目标群未开启图片发送，请在插件设置中为该群勾选「允许发送图片」。");
+    if (source.kind === "file" && !allowFiles) throw fault(fileDisabledCode, chatScope === "c2c" ? "私聊未开启文件/文档发送，请在插件设置中为私聊勾选「允许私聊发送文件/文档」。" : "目标群未开启文件/文档发送，请在插件设置中为该群勾选「允许发送文件/文档」。");
     notify?.({ stage: "upload", index, total: entries.length });
-    const fileInfo = await uploadItem(bot, groupId, source, () => notify?.({ stage: "upload", index, total: entries.length }));
+    const fileInfo = await uploadItem(bot, chatScope, resolvedTarget, source, () => notify?.({ stage: "upload", index, total: entries.length }));
     items.push({ kind: source.kind, fileInfo, fileName: source.fileName, bytes: source.buffer.length, sha256: source.sha256 });
     source.buffer = null;
   }

@@ -154,21 +154,24 @@ export class QQClientBridge {
       if (!current()) return;
       if (!msg || typeof msg !== "object") { this.gateway.recordInboundFiltered("UNKNOWN", "malformed_message"); this.emitGateway(); return; }
       if (msg.senderIsBot) { this.gateway.recordInboundFiltered(msg.rawEventType, "sender_is_bot", msg.kind); this.emitGateway(); return; }
-      if (msg.kind !== "group") { this.gateway.recordInboundFiltered(msg.rawEventType, "non_group", msg.kind); this.emitGateway(); return; }
-      if (msg.rawEventType !== "GROUP_AT_MESSAGE_CREATE") { this.gateway.recordInboundFiltered(msg.rawEventType, "unsupported_event_type", msg.kind); this.emitGateway(); return; }
+      const chatType = msg.kind === "c2c" ? "c2c" : msg.kind === "group" ? "group" : "";
+      if (!chatType) { this.gateway.recordInboundFiltered(msg.rawEventType, "non_group", msg.kind); this.emitGateway(); return; }
+      if (chatType === "group" && msg.rawEventType !== "GROUP_AT_MESSAGE_CREATE") { this.gateway.recordInboundFiltered(msg.rawEventType, "unsupported_event_type", msg.kind); this.emitGateway(); return; }
+      if (chatType === "c2c" && msg.rawEventType !== "C2C_MESSAGE_CREATE") { this.gateway.recordInboundFiltered(msg.rawEventType, "unsupported_event_type", msg.kind); this.emitGateway(); return; }
       this.gateway.recordInboundForwarded(msg.rawEventType);
       const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
+      const targetId = chatType === "c2c" ? msg.senderId : msg.groupOpenid;
       let images = [], attachmentCode = "";
       if (hasAttachments) {
         try { images = imageMetadata(msg.attachments); } catch (error) { attachmentCode = error.code || "IMAGE_FORMAT_UNSUPPORTED"; }
       }
-      if (images.length && [msg.messageId, msg.groupOpenid, msg.senderId].every(x => typeof x === "string" && x.length > 0 && x.length <= 160)) {
-        const id = JSON.stringify([params.appId,msg.groupOpenid,msg.messageId]);
-        const requestId='qq:'+createHash('sha256').update(JSON.stringify([this.botId,params.appId,this.sandbox,msg.groupOpenid,msg.messageId])).digest('hex');
-        if (!this.inboundImages.has(id)) this.inboundImages.set(id, { images, requestId, groupId: msg.groupOpenid, messageId: msg.messageId, at: Date.now() });
+      if (images.length && [msg.messageId, targetId, msg.senderId].every(x => typeof x === "string" && x.length > 0 && x.length <= 160)) {
+        const id = chatType === 'group' ? JSON.stringify([params.appId,targetId,msg.messageId]) : JSON.stringify([params.appId,'c2c',targetId,msg.messageId]);
+        const requestId='qq:'+createHash('sha256').update(JSON.stringify(chatType === 'group' ? [this.botId,params.appId,this.sandbox,targetId,msg.messageId] : [this.botId,params.appId,this.sandbox,'c2c',targetId,msg.messageId])).digest('hex');
+        if (!this.inboundImages.has(id)) this.inboundImages.set(id, { images, requestId, chatType, targetId, groupId: chatType === "group" ? msg.groupOpenid : undefined, senderId: msg.senderId, messageId: msg.messageId, at: Date.now() });
         if (this.inboundImages.size > 200) this.inboundImages.delete(this.inboundImages.keys().next().value);
       }
-      this.notify("qq/message", { appId: params.appId, kind: "group", rawEventType: msg.rawEventType, senderIsBot: false, groupId: msg.groupOpenid, senderId: msg.senderId, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === 'string' && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : undefined, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
+      this.notify("qq/message", { appId: params.appId, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...(chatType === "group" ? { groupId: msg.groupOpenid } : {}), senderId: msg.senderId, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === 'string' && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : undefined, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
     });
     this.emitGateway();
     this.status("connecting");
@@ -177,9 +180,11 @@ export class QQClientBridge {
   }
   async prepareImages(params) {
     this.pruneInbound();
-    const cacheKey=JSON.stringify([params.appId,params.groupId,params.messageId]);
+    const chatType=params.chatType==='c2c'?'c2c':'group';
+    const targetId=chatType==='c2c'?params.senderId:params.groupId;
+    const cacheKey=chatType === 'c2c' ? JSON.stringify([params.appId,'c2c',targetId,params.messageId]) : JSON.stringify([params.appId,targetId,params.messageId]);
     const source = this.inboundImages.get(cacheKey);
-    if (!this.client || params.appId !== this.appId || !source || source.requestId !== params.requestId || source.groupId !== params.groupId || source.messageId !== params.messageId || params.epoch !== this.epoch || Date.now() - source.at > 600000) throw fault("IMAGE_EXPIRED", "图片消息已过期或连接已更换，请在群里发新的图片提问。");
+    if (!this.client || params.appId !== this.appId || !source || source.requestId !== params.requestId || source.chatType !== undefined && source.chatType !== chatType || source.targetId !== undefined && source.targetId !== targetId || source.messageId !== params.messageId || params.epoch !== this.epoch || Date.now() - source.at > 600000) throw fault("IMAGE_EXPIRED", chatType === 'c2c' ? "图片消息已过期或连接已更换，请在私聊重新发送图片。" : "图片消息已过期或连接已更换，请在群里发新的图片提问。");
     if (this.imageTransfer) { if (this.imageTransfer.requestId === params.requestId) return this.imageDescriptor(); throw fault("IMAGE_BUSY", "正在处理另一条图片消息。"); }
     if (this.imageFlight) { if (this.imageFlight.requestId === params.requestId) return this.imageFlight.promise; throw fault("IMAGE_BUSY", "正在下载另一条图片消息。"); }
     const generation = this.generation, flight = { requestId: params.requestId };
@@ -219,12 +224,14 @@ export class QQClientBridge {
     const storage = this.storageCall();
     try {
       if (!this.client || params.appId !== this.appId || this.connectionState !== 'connected' || params.epoch !== this.epoch || !!params.sandbox !== !!this.sandbox) throw fault('QQ_NOT_CONNECTED', 'QQ 连接不可用或已更换，未发送。');
-      if (typeof params.groupId !== 'string' || !GROUP_ID_RE.test(params.groupId)) throw fault('INVALID_MEDIA', '目标群标识无效，未发送。');
+      const scope=params.scope==='c2c'?'c2c':'group';
+      const targetId=scope==='c2c'?params.senderId:params.groupId;
+      if (typeof targetId !== 'string' || !GROUP_ID_RE.test(targetId)) throw fault('INVALID_MEDIA', scope === 'c2c' ? '私聊用户标识无效，未发送。' : '目标群标识无效，未发送。');
       if (!storage) throw fault('STORAGE_UNSUPPORTED', '当前 Cindy 宿主不支持存储读取，未发送图片或文件。');
       const catalog = outboundCatalog({ attachments: params.attachments, cindy_handoff_files: handoffs });
       if (!catalog.count) throw fault('INVALID_MEDIA', '没有可发送的图片或文件。');
       const requestId = typeof params.requestId === 'string' && params.requestId.length <= 160 ? params.requestId : '';
-      const { items } = await prepareOutboundMedia({ bot: this.client, groupId: params.groupId, catalog,
+      const { items } = await prepareOutboundMedia({ bot: this.client, scope, targetId, ...(scope === 'group' ? { groupId: params.groupId } : {}), catalog,
         allowImages: params.allowImages === true, allowFiles: params.allowFiles === true, call: storage,
         notify: event => this.notify('qq/progress', { appId: this.appId, requestId, ...event }) });
       return { items };
@@ -316,8 +323,10 @@ export class QQClientBridge {
   reply(params) {return this.sendFinal(params,'reply');}
   finalActive(params) {return this.sendFinal(params,'active');}
   async sendFinal(params,stage) {
+    const c2c=params.chatType==='c2c'||params.scope==='c2c';
+    const targetId=c2c?params.senderId:params.groupId;
     if(!this.client||this.appId!==params.appId||this.connectionState!=='connected'||params.epoch!==this.epoch||!!params.sandbox!==!!this.sandbox)throw fault('QQ_NOT_CONNECTED','原机器人连接已失效，未发送。');
-    if(![params.groupId,params.messageId,params.requestId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)||params.text!==undefined&&typeof params.text!=='string'||(params.text??'').length>1800||params.msgIdx!==undefined&&(typeof params.msgIdx!=='string'||!params.msgIdx||params.msgIdx.length>256))throw fault('INVALID_REPLY','原请求或最终答案无效。');
+    if(![targetId,params.messageId,params.requestId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)||params.text!==undefined&&typeof params.text!=='string'||(params.text??'').length>1800||params.msgIdx!==undefined&&(typeof params.msgIdx!=='string'||!params.msgIdx||params.msgIdx.length>256))throw fault('INVALID_REPLY','原请求或最终答案无效。');
     const text=params.text??'';
     const media=normalizeMedia(params.media,'INVALID_REPLY');
     const items=[...(text.trim()?[{kind:'text',text}]:[]),...media];
@@ -327,7 +336,7 @@ export class QQClientBridge {
     this.finalRecords??=new Map();
     // The signature covers the whole logical message set, not just the items
     // still pending after a passive rejection, so both stages stay one record.
-    const signature=JSON.stringify([params.appId,!!params.sandbox,params.groupId,params.messageId,text,params.msgIdx,params.senderId,media.map(item=>[item.kind,item.sha256,item.fileName])]);
+    const signature=JSON.stringify([params.appId,!!params.sandbox,c2c?'c2c':'group',targetId,params.messageId,text,params.msgIdx,params.senderId,media.map(item=>[item.kind,item.sha256,item.fileName])]);
     const recordKey=JSON.stringify([params.requestId,params.replySeq||1]);
     let record=this.finalRecords.get(recordKey);
     if(record&&record.signature!==signature)throw fault('FINAL_CONFLICT','同一请求已有不同最终答案。');
@@ -344,16 +353,17 @@ export class QQClientBridge {
     if(record[stage])return record[stage];
     record[stage]={sent:false,outcome:'uncertain',code:'QQ_SEND_UNCERTAIN'};
     const bot=this.client,generation=this.generation,startSeq=params.replySeq||1,sentItems=[];
+    const target={scope:c2c?'c2c':'group',targetId,...(stage==='reply'?{msgId:params.messageId}:{})};
     const settleUncertain=()=>{record[stage]={sent:false,outcome:'uncertain',code:'QQ_SEND_UNCERTAIN',sentItems};return record[stage];};
     try {
       for(let index=fromIndex;index<items.length;index++){
         const item=items[index],seq=startSeq+index;
         let result;
         if(item.kind==='text'){
-          result=await bot.send({target:{scope:'group',targetId:params.groupId,...(stage==='reply'?{msgId:params.messageId}:{})},...(params.senderId?{msgType:2,markdown:{content:`<qqbot-at-user id="${params.senderId}" /> ${item.text}`}}:{msgType:0,content:item.text}),...(params.msgIdx && (stage==="reply" || !params.senderId)?{messageReference:{message_id:params.msgIdx}}:{}),extra:{msg_seq:seq}});
+          result=await bot.send({target,...(c2c?{msgType:0,content:item.text}:params.senderId?{msgType:2,markdown:{content:'<qqbot-at-user id="'+params.senderId+'" /> '+item.text}}:{msgType:0,content:item.text}),...(params.msgIdx&&(c2c?stage==='reply':stage==='reply'||!params.senderId)?{messageReference:{message_id:params.msgIdx}}:{}),extra:{msg_seq:seq}});
         } else {
           // Rich media intentionally omits message_reference; QQ may reject it.
-          result=await bot.send({target:{scope:'group',targetId:params.groupId,...(stage==='reply'?{msgId:params.messageId}:{})},msgType:7,media:{file_info:item.fileInfo},extra:{msg_seq:seq}});
+          result=await bot.send({target,msgType:7,media:{file_info:item.fileInfo},extra:{msg_seq:seq}});
         }
         if(this.client!==bot||generation!==this.generation||typeof result?.id!=='string'||!result.id.trim()||result.id.length>512)return settleUncertain();
         const refIdx=item.kind==='text'?result.ext_info?.ref_idx:undefined;
@@ -363,11 +373,12 @@ export class QQClientBridge {
       record[stage]={sent:true,messageId:sentItems[0].messageId,...(sentItems.length>1?{messageIds:sentItems.map(item=>item.messageId)}:{}),sentItems,...(lastRef?{refIdx:lastRef}:{})};return record[stage];
     } catch(error) {
       if(this.client!==bot||generation!==this.generation)return settleUncertain();
-      const outcome=rejectedMessage(error,'/v2/groups/'+params.groupId+'/messages');
+      const outcome=rejectedMessage(error,c2c?'/v2/users/'+targetId+'/messages':'/v2/groups/'+params.groupId+'/messages');
       // A trusted rejection stops at the failed index; only items still
       // unsent (remainingFrom) may be retried proactively by the caller.
       if(outcome.outcome==='rejected'){record[stage]={sent:false,outcome:'rejected',code:outcome.code,sentItems,remainingFrom:fromIndex+sentItems.length};return record[stage];}
       return settleUncertain();
     }
   }
+
 }

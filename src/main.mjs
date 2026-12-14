@@ -1,7 +1,7 @@
 import { fault } from "./controller.mjs";
 import { mediaErrorCode, mediaErrorMessage } from "./attachments.mjs";
 import { BridgeFleet } from "./fleet.mjs";
-import { fleetConfig, secretKey } from "./config.mjs";
+import { BOT_IDS, fleetConfig, privateAdmin, secretKey } from "./config.mjs";
 import { collectImages } from "./image-transfer.mjs";
 import { ProactiveSender, sendErrorMessage } from "./proactive.mjs";
 import { StateStore } from './state-store.mjs';
@@ -93,14 +93,6 @@ const rawIO={
 const stores=new Map(['bot1','bot2','bot3','bot4'].map(id=>[id,new StateStore(rawIO,'member-state-'+id,()=>readState(id==='bot1'?'bridge-state.json':'bridge-state-'+id+'.json'))]));
 const sourceStore=new StateStore(rawIO,'member-sources');let sourcesReady=false,sourceWrite=Promise.resolve();
 async function recordSource(id){if(typeof id!=='string'||!id||id.length>160)throw fault('TASK_SOURCE_CONFLICT','任务身份无效。');migratedQQSessions.add(id);const run=sourceWrite.then(()=>{if(migratedQQSessions.size>10000)throw fault('SOURCE_CAPACITY_FULL','来源记录已满，未发送。');return sourceStore.write({schema:1,sessionIds:[...migratedQQSessions]});});sourceWrite=run.catch(()=>{});await run;}
-async function ownerSession(id){
-  if(!sourcesReady||typeof id!=='string'||!id)throw fault('PROACTIVE_FORBIDDEN','来源未核实，主动发送不可用。');
-  if(migratedQQSessions.has(id)||[...controller.controllers.values()].some(b=>b.jobs.some(j=>j.taskId===id)||b.histories.some(h=>h.taskId===id)))return false;
-  // Host ownership also covers a project creation whose ACK was lost before
-  // the plugin could persist its taskId. No source-identity gap grants group send.
-  try {const task=await getHostTask(id);if(task?.taskId===id)return false;throw fault('SOURCE_UNCERTAIN','任务来源不明确。');}
-  catch(error){if(error.code==='TASK_NOT_FOUND')return true;throw error;}
-}
 const controller = new BridgeFleet({forBot:id=>({
   botId:id,read:()=>stores.get(id).read(),write:state=>stores.get(id).write(state),
   resolve:projectId=>cindy.targets.resolve({target:{kind:'project',id:projectId}}),
@@ -129,7 +121,7 @@ const controller = new BridgeFleet({forBot:id=>({
 const proactive = new ProactiveSender({
   read: () => readState("proactive-state.json"),
   write: async state => { const result = await cindy.fs({ op: "write", root: "data", path: "proactive-state.json", content: JSON.stringify(state) }); if (!result.ok) throw fault("PROACTIVE_STATE_WRITE_FAILED", "无法保存主动消息状态，请检查插件数据。"); },
-  isQQSession: sessionId => !sourcesReady || migratedQQSessions.has(sessionId) || [...controller.controllers.values()].some(b => b.jobs.some(j => j.taskId === sessionId) || b.histories.some(h => h.taskId === sessionId)),
+  isQQSession: sessionId => !sourcesReady || (!controller.taskScope(sessionId) && (migratedQQSessions.has(sessionId) || [...controller.controllers.values()].some(b => b.jobs.some(j => j.taskId === sessionId) || b.histories.some(h => h.taskId === sessionId)))),
   context: id => {
     const cfg = controller.config.bots.find(b => b.id === id), b = controller.controllers.get(id);
     return cfg && b ? { botId: id, appId: cfg.appId, sandbox: cfg.sandbox, enabled: cfg.enabled, connection: b.connection, generation: b.runtimeGeneration, epoch: b.connectionEpoch } : null;
@@ -167,6 +159,57 @@ const proactive = new ProactiveSender({
     return result.result;
   },
 });
+const CHAT_ID_RE=/^[A-Za-z0-9_-]{1,160}$/;
+const anyQQTask=id=>[...controller.controllers.values()].some(b=>b.jobs.some(j=>j.taskId===id)||b.histories.some(h=>h.taskId===id));
+async function callerScope(id){
+  if(!sourcesReady||typeof id!=='string'||!id)throw fault('PROACTIVE_FORBIDDEN','来源未核实，主动发送不可用。');
+  const admin=controller.taskScope(id);if(admin)return admin;
+  if(migratedQQSessions.has(id)||anyQQTask(id))return {kind:'qq-request'};
+  try{const task=await getHostTask(id);if(task?.taskId===id)return {kind:'qq-request'};throw fault('SOURCE_UNCERTAIN','任务来源不明确。');}
+  catch(error){if(error.code==='TASK_NOT_FOUND')return {kind:'owner'};throw error;}
+}
+let configWrite=Promise.resolve();
+async function updateGroupSettings(args,sessionId){
+  const scope=await callerScope(sessionId);
+  if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务不能修改机器人配置。');
+  const botId=args.bot_id,groupId=args.group_openid;
+  if(!BOT_IDS.includes(botId)||typeof groupId!=='string'||!CHAT_ID_RE.test(groupId))throw fault('INVALID_GROUP_SETTINGS','请指定有效的机器人和群标识。');
+  const hasLabel=args.label!==undefined,hasImages=args.allow_send_images!==undefined,hasFiles=args.allow_send_files!==undefined;
+  if(!hasLabel&&!hasImages&&!hasFiles)throw fault('INVALID_GROUP_SETTINGS','请至少提供备注、图片开关或文件开关之一。');
+  if(hasLabel&&(typeof args.label!=='string'||args.label.length>60))throw fault('INVALID_GROUP_SETTINGS','群备注最多 60 字。');
+  if(hasImages&&typeof args.allow_send_images!=='boolean'||hasFiles&&typeof args.allow_send_files!=='boolean')throw fault('INVALID_GROUP_SETTINGS','群发送开关必须是布尔值。');
+  if(scope.kind==='private-admin'&&botId!==scope.botId)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
+  if(scope.kind!=='private-admin'&&!controller.knowsGroup(botId,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人，未修改配置。');
+  const run=configWrite.then(async()=>{
+    const cfg=fleetConfig(await (await fetch('/kv')).json());
+    const bot=cfg.bots.find(b=>b.id===botId);if(!bot)throw fault('BOT_CONFIG_INVALID','机器人不存在。');
+    if(scope.kind==='private-admin'){
+      const identity=controller.taskIdentity(scope.taskId);
+      if(!bot.enabled||!identity||identity.appId!==bot.appId||!!identity.sandbox!==!!bot.sandbox||!privateAdmin(bot.privateChat,scope.senderId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 授权已撤销或机器人配置已变更，未修改。');
+    }
+    if(scope.kind==='private-admin'&&!bot.groups.some(g=>g.groupOpenid===groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
+    let group=bot.groups.find(g=>g.groupOpenid===groupId);
+    if(!group){group={groupOpenid:groupId,label:'',projectId:'',route:null,allowSendImages:false,allowSendFiles:false,quiet:false,quietPermission:'follow'};bot.groups=[...bot.groups,group];}
+    const next={...group,...(hasLabel?{label:args.label.trim()}:{}),...(hasImages?{allowSendImages:args.allow_send_images}:{}),...(hasFiles?{allowSendFiles:args.allow_send_files}:{})};
+    bot.groups=bot.groups.map(g=>g.groupOpenid===groupId?next:g);
+    const saved=fleetConfig(cfg);
+    const put=await fetch('/kv',{method:'PUT',body:JSON.stringify(saved)});
+    if(!put.ok)throw fault('CONFIG_SAVE_FAILED','群配置保存失败，原配置未被替换。');
+    await put.json().catch(()=>{});
+    await controller.configure(saved);
+    return {ok:true,bot_id:botId,group_openid:groupId,label:next.label,allow_send_images:next.allowSendImages===true,allow_send_files:next.allowSendFiles===true};
+  });
+  configWrite=run.catch(()=>{});
+  return run;
+}
+async function endGroupSession(args,sessionId){
+  const scope=await callerScope(sessionId);
+  if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务不能结束其它会话。');
+  const botId=args.bot_id,groupId=args.group_openid;
+  if(!BOT_IDS.includes(botId)||typeof groupId!=='string'||!CHAT_ID_RE.test(groupId))throw fault('INVALID_GROUP_SETTINGS','请指定有效的机器人和群标识。');
+  if(scope.kind==='private-admin'&&(botId!==scope.botId||!controller.configuredGroup(botId,groupId)))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
+  return controller.endGroupSession(botId,groupId);
+}
 let bootError = null, checkedAt = null, proactiveError = null, lastHandoffSweepAt = 0;
 const HANDOFF_SWEEP_MS = 15 * 60 * 1000;
 // Maintenance only: a missing worker or an unsupported host must never fail boot.
@@ -277,9 +320,10 @@ channel.onmessage = async event => {
             const current=controller.config.bots.find(b=>b.id===msg.botId)?.groups.find(g=>g.groupOpenid===msg.groupId);
             if(!current || current.projectId!==group.projectId || JSON.stringify(current.route)!==JSON.stringify(group.route))throw fault('GROUP_CONFIG_CHANGED','群项目或模型已改变，请重新设置静默运行。');
           }
-          else if(msg.action==='pick-model'){if(typeof cindy.pickModel!=='function')throw fault('HOST_UNSUPPORTED','当前 Cindy 缺少统一模型选择器，请升级客户端。');data=await cindy.pickModel({allowRemote:false,...(msg.initial?{initial:msg.initial}:{}),...(msg.mobilePageId?{mobilePageId:msg.mobilePageId}:{})});}
+          else if(msg.action==='pick-model'){if(typeof cindy.pickModel!=='function')throw fault('HOST_UNSUPPORTED','当前 Cindy 缺少统一模型选择器，请升级客户端。');const caps=await (async()=>{try{return await cindy.tasks?.capabilities?.();}catch{return null;}})();data=await cindy.pickModel({...(caps?.remoteRoutes===true?{allowRemote:true}:{}),...(msg.initial?{initial:msg.initial}:{}),...(msg.mobilePageId?{mobilePageId:msg.mobilePageId}:{})});}
           else if(msg.action==='release-waiting'){const b=controller.controllers.get(msg.botId);if(!b)throw fault('BOT_CONFIG_INVALID','机器人不存在。');await b.releaseWaiting(msg.requestId);data=snapshot();}
           else if (msg.action === "clear-history") { await controller.clearHistory(msg.botId); data = snapshot(); }
+          else if (msg.action === "end-group-session") { data = { ...(await controller.endGroupSession(msg.botId, msg.groupId)), snapshot: snapshot() }; }
           else if (msg.action === "clear-bot") { await controller.clearBot(msg.botId); data = snapshot(); }
           else throw fault("INVALID_UI_REQUEST", "不支持的操作。");
         }
@@ -314,25 +358,35 @@ cindy.onHostMessage(async msg => {
     let result; const args = msg.args || {};
     if (msg.tool === "get_status") {
       const view=snapshot(),caller=args.session_context?.session_id;
-      let isOwner=false,callerScope={kind:'unverified',code:'CALLER_CONTEXT_REQUIRED'};
-      if(caller)try{isOwner=await ownerSession(caller);callerScope={kind:isOwner?'owner':'qq-request'};}catch(error){callerScope={kind:'unverified',code:/^[A-Z][A-Z0-9_]{0,79}$/.test(error.code||'')?error.code:'SOURCE_UNCERTAIN'};}
-      if(!isOwner){
-        view.bots=view.bots.map(b=>{const scoped=callerScope.kind==='qq-request'?b.jobs.filter(j=>j.taskId===caller):[],groups=new Set(scoped.map(j=>j.groupId));return {...b,jobs:scoped,groups:(b.groups||[]).filter(g=>groups.has(g.id)),config:{appId:b.config?.appId,enabled:b.config?.enabled,sandbox:b.config?.sandbox},conversationCount:undefined,gateway:undefined};}).filter(b=>b.jobs.length);
+      let scope={kind:'unverified',code:'CALLER_CONTEXT_REQUIRED'};
+      if(caller)try{scope=await callerScope(caller);}catch(error){scope={kind:'unverified',code:/^[A-Z][A-Z0-9_]{0,79}$/.test(error.code||'')?error.code:'SOURCE_UNCERTAIN'};}
+      const isOwner=scope.kind==='owner',isAdmin=scope.kind==='private-admin';
+      if(isAdmin){
+        view.bots=[controller.adminView(scope.botId)];
+        delete view.config;
+        view.proactiveMessages=(view.proactiveMessages||[]).filter(r=>r.botId===scope.botId);
+        view.proactiveError=null;
+      } else if(!isOwner){
+        view.bots=view.bots.map(b=>{const scoped=scope.kind==='qq-request'?b.jobs.filter(j=>j.taskId===caller):[],groups=new Set(scoped.map(j=>j.groupId));return {...b,jobs:scoped,groups:(b.groups||[]).filter(g=>groups.has(g.id)),config:{appId:b.config?.appId,enabled:b.config?.enabled,sandbox:b.config?.sandbox},conversationCount:undefined,gateway:undefined};}).filter(b=>b.jobs.length);
         // This is a caller-scoped request view, not the persisted global KV.
         // An empty visible request list must never impersonate bots:[] in KV.
         delete view.config;
       }
-      result = { ...view, caller_scope:callerScope, config_visibility:isOwner?'full':'not-included', ...(!isOwner ? { proactiveMessages: [], proactiveError: null, scope_message:callerScope.kind==='unverified'?'调用来源未核实，未提供全局机器人配置；空的可见请求列表不代表账号或凭证被删除。':'仅显示本任务请求；未提供全局机器人配置。' } : {}), hostImageAttachments: await imageSupport().catch(() => false),
-        ...(isOwner ? { hostTaskCapabilities: await (async () => cindy.tasks?.capabilities?.())().catch(() => null) } : {}) };
+      result = { ...view, caller_scope:isAdmin?{kind:'private-admin',bot_id:scope.botId}:scope, config_visibility:isOwner?'full':isAdmin?'scoped':'not-included', ...(!isOwner && !isAdmin ? { proactiveMessages: [], proactiveError: null, scope_message:scope.kind==='unverified'?'调用来源未核实，未提供全局机器人配置；空的可见请求列表不代表账号或凭证被删除。':'仅显示本任务请求；未提供全局机器人配置。' } : isAdmin ? { scope_message:'仅显示本机器人状态与群列表；不读取成员会话历史或其它机器人配置。' } : {}), hostImageAttachments: await imageSupport().catch(() => false),
+        ...(isOwner || isAdmin ? { hostTaskCapabilities: await (async () => cindy.tasks?.capabilities?.())().catch(() => null) } : {}) };
     }
     else if (bootError) throw fault(bootError.code, bootError.message);
     else if (msg.tool === "get_question") result = await controller.question(args.request_id, args.session_context?.session_id);
     else if (msg.tool === "reply_to_qq") result = await controller.reply(args.request_id, args.text, args.session_context?.session_id, args);
     else if (msg.tool === "send_group_message") {
       if (proactiveError) throw fault(proactiveError.code, proactiveError.message);
-      if(!await ownerSession(args.session_context?.session_id))throw fault("PROACTIVE_FORBIDDEN","群问答只能回复原请求，不能主动选择群发送。");
+      const scope=await callerScope(args.session_context?.session_id);
+      if(scope.kind!=='owner'&&scope.kind!=='private-admin')throw fault("PROACTIVE_FORBIDDEN","群问答只能回复原请求，不能主动选择群发送。");
+      if(scope.kind==='private-admin'&&(args.bot_id!==scope.botId||!controller.configuredGroup(scope.botId,args.group_openid)))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能向本机器人已在设置中配置的群发送。');
       result = await proactive.send(args, args.session_context?.session_id, msg.callId);
     }
+    else if (msg.tool === "update_group_settings") result = await updateGroupSettings(args,args.session_context?.session_id);
+    else if (msg.tool === "end_group_session") result = await endGroupSession(args,args.session_context?.session_id);
     else throw fault("UNKNOWN_TOOL", "不支持的工具。");
     await cindy.send({ type: "tool-result", callId: msg.callId, ok: true, result });
   } catch (error) { await cindy.send({ type: "tool-result", callId: msg.callId, ok: false, errorCode: error.code || "QQ_PLUGIN_FAILED", message: error.message || "操作失败，请查看插件设置。" }); }
