@@ -1,7 +1,35 @@
 import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom,privateChatFrom,privateAdmin} from './config.mjs';
 import {mediaErrorMessage,outboundCatalog,outboundPolicy,privateOutboundPolicy,preparedItems} from './attachments.mjs';
 import {bumpMap,MAX_RECENT_EVENTS,mergeGatewaySnapshots,sanitizeEventType,sanitizeReason} from './gateway-diagnostics.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.14.1',TALK_IDLE_MS=2*60*60*1000;
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.15.0',TALK_IDLE_MS=2*60*60*1000;
+const PERIOD_ALIASES={day:'day',today:'day','日':'day','今日':'day',month:'month','月':'month','本月':'month',total:'total',all:'total','累计':'total','总':'total','总计':'total'};
+export function parseGroupLocalCommand(commandText){
+  const text=typeof commandText==='string'?commandText.trim():'';
+  if(!text)return null;
+  if(/^\/(?:usage|tokens|用量)(?:\s|$)/i.test(text))return {kind:'usage-self'};
+  if(/^\/(?:rank|ranking|排行|排行榜|stats|统计)(?:\s+.*)?$/i.test(text))return {kind:'usage-forbidden'};
+  const m=/^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
+  if(m)return {kind:'set-self-name',rawName:(m[1]||'').trim()};
+  return null;
+}
+export function parseAdminLocalCommand(rawText){
+  const text=typeof rawText==='string'?rawText.trim():'';
+  if(!text)return null;
+  let m=/^\/(?:rank|ranking|排行|排行榜|usage|tokens|用量|stats|统计)(?:\s+(.*))?$/i.exec(text);
+  if(m){
+    const rest=(m[1]||'').trim();
+    if(!rest)return {kind:'rank',period:'total',groupQuery:''};
+    const parts=rest.split(/\s+/);
+    const first=PERIOD_ALIASES[parts[0].toLowerCase()]||PERIOD_ALIASES[parts[0]];
+    if(first)return {kind:'rank',period:first,groupQuery:parts.slice(1).join(' ').trim()};
+    const last=PERIOD_ALIASES[parts[parts.length-1].toLowerCase()]||PERIOD_ALIASES[parts[parts.length-1]];
+    if(last)return {kind:'rank',period:last,groupQuery:parts.slice(0,-1).join(' ').trim()};
+    return {kind:'rank',period:'total',groupQuery:rest};
+  }
+  m=/^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
+  if(m)return {kind:'set-member-name',rawArgs:(m[1]||'').trim()};
+  return null;
+}
 const DONE=new Set(['replied','failed','cancelled','expired','no_reply','uncertain']);
 const SEND_STATES=new Set(['replying','proactive_sending']);
 const STATES=new Set([...DONE,'queued','sending','waiting','replying','reply_rejected','proactive_sending']);
@@ -141,14 +169,26 @@ export class BridgeController {
     // bounded limit fail closed; clearing history never releases an identity.
     if(this.jobs.some(j=>j.id===id)||this.jobs.some(j=>j.legacy&&j.appId===m.appId&&j.messageId===m.messageId)){this.recordLocalFilter(m.rawEventType,'duplicate_message');this.changed();return;}
     if(!this.groups.some(g=>g.id===m.groupId))this.groups.push({id:m.groupId,firstSeenAt:this.now()});this.groups=this.groups.slice(-40);
+    if(typeof m.senderName==='string'&&m.senderName.trim())this.host.observeName?.(m.groupId,m.senderId,m.senderName);
     if(this.jobs.length>=200){this.recordLocalFilter(m.rawEventType,'inbox_full');this.connectionCode='INBOX_FULL';this.changed();await this.save();return;}
     const cfg=this.groupConfig(m.groupId),rawText=typeof m.text==='string'?m.text.trim():'';
     // QQ can include its own leading @ marker in the text of a trusted group-at event.
     const mention=/^<@!?(\d+)>/.exec(rawText);
     const commandText=mention?.[1]===m.appId?rawText.slice(mention[0].length).trimStart():rawText;
+    const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
+    const localCmd=cfg?.projectId&&cfg.route&&!m.hasAttachments&&!imageCount?parseGroupLocalCommand(commandText):null;
+    if(localCmd&&typeof this.host.handleGroupCommand==='function'){
+      const code=localCmd.kind==='usage-forbidden'?'USAGE_ADMIN_ONLY':localCmd.kind==='set-self-name'?'MEMBER_ALIAS_UPDATED':'USAGE_QUERY';
+      const j={id,chatType:'group',appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount:0,state:'replied',code,delivery:'passive',finalEligible:false};
+      const replyText=await this.host.handleGroupCommand(localCmd,{groupId:m.groupId,groupLabel:cfg.label||'',senderId:m.senderId});
+      this.jobs.push(j);await this.save();this.changed();
+      if(replyText&&this.connection==='connected'&&this.matches(j)){
+        try{await this.host.node('qq/command-reply',{appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,chatType:'group',groupId:j.groupId,senderId:j.senderId,messageId:j.messageId,msgIdx:j.msgIdx,text:replyText});}catch{}
+      }
+      return;
+    }
     const newSession=/^\/new(?:\s|$)/.test(commandText);
     const text=newSession?commandText.slice(4).trim():rawText;
-    const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
     const j={id,chatType:'group',appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,...newSession?{newSession}: {},state:'queued',finalEligible:false,...cfg?{projectId:cfg.projectId,route:cfg.route,quiet:cfg.quiet,quietPermission:cfg.quietPermission,...cfg.quietGrant?{quietGrant:cfg.quietGrant}:{},configKey:groupKey(cfg)}:{}};
     if(!cfg?.projectId||!cfg.route){j.state='failed';j.code='GROUP_CONFIG_REQUIRED';this.recordLocalFilter(m.rawEventType,'group_config_required');}
     else if((!newSession&&!text&&!imageCount)||rawText.length>12000||(m.hasAttachments&&(!imageCount||m.attachmentCode))){j.state='failed';j.code=m.attachmentCode||'QUESTION_CONTENT_INVALID';this.recordLocalFilter(m.rawEventType,j.code.toLowerCase());}
@@ -170,9 +210,20 @@ export class BridgeController {
     if(this.jobs.some(j=>j.id===id)){this.recordLocalFilter(m.rawEventType,'duplicate_message');this.changed();return;}
     if(this.jobs.length>=200){this.recordLocalFilter(m.rawEventType,'inbox_full');this.connectionCode='INBOX_FULL';this.changed();await this.save();return;}
     const pc=this.cfg.privateChat,rawText=typeof m.text==='string'?m.text.trim():'';
+    const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
+    const localCmd=!m.hasAttachments&&!imageCount?parseAdminLocalCommand(rawText):null;
+    if(localCmd&&typeof this.host.handleAdminCommand==='function'){
+      const code=localCmd.kind==='set-member-name'?'MEMBER_ALIAS_UPDATED':'ADMIN_USAGE_QUERY';
+      const j={id,chatType:'c2c',appId:m.appId,sandbox:this.cfg.sandbox,senderId:m.senderId,messageId:m.messageId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount:0,state:'replied',code,delivery:'passive',finalEligible:false,admin:true};
+      const replyText=await this.host.handleAdminCommand(localCmd,{senderId:m.senderId});
+      this.jobs.push(j);await this.save();this.changed();
+      if(replyText&&this.connection==='connected'&&this.matches(j)){
+        try{await this.host.node('qq/command-reply',{appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,chatType:'c2c',senderId:j.senderId,messageId:j.messageId,msgIdx:j.msgIdx,text:replyText});}catch{}
+      }
+      return;
+    }
     const newSession=/^\/new(?:\s|$)/.test(rawText);
     const text=newSession?rawText.slice(4).trim():rawText;
-    const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
     const j={id,chatType:'c2c',appId:m.appId,sandbox:this.cfg.sandbox,senderId:m.senderId,messageId:m.messageId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount,text,...newSession?{newSession}:{},state:'queued',finalEligible:false,admin:true,projectId:pc.projectId,route:pc.route,quiet:pc.quiet===true,quietPermission:pc.quietPermission||'follow',...pc.quietGrant?{quietGrant:pc.quietGrant}:{},configKey:privateKey(pc)};
     if(!pc.projectId||!pc.route){j.state='failed';j.code='PRIVATE_CHAT_CONFIG_REQUIRED';this.recordLocalFilter(m.rawEventType,'private_chat_config_required');}
     else if((!newSession&&!text&&!imageCount)||rawText.length>12000||(m.hasAttachments&&(!imageCount||m.attachmentCode))){j.state='failed';j.code=m.attachmentCode||'QUESTION_CONTENT_INVALID';this.recordLocalFilter(m.rawEventType,j.code.toLowerCase());}
@@ -204,10 +255,11 @@ export class BridgeController {
         // Bind at dispatch so buffered inputs see resets and lost ACKs in FIFO order.
         const h=this.bindTalk(j);
         j.state='sending';j.sendKey=j.id;await this.save();guard();
-        this.targetFlight=this.host.send({taskId:h.taskId,projectId:j.projectId,route:j.route,quiet:j.quiet,quietPermission:j.quietPermission,quietGrant:j.quietGrant,requestKey:j.sendKey,text:this.prompt(j),...attachments?{attachments}:{}},guard);
+        this.targetFlight=this.host.send({taskId:h.taskId,projectId:j.projectId,route:j.route,quiet:j.quiet,quietPermission:j.quietPermission,quietGrant:j.quietGrant,requestKey:j.sendKey,text:this.prompt(j),botId:this.host.botId||'bot1',chatType:this.chatType(j),groupId:j.groupId,senderId:j.senderId,...attachments?{attachments}:{}},guard);
         const receipt=await this.targetFlight;guard();
         if(receipt.accepted!==true||typeof receipt.taskId!=='string'||!receipt.taskId)throw fault('DELIVERY_UNCERTAIN','问题受理结果不确定，未重发。');
         h.taskId=receipt.taskId;h.updatedAt=this.now();h.accepted=true;j.taskId=receipt.taskId;if(receipt.runId)j.runId=receipt.runId;
+        if(this.chatType(j)==='group')this.host.bindUsageSession?.(receipt.taskId,{groupId:j.groupId,senderId:j.senderId});
         j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;delete j.text;
         // Reserve the first passive sequence even if the receipt response is lost.
         const epoch=this.connectionEpoch;

@@ -6,6 +6,7 @@ import { collectImages } from "./image-transfer.mjs";
 import { ProactiveSender, sendErrorMessage } from "./proactive.mjs";
 import { StateStore } from './state-store.mjs';
 import { getHostTask } from './host-task.mjs';
+import { UsageLedger, sanitizeDisplayName } from './usage-ledger.mjs';
 const channel = new BroadcastChannel("qq-companion-bot-ui");
 async function readState(path) {
   const result = await cindy.fs({ op: "read", root: "data", path });
@@ -62,6 +63,7 @@ async function sendQuestion(params, assertCurrent) {
     catch(error) {error.beforeSend=true;throw error;}
     if(!task||task.taskId!==params.taskId)throw Object.assign(fault('TASK_SOURCE_CONFLICT','任务回执不匹配。'),{beforeSend:true});
     if(params.quiet && task.hidden!==true)throw beforeSendFault('TARGET_NOT_HIDDEN','任务已显示到列表，请重新发送群消息。');
+    if(params.chatType==='group')void usageLedger.bindSession(task.taskId,{botId:params.botId,groupId:params.groupId,senderId:params.senderId},true);
     const sendTaskQueue=async targetTask=>{
       if(params.quiet)quietSubmittingTasks.add(targetTask.taskId);
       let run;try {run=await cindy.tasks.send({taskId:targetTask.taskId,expectedRevision:targetTask.revision,requestKey:params.requestKey,text:params.text,...(params.attachments?{attachments:params.attachments}:{})});}finally{if(params.quiet)quietSubmittingTasks.delete(targetTask.taskId);}
@@ -95,6 +97,7 @@ async function sendQuestion(params, assertCurrent) {
     assertCurrent();
     if(!created?.taskId||created.hidden!==true||!Number.isInteger(created.revision))throw beforeSendFault('TARGET_NOT_HIDDEN','未取得后台任务，群消息尚未投递。');
     await recordSource(created.taskId);assertCurrent();
+    if(params.chatType==='group')void usageLedger.bindSession(created.taskId,{botId:params.botId,groupId:params.groupId,senderId:params.senderId},true);
     const current=await getHostTask(created.taskId);assertCurrent();
     if(current.hidden!==true||current.status!=='active'||current.revision!==created.revision)throw beforeSendFault('TARGET_NOT_HIDDEN','后台任务已改变，群消息尚未投递。');
     quietSubmittingTasks.add(created.taskId);
@@ -104,7 +107,9 @@ async function sendQuestion(params, assertCurrent) {
   }
   const receipt=await cindy.targets.send({target:{kind:'project',id:params.projectId},requestKey:params.requestKey,text:params.text,title:'QQ 成员连续会话',route:params.route,delivery:'queue',...(params.attachments?{attachments:params.attachments}:{})});
   if(!receipt?.accepted||!receipt.taskId)throw fault('DELIVERY_UNCERTAIN','项目投递结果不确定，未重发。');
-  await recordSource(receipt.taskId);assertCurrent();return receipt;
+  await recordSource(receipt.taskId);assertCurrent();
+  if(params.chatType==='group')void usageLedger.bindSession(receipt.taskId,{botId:params.botId,groupId:params.groupId,senderId:params.senderId},true);
+  return receipt;
 }
 const connectionScopes = new Map(), migratedQQSessions = new Set();
 const rawIO={
@@ -113,11 +118,58 @@ const rawIO={
 };
 const stores=new Map(['bot1','bot2','bot3','bot4'].map(id=>[id,new StateStore(rawIO,'member-state-'+id,()=>readState(id==='bot1'?'bridge-state.json':'bridge-state-'+id+'.json'))]));
 const sourceStore=new StateStore(rawIO,'member-sources');let sourcesReady=false,sourceWrite=Promise.resolve();
+const usageStore=new StateStore(rawIO,'usage-ledger');
+const usageLedger=new UsageLedger({read:()=>usageStore.read(),write:data=>usageStore.write(data),now:()=>Date.now()});
+let usageError=null;
+function knownGroupsForBot(botId){
+  const cfg=controller.config.bots.find(b=>b.id===botId),bridge=controller.controllers.get(botId);
+  const byId=new Map();
+  for(const g of cfg?.groups||[])byId.set(g.groupOpenid,{groupOpenid:g.groupOpenid,label:g.label||''});
+  for(const g of bridge?.groups||[])if(!byId.has(g.id))byId.set(g.id,{groupOpenid:g.id,label:''});
+  return [...byId.values()];
+}
+function groupLabelsForBot(botId){return Object.fromEntries(knownGroupsForBot(botId).map(g=>[g.groupOpenid,g.label||'']));}
+async function handleGroupCommand(botId,cmd,ctx){
+  if(cmd.kind==='usage-self')return usageLedger.formatMemberUsageReply(botId,ctx.groupId,ctx.senderId,ctx.groupLabel);
+  if(cmd.kind==='usage-forbidden')return '群内仅支持查询个人 Token 用量（发送 /usage）；排行与全群统计仅限管理员在私聊或插件面板查看。';
+  if(cmd.kind==='set-self-name'){
+    if(!cmd.rawName)return '用法：/name 你的昵称（最多 30 字），用于在统计中展示名称；发送 /name - 可清除。';
+    if(cmd.rawName==='-'){await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,'');channel.postMessage({type:'usage-updated'});return '已清除你在本群的自定义统计名称。';}
+    const clean=sanitizeDisplayName(cmd.rawName);
+    if(!clean)return '名称无效，请使用普通文字（最多 30 字，不能包含尖括号或控制字符）。';
+    await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,clean);
+    channel.postMessage({type:'usage-updated'});
+    return '已将你在本群的统计名称设为：'+clean;
+  }
+  return '';
+}
+async function handleAdminCommand(botId,cmd){
+  if(cmd.kind==='rank')return usageLedger.formatAdminRankingReply(botId,{period:cmd.period,groupQuery:cmd.groupQuery,knownGroups:knownGroupsForBot(botId)});
+  if(cmd.kind==='set-member-name'){
+    const parts=cmd.rawArgs?cmd.rawArgs.split(/\s+/):[];
+    if(parts.length<3)return '用法：/name <group_openid> <member_openid> <备注名>（传 - 可清除）。';
+    const [groupId,memberId,...rest]=parts;
+    if(!controller.knowsGroup(botId,groupId))return '该群不属于当前机器人，未修改备注。';
+    if(!CHAT_ID_RE.test(memberId))return 'member_openid 格式无效，未修改备注。';
+    const rawAlias=rest.join(' ').trim();
+    if(rawAlias==='-'){await usageLedger.setAlias(botId,groupId,memberId,'');channel.postMessage({type:'usage-updated'});return '已清除该成员的统计名称。';}
+    const clean=sanitizeDisplayName(rawAlias);
+    if(!clean)return '名称无效，请使用普通文字（最多 30 字，不能包含尖括号或控制字符）。';
+    await usageLedger.setAlias(botId,groupId,memberId,clean);
+    channel.postMessage({type:'usage-updated'});
+    return '已设置成员统计名称：'+clean;
+  }
+  return '';
+}
 async function recordSource(id){if(typeof id!=='string'||!id||id.length>160)throw fault('TASK_SOURCE_CONFLICT','任务身份无效。');migratedQQSessions.add(id);const run=sourceWrite.then(()=>{if(migratedQQSessions.size>10000)throw fault('SOURCE_CAPACITY_FULL','来源记录已满，未发送。');return sourceStore.write({schema:1,sessionIds:[...migratedQQSessions]});});sourceWrite=run.catch(()=>{});await run;}
 const controller = new BridgeFleet({forBot:id=>({
   botId:id,read:()=>stores.get(id).read(),write:state=>stores.get(id).write(state),
   resolve:projectId=>cindy.targets.resolve({target:{kind:'project',id:projectId}}),
   send:sendQuestion,defaultSupport,imageSupport,warnQuiet,
+  observeName:(groupId,senderId,name)=>usageLedger.observeName(id,groupId,senderId,name),
+  bindUsageSession:(taskId,info)=>usageLedger.bindSession(taskId,{botId:id,groupId:info.groupId,senderId:info.senderId},true),
+  handleGroupCommand:(cmd,ctx)=>handleGroupCommand(id,cmd,ctx),
+  handleAdminCommand:cmd=>handleAdminCommand(id,cmd),
   getRun:async runId=>{const caps=await cindy.tasks.capabilities();if(!caps.operations?.includes('getRun')||typeof cindy.tasks.getRun!=='function')throw fault('HOST_UNSUPPORTED','缺少原生运行状态读取能力。');return cindy.tasks.getRun({runId});},
   images:(job,epoch)=>collectImages(controller.controllers.get(id).host.node,job,epoch),
   prepareMedia:async params=>{
@@ -231,6 +283,30 @@ async function endGroupSession(args,sessionId){
   if(scope.kind==='private-admin'&&(botId!==scope.botId||!controller.configuredGroup(botId,groupId)))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
   return controller.endGroupSession(botId,groupId);
 }
+async function getUsageStatsTool(args,sessionId){
+  const scope=await callerScope(sessionId);
+  if(!['owner','private-admin'].includes(scope.kind))throw fault('USAGE_FORBIDDEN','群问答任务无权查看群内用量排行或他人统计。');
+  if(usageError)throw fault(usageError.code,usageError.message);
+  const period=args.period===undefined?'total':args.period;
+  if(!['day','month','total'].includes(period))throw fault('INVALID_USAGE_QUERY','统计周期仅支持 day、month 或 total。');
+  const limit=args.limit===undefined?50:args.limit;
+  if(!Number.isInteger(limit)||limit<1||limit>200)throw fault('INVALID_USAGE_QUERY','limit 须为 1 到 200 的整数。');
+  const groupId=args.group_openid===undefined?'':args.group_openid;
+  if(groupId&&(typeof groupId!=='string'||!CHAT_ID_RE.test(groupId)))throw fault('INVALID_USAGE_QUERY','群标识无效。');
+  if(scope.kind==='private-admin'){
+    const botId=args.bot_id===undefined?scope.botId:args.bot_id;
+    if(botId!==scope.botId)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能查看本机器人的用量统计。');
+    if(groupId&&!controller.knowsGroup(scope.botId,groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','该群不属于本机器人。');
+    return usageLedger.ranking(scope.botId,{groupId,period,limit,groupLabels:groupLabelsForBot(scope.botId)});
+  }
+  if(args.bot_id!==undefined){
+    if(!BOT_IDS.includes(args.bot_id))throw fault('BOT_CONFIG_INVALID','机器人编号无效。');
+    if(groupId&&!controller.knowsGroup(args.bot_id,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人。');
+    return usageLedger.ranking(args.bot_id,{groupId,period,limit,groupLabels:groupLabelsForBot(args.bot_id)});
+  }
+  if(groupId)throw fault('INVALID_USAGE_QUERY','按群筛选时请同时指定 bot_id。');
+  return {period,bots:controller.config.bots.map(b=>usageLedger.ranking(b.id,{period,limit,groupLabels:groupLabelsForBot(b.id)}))};
+}
 let bootError = null, checkedAt = null, proactiveError = null, lastHandoffSweepAt = 0;
 const HANDOFF_SWEEP_MS = 15 * 60 * 1000;
 // Maintenance only: a missing worker or an unsupported host must never fail boot.
@@ -266,6 +342,13 @@ const ready = (async () => {
   await controller.init();
   for(const b of controller.controllers.values())for(const j of b.jobs)if(j.taskId)migratedQQSessions.add(j.taskId);
   await sourceStore.write({schema:1,sessionIds:[...migratedQQSessions]});sourcesReady=true;
+  try {
+    await usageLedger.init();
+    for(const [botId,b] of controller.controllers){
+      for(const item of [...b.histories,...b.jobs])if(item.chatType!=='c2c'&&item.taskId&&item.groupId&&item.senderId)usageLedger.bindSession(item.taskId,{botId,groupId:item.groupId,senderId:item.senderId},false);
+    }
+    if(usageLedger.dirty)await usageLedger.save();
+  } catch (error) { usageError = { code: error.code || 'USAGE_STATE_INVALID', message: error.message || '用量统计数据无法读取。' }; }
   await controller.configure(config); checkedAt=Date.now();
   try { await proactive.init(); } catch (error) { proactiveError = { code: error.code || "PROACTIVE_STATE_INVALID", message: error.message || "主动消息记录无法读取，请检查插件数据。" }; }
 })().catch(error => { failBoot(error, "插件启动自检未通过，请检查权限或保存的数据；修复后重新启用插件。"); });
@@ -285,6 +368,7 @@ async function selfCheck() {
         const matchesTask=receipt.target?.kind==='task'&&typeof knownTaskId==='string'&&receipt.target.id===knownTaskId&&receipt.taskId===knownTaskId;
         if(receipt.found===true&&receipt.status==='accepted'&&(matchesProject||matchesTask)&&typeof receipt.taskId==='string'&&receipt.taskId&&receipt.taskId.length<=160){
           await recordSource(receipt.taskId);j.taskId=receipt.taskId;j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;j.nativeSubmissionUnknown=false;j.code='HOST_RECEIPT_RECOVERED';
+          if(j.chatType!=='c2c'&&j.groupId&&j.senderId)void usageLedger.bindSession(receipt.taskId,{botId:b.host.botId||'bot1',groupId:j.groupId,senderId:j.senderId},true);
           if(h)h.taskId=receipt.taskId;await b.save();
         }
       }catch{} // Keep the original uncertainty; no request or send is replayed.
@@ -350,6 +434,22 @@ channel.onmessage = async event => {
           else if (msg.action === "clear-history") { await controller.clearHistory(msg.botId); data = snapshot(); }
           else if (msg.action === "end-group-session") { data = { ...(await controller.endGroupSession(msg.botId, msg.groupId)), snapshot: snapshot() }; }
           else if (msg.action === "clear-bot") { await controller.clearBot(msg.botId); data = snapshot(); }
+          else if (msg.action === "usage-stats") {
+            if (!BOT_IDS.includes(msg.botId)) throw fault('BOT_CONFIG_INVALID', '机器人编号无效。');
+            if (usageError) throw fault(usageError.code, usageError.message);
+            const groupId = typeof msg.groupId === 'string' && msg.groupId ? msg.groupId : '';
+            if (groupId && !CHAT_ID_RE.test(groupId)) throw fault('INVALID_USAGE_QUERY', '群标识无效。');
+            const period = ['day', 'month', 'total'].includes(msg.period) ? msg.period : 'total';
+            data = { ...usageLedger.ranking(msg.botId, { groupId, period, limit: 200, groupLabels: groupLabelsForBot(msg.botId), includeNamedZero: true }), groups: knownGroupsForBot(msg.botId) };
+          }
+          else if (msg.action === "set-member-alias") {
+            if (!BOT_IDS.includes(msg.botId)) throw fault('BOT_CONFIG_INVALID', '机器人编号无效。');
+            if (usageError) throw fault(usageError.code, usageError.message);
+            const updated = await usageLedger.setAlias(msg.botId, msg.groupId, msg.memberId, msg.alias);
+            const groupId = typeof msg.filterGroupId === 'string' && msg.filterGroupId ? msg.filterGroupId : '';
+            const period = ['day', 'month', 'total'].includes(msg.period) ? msg.period : 'total';
+            data = { updated, stats: { ...usageLedger.ranking(msg.botId, { groupId, period, limit: 200, groupLabels: groupLabelsForBot(msg.botId), includeNamedZero: true }), groups: knownGroupsForBot(msg.botId) } };
+          }
           else throw fault("INVALID_UI_REQUEST", "不支持的操作。");
         }
       }
@@ -364,6 +464,16 @@ cindy.onHostMessage(async msg => {
   if(msg.type==='event' && ['did-approval-start','did-user-input-start'].includes(msg.name)) {
     const sessionId=msg.data?.sessionId;
     if(sessionId && (quietSubmittingTasks.has(sessionId)||[...controller.controllers.values()].some(b=>b.jobs.some(j=>j.quiet&&j.taskId===sessionId&&j.finalEligible))))void warnQuiet();
+    return;
+  }
+  if (msg.type === 'event' && msg.name === 'did-turn-end' && !bootError && !usageError) {
+    const added = await usageLedger.recordTurnEnd(msg.data);
+    if (added > 0) channel.postMessage({ type: 'usage-updated' });
+    return;
+  }
+  if (msg.type === 'event' && msg.name === 'did-subagent-usage' && !bootError && !usageError) {
+    const added = await usageLedger.recordSubagentUsage(msg.data);
+    if (added > 0) channel.postMessage({ type: 'usage-updated' });
     return;
   }
   if (msg.type === "event" && msg.name === "node-notification" && !bootError) {
@@ -412,6 +522,7 @@ cindy.onHostMessage(async msg => {
     }
     else if (msg.tool === "update_group_settings") result = await updateGroupSettings(args,args.session_context?.session_id);
     else if (msg.tool === "end_group_session") result = await endGroupSession(args,args.session_context?.session_id);
+    else if (msg.tool === "get_usage_stats") result = await getUsageStatsTool(args,args.session_context?.session_id);
     else throw fault("UNKNOWN_TOOL", "不支持的工具。");
     await cindy.send({ type: "tool-result", callId: msg.callId, ok: true, result });
   } catch (error) { await cindy.send({ type: "tool-result", callId: msg.callId, ok: false, errorCode: error.code || "QQ_PLUGIN_FAILED", message: error.message || "操作失败，请查看插件设置。" }); }

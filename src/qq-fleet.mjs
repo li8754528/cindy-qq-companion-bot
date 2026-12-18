@@ -21,6 +21,7 @@ export class QQBotFleet {
     }
     if (method === "qq/disconnect") return b.disconnect();
     if (method === "qq/ack") return b.acknowledge(params);
+    if (method === "qq/command-reply") return b.commandReply(params);
     if (method === "qq/reply") return b.reply(params);
     if (method === 'qq/final-active') return b.finalActive(params);
     if (method === "qq/send-group") return b.sendGroup(params);

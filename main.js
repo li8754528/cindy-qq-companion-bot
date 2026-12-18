@@ -355,8 +355,36 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.14.1";
+  var PLUGIN_VERSION = "1.15.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
+  var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
+  function parseGroupLocalCommand(commandText) {
+    const text = typeof commandText === "string" ? commandText.trim() : "";
+    if (!text) return null;
+    if (/^\/(?:usage|tokens|用量)(?:\s|$)/i.test(text)) return { kind: "usage-self" };
+    if (/^\/(?:rank|ranking|排行|排行榜|stats|统计)(?:\s+.*)?$/i.test(text)) return { kind: "usage-forbidden" };
+    const m = /^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
+    if (m) return { kind: "set-self-name", rawName: (m[1] || "").trim() };
+    return null;
+  }
+  function parseAdminLocalCommand(rawText) {
+    const text = typeof rawText === "string" ? rawText.trim() : "";
+    if (!text) return null;
+    let m = /^\/(?:rank|ranking|排行|排行榜|usage|tokens|用量|stats|统计)(?:\s+(.*))?$/i.exec(text);
+    if (m) {
+      const rest = (m[1] || "").trim();
+      if (!rest) return { kind: "rank", period: "total", groupQuery: "" };
+      const parts = rest.split(/\s+/);
+      const first = PERIOD_ALIASES[parts[0].toLowerCase()] || PERIOD_ALIASES[parts[0]];
+      if (first) return { kind: "rank", period: first, groupQuery: parts.slice(1).join(" ").trim() };
+      const last = PERIOD_ALIASES[parts[parts.length - 1].toLowerCase()] || PERIOD_ALIASES[parts[parts.length - 1]];
+      if (last) return { kind: "rank", period: last, groupQuery: parts.slice(0, -1).join(" ").trim() };
+      return { kind: "rank", period: "total", groupQuery: rest };
+    }
+    m = /^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
+    if (m) return { kind: "set-member-name", rawArgs: (m[1] || "").trim() };
+    return null;
+  }
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
   var STATES = /* @__PURE__ */ new Set([...DONE, "queued", "sending", "waiting", "replying", "reply_rejected", "proactive_sending"]);
@@ -682,6 +710,7 @@
       }
       if (!this.groups.some((g) => g.id === m.groupId)) this.groups.push({ id: m.groupId, firstSeenAt: this.now() });
       this.groups = this.groups.slice(-40);
+      if (typeof m.senderName === "string" && m.senderName.trim()) this.host.observeName?.(m.groupId, m.senderId, m.senderName);
       if (this.jobs.length >= 200) {
         this.recordLocalFilter(m.rawEventType, "inbox_full");
         this.connectionCode = "INBOX_FULL";
@@ -692,9 +721,25 @@
       const cfg = this.groupConfig(m.groupId), rawText = typeof m.text === "string" ? m.text.trim() : "";
       const mention = /^<@!?(\d+)>/.exec(rawText);
       const commandText = mention?.[1] === m.appId ? rawText.slice(mention[0].length).trimStart() : rawText;
+      const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
+      const localCmd = cfg?.projectId && cfg.route && !m.hasAttachments && !imageCount ? parseGroupLocalCommand(commandText) : null;
+      if (localCmd && typeof this.host.handleGroupCommand === "function") {
+        const code = localCmd.kind === "usage-forbidden" ? "USAGE_ADMIN_ONLY" : localCmd.kind === "set-self-name" ? "MEMBER_ALIAS_UPDATED" : "USAGE_QUERY";
+        const j2 = { id, chatType: "group", appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount: 0, state: "replied", code, delivery: "passive", finalEligible: false };
+        const replyText = await this.host.handleGroupCommand(localCmd, { groupId: m.groupId, groupLabel: cfg.label || "", senderId: m.senderId });
+        this.jobs.push(j2);
+        await this.save();
+        this.changed();
+        if (replyText && this.connection === "connected" && this.matches(j2)) {
+          try {
+            await this.host.node("qq/command-reply", { appId: j2.appId, sandbox: j2.sandbox, epoch: this.connectionEpoch, chatType: "group", groupId: j2.groupId, senderId: j2.senderId, messageId: j2.messageId, msgIdx: j2.msgIdx, text: replyText });
+          } catch {
+          }
+        }
+        return;
+      }
       const newSession = /^\/new(?:\s|$)/.test(commandText);
       const text = newSession ? commandText.slice(4).trim() : rawText;
-      const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
       const j = { id, chatType: "group", appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount, text, ...newSession ? { newSession } : {}, state: "queued", finalEligible: false, ...cfg ? { projectId: cfg.projectId, route: cfg.route, quiet: cfg.quiet, quietPermission: cfg.quietPermission, ...cfg.quietGrant ? { quietGrant: cfg.quietGrant } : {}, configKey: groupKey(cfg) } : {} };
       if (!cfg?.projectId || !cfg.route) {
         j.state = "failed";
@@ -772,9 +817,25 @@
         return;
       }
       const pc = this.cfg.privateChat, rawText = typeof m.text === "string" ? m.text.trim() : "";
+      const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
+      const localCmd = !m.hasAttachments && !imageCount ? parseAdminLocalCommand(rawText) : null;
+      if (localCmd && typeof this.host.handleAdminCommand === "function") {
+        const code = localCmd.kind === "set-member-name" ? "MEMBER_ALIAS_UPDATED" : "ADMIN_USAGE_QUERY";
+        const j2 = { id, chatType: "c2c", appId: m.appId, sandbox: this.cfg.sandbox, senderId: m.senderId, messageId: m.messageId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount: 0, state: "replied", code, delivery: "passive", finalEligible: false, admin: true };
+        const replyText = await this.host.handleAdminCommand(localCmd, { senderId: m.senderId });
+        this.jobs.push(j2);
+        await this.save();
+        this.changed();
+        if (replyText && this.connection === "connected" && this.matches(j2)) {
+          try {
+            await this.host.node("qq/command-reply", { appId: j2.appId, sandbox: j2.sandbox, epoch: this.connectionEpoch, chatType: "c2c", senderId: j2.senderId, messageId: j2.messageId, msgIdx: j2.msgIdx, text: replyText });
+          } catch {
+          }
+        }
+        return;
+      }
       const newSession = /^\/new(?:\s|$)/.test(rawText);
       const text = newSession ? rawText.slice(4).trim() : rawText;
-      const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
       const j = { id, chatType: "c2c", appId: m.appId, sandbox: this.cfg.sandbox, senderId: m.senderId, messageId: m.messageId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount, text, ...newSession ? { newSession } : {}, state: "queued", finalEligible: false, admin: true, projectId: pc.projectId, route: pc.route, quiet: pc.quiet === true, quietPermission: pc.quietPermission || "follow", ...pc.quietGrant ? { quietGrant: pc.quietGrant } : {}, configKey: privateKey(pc) };
       if (!pc.projectId || !pc.route) {
         j.state = "failed";
@@ -839,7 +900,7 @@
           j.sendKey = j.id;
           await this.save();
           guard();
-          this.targetFlight = this.host.send({ taskId: h.taskId, projectId: j.projectId, route: j.route, quiet: j.quiet, quietPermission: j.quietPermission, quietGrant: j.quietGrant, requestKey: j.sendKey, text: this.prompt(j), ...attachments ? { attachments } : {} }, guard);
+          this.targetFlight = this.host.send({ taskId: h.taskId, projectId: j.projectId, route: j.route, quiet: j.quiet, quietPermission: j.quietPermission, quietGrant: j.quietGrant, requestKey: j.sendKey, text: this.prompt(j), botId: this.host.botId || "bot1", chatType: this.chatType(j), groupId: j.groupId, senderId: j.senderId, ...attachments ? { attachments } : {} }, guard);
           const receipt = await this.targetFlight;
           guard();
           if (receipt.accepted !== true || typeof receipt.taskId !== "string" || !receipt.taskId) throw fault2("DELIVERY_UNCERTAIN", "\u95EE\u9898\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
@@ -848,6 +909,7 @@
           h.accepted = true;
           j.taskId = receipt.taskId;
           if (receipt.runId) j.runId = receipt.runId;
+          if (this.chatType(j) === "group") this.host.bindUsageSession?.(receipt.taskId, { groupId: j.groupId, senderId: j.senderId });
           j.state = "waiting";
           j.finalEligible = true;
           j.slotReleased = true;
@@ -1667,6 +1729,451 @@
     throw fault2(code, result?.error?.message || "\u5BBF\u4E3B\u4EFB\u52A1\u6765\u6E90\u67E5\u8BE2\u672A\u786E\u8BA4\u3002");
   }
 
+  // src/usage-ledger.mjs
+  var ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
+  var MAX_OWNERS = 1e4;
+  var MAX_MEMBERS = 5e3;
+  var MAX_DAILY_KEYS = 62;
+  var MAX_MONTHLY_KEYS = 24;
+  var MAX_SEEN_USAGE_IDS = 4096;
+  var MAX_QQ_TEXT = 1800;
+  function nonNegInt(value) {
+    return Number.isSafeInteger(value) && value > 0 ? value : 0;
+  }
+  function sanitizeDisplayName(value) {
+    if (typeof value !== "string") return "";
+    return value.replace(/[\u0000-\u001f\u007f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 30);
+  }
+  function dayKey(ms) {
+    const d = new Date(ms);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+  function monthKey(ms) {
+    const d = new Date(ms);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    return `${y}-${m}`;
+  }
+  function formatTokens(count) {
+    const safe = nonNegInt(count);
+    return safe.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+  function rowTokens(row) {
+    if (!row || typeof row !== "object") return 0;
+    return nonNegInt(row.inputTokens) + nonNegInt(row.outputTokens) + nonNegInt(row.cacheReadTokens) + nonNegInt(row.cacheCreationTokens);
+  }
+  function claimUsageId(seen, sessionId, usageId) {
+    if (typeof usageId !== "string" || !usageId) return true;
+    const key = `${sessionId}:${usageId}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (seen.size > MAX_SEEN_USAGE_IDS) {
+      seen.delete(seen.values().next().value);
+    }
+    return true;
+  }
+  function extractTurnTokens(sessionId, usage, seenUsageIds) {
+    if (!usage || typeof usage !== "object") return 0;
+    const top = rowTokens(usage);
+    const requests = Array.isArray(usage.requests) ? usage.requests : [];
+    if (top === 0) {
+      if (!requests.length) return 0;
+      let sum = 0;
+      for (const row of requests) {
+        if (!row || typeof row !== "object" || row.complete === false) continue;
+        if (!claimUsageId(seenUsageIds, sessionId, row.usageId)) continue;
+        sum += rowTokens(row);
+      }
+      return sum;
+    }
+    let extra = 0;
+    for (const row of requests) {
+      if (!row || typeof row !== "object") continue;
+      if (row.includedInTurnTotal !== false || row.complete === false) continue;
+      if (!claimUsageId(seenUsageIds, sessionId, row.usageId)) continue;
+      extra += rowTokens(row);
+    }
+    return top + extra;
+  }
+  function extractSubagentTokens(sessionId, requests, seenUsageIds) {
+    if (!Array.isArray(requests) || !requests.length) return 0;
+    let sum = 0;
+    for (const row of requests) {
+      if (!row || typeof row !== "object") continue;
+      if (row.includedInTurnTotal !== false || row.complete === false) continue;
+      if (!claimUsageId(seenUsageIds, sessionId, row.usageId)) continue;
+      sum += rowTokens(row);
+    }
+    return sum;
+  }
+  function memberKey(botId, groupId, senderId) {
+    return `${botId}:${groupId}:${senderId}`;
+  }
+  function pruneMapKeys(obj, maxKeys) {
+    const keys = Object.keys(obj);
+    if (keys.length <= maxKeys) return obj;
+    keys.sort();
+    const drop = keys.length - maxKeys;
+    for (let i = 0; i < drop; i++) delete obj[keys[i]];
+    return obj;
+  }
+  function validateBucketMap(raw, keyRe) {
+    const out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    for (const [k, v] of Object.entries(raw)) {
+      if (keyRe.test(k) && Number.isSafeInteger(v) && v >= 0) out[k] = v;
+    }
+    return out;
+  }
+  var DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+  var MONTH_RE = /^\d{4}-\d{2}$/;
+  function normalizeStored(raw) {
+    if (!raw) return { schema: 1, owners: {}, members: {}, names: {} };
+    if (raw.schema !== 1 || typeof raw !== "object") {
+      throw fault2("USAGE_STATE_UNSUPPORTED", "\u7528\u91CF\u7EDF\u8BA1\u6570\u636E\u7248\u672C\u4E0D\u517C\u5BB9\uFF0C\u5DF2\u4FDD\u7559\u539F\u6587\u4EF6\u3002");
+    }
+    const owners = {};
+    if (raw.owners && typeof raw.owners === "object" && !Array.isArray(raw.owners)) {
+      for (const [taskId, info] of Object.entries(raw.owners)) {
+        if (typeof taskId !== "string" || !taskId || taskId.length > 160 || !info || typeof info !== "object" || !ID_RE.test(info.botId || "") || !ID_RE.test(info.groupId || "") || !ID_RE.test(info.senderId || "")) continue;
+        owners[taskId] = {
+          botId: info.botId,
+          groupId: info.groupId,
+          senderId: info.senderId,
+          boundAt: Number.isSafeInteger(info.boundAt) && info.boundAt >= 0 ? info.boundAt : 0
+        };
+      }
+    }
+    const members = {};
+    if (raw.members && typeof raw.members === "object" && !Array.isArray(raw.members)) {
+      for (const entry of Object.values(raw.members)) {
+        if (!entry || typeof entry !== "object" || !ID_RE.test(entry.botId || "") || !ID_RE.test(entry.groupId || "") || !ID_RE.test(entry.senderId || "")) continue;
+        const key = memberKey(entry.botId, entry.groupId, entry.senderId);
+        members[key] = {
+          botId: entry.botId,
+          groupId: entry.groupId,
+          senderId: entry.senderId,
+          total: Number.isSafeInteger(entry.total) && entry.total >= 0 ? entry.total : 0,
+          daily: pruneMapKeys(validateBucketMap(entry.daily, DAY_RE), MAX_DAILY_KEYS),
+          monthly: pruneMapKeys(validateBucketMap(entry.monthly, MONTH_RE), MAX_MONTHLY_KEYS),
+          updatedAt: Number.isSafeInteger(entry.updatedAt) && entry.updatedAt >= 0 ? entry.updatedAt : 0
+        };
+      }
+    }
+    const names = {};
+    if (raw.names && typeof raw.names === "object" && !Array.isArray(raw.names)) {
+      for (const [key, entry] of Object.entries(raw.names)) {
+        if (!entry || typeof entry !== "object") continue;
+        const alias = sanitizeDisplayName(entry.alias);
+        const observed = sanitizeDisplayName(entry.observed);
+        if (!alias && !observed) continue;
+        names[key] = {
+          ...alias ? { alias } : {},
+          ...observed ? { observed } : {},
+          updatedAt: Number.isSafeInteger(entry.updatedAt) && entry.updatedAt >= 0 ? entry.updatedAt : 0
+        };
+      }
+    }
+    return { schema: 1, owners, members, names };
+  }
+  var UsageLedger = class {
+    constructor(io) {
+      this.io = io;
+      this.data = { schema: 1, owners: {}, members: {}, names: {} };
+      this.seenUsageIds = /* @__PURE__ */ new Set();
+      this.writeChain = Promise.resolve();
+      this.dirty = false;
+    }
+    now() {
+      return this.io.now?.() ?? Date.now();
+    }
+    async init() {
+      const raw = await this.io.read();
+      this.data = normalizeStored(raw);
+      this.dirty = false;
+    }
+    save() {
+      const snapshot2 = JSON.parse(JSON.stringify(this.data));
+      const run = this.writeChain.then(() => this.io.write(snapshot2));
+      this.writeChain = run.catch(() => {
+      });
+      return run;
+    }
+    bindSession(taskId, { botId, groupId, senderId }, persist = true) {
+      if (typeof taskId !== "string" || !taskId || taskId.length > 160 || !ID_RE.test(botId || "") || !ID_RE.test(groupId || "") || !ID_RE.test(senderId || "")) {
+        return false;
+      }
+      const existing = this.data.owners[taskId];
+      if (existing && existing.botId === botId && existing.groupId === groupId && existing.senderId === senderId) {
+        return false;
+      }
+      this.data.owners[taskId] = { botId, groupId, senderId, boundAt: this.now() };
+      const ownerKeys = Object.keys(this.data.owners);
+      if (ownerKeys.length > MAX_OWNERS) {
+        ownerKeys.sort((a, b) => (this.data.owners[a].boundAt || 0) - (this.data.owners[b].boundAt || 0));
+        const drop = ownerKeys.length - MAX_OWNERS;
+        for (let i = 0; i < drop; i++) delete this.data.owners[ownerKeys[i]];
+      }
+      this.dirty = true;
+      if (persist) return this.save().then(() => true).catch(() => true);
+      return true;
+    }
+    observeName(botId, groupId, senderId, rawName) {
+      if (!ID_RE.test(botId || "") || !ID_RE.test(groupId || "") || !ID_RE.test(senderId || "")) return false;
+      const observed = sanitizeDisplayName(rawName);
+      if (!observed) return false;
+      const key = memberKey(botId, groupId, senderId);
+      const current = this.data.names[key] || {};
+      if (current.observed === observed) return false;
+      this.data.names[key] = { ...current, observed, updatedAt: this.now() };
+      this.dirty = true;
+      void this.save().catch(() => {
+      });
+      return true;
+    }
+    async setAlias(botId, groupId, senderId, rawAlias) {
+      if (!ID_RE.test(botId || "") || !ID_RE.test(groupId || "") || !ID_RE.test(senderId || "")) {
+        throw fault2("INVALID_USAGE_TARGET", "\u6210\u5458\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+      }
+      if (rawAlias !== void 0 && typeof rawAlias !== "string") {
+        throw fault2("INVALID_MEMBER_ALIAS", "\u6210\u5458\u5907\u6CE8\u683C\u5F0F\u65E0\u6548\u3002");
+      }
+      const alias = sanitizeDisplayName(rawAlias || "");
+      const key = memberKey(botId, groupId, senderId);
+      const current = this.data.names[key] || {};
+      const next = {
+        ...alias ? { alias } : {},
+        ...current.observed ? { observed: current.observed } : {},
+        updatedAt: this.now()
+      };
+      if (!next.alias && !next.observed) delete this.data.names[key];
+      else this.data.names[key] = next;
+      this.dirty = true;
+      await this.save();
+      return {
+        bot_id: botId,
+        group_openid: groupId,
+        member_openid: senderId,
+        alias,
+        name: this.displayName(botId, groupId, senderId)
+      };
+    }
+    displayName(botId, groupId, senderId) {
+      const entry = this.data.names[memberKey(botId, groupId, senderId)];
+      return entry?.alias || entry?.observed || "";
+    }
+    nameMeta(botId, groupId, senderId) {
+      const entry = this.data.names[memberKey(botId, groupId, senderId)];
+      return {
+        alias: entry?.alias || "",
+        observed: entry?.observed || "",
+        name: entry?.alias || entry?.observed || ""
+      };
+    }
+    addTokens(sessionId, tokens, timestampMs = this.now()) {
+      if (typeof sessionId !== "string" || !sessionId || !Number.isSafeInteger(tokens) || tokens <= 0) {
+        return false;
+      }
+      const owner = this.data.owners[sessionId];
+      if (!owner) return false;
+      const key = memberKey(owner.botId, owner.groupId, owner.senderId);
+      let record = this.data.members[key];
+      if (!record) {
+        const existingKeys = Object.keys(this.data.members);
+        if (existingKeys.length >= MAX_MEMBERS) {
+          existingKeys.sort((a, b) => (this.data.members[a].updatedAt || 0) - (this.data.members[b].updatedAt || 0));
+          delete this.data.members[existingKeys[0]];
+        }
+        record = {
+          botId: owner.botId,
+          groupId: owner.groupId,
+          senderId: owner.senderId,
+          total: 0,
+          daily: {},
+          monthly: {},
+          updatedAt: timestampMs
+        };
+        this.data.members[key] = record;
+      }
+      const day = dayKey(timestampMs);
+      const month = monthKey(timestampMs);
+      record.total += tokens;
+      record.daily[day] = (record.daily[day] || 0) + tokens;
+      record.monthly[month] = (record.monthly[month] || 0) + tokens;
+      record.updatedAt = timestampMs;
+      pruneMapKeys(record.daily, MAX_DAILY_KEYS);
+      pruneMapKeys(record.monthly, MAX_MONTHLY_KEYS);
+      this.dirty = true;
+      return true;
+    }
+    async recordTurnEnd(data) {
+      if (!data || typeof data !== "object" || typeof data.sessionId !== "string") return 0;
+      if (!this.data.owners[data.sessionId]) return 0;
+      const tokens = extractTurnTokens(data.sessionId, data.usage, this.seenUsageIds);
+      if (tokens <= 0) return 0;
+      this.addTokens(data.sessionId, tokens, this.now());
+      try {
+        await this.save();
+      } catch {
+      }
+      return tokens;
+    }
+    async recordSubagentUsage(data) {
+      if (!data || typeof data !== "object" || typeof data.sessionId !== "string") return 0;
+      if (!this.data.owners[data.sessionId]) return 0;
+      const tokens = extractSubagentTokens(data.sessionId, data.requests, this.seenUsageIds);
+      if (tokens <= 0) return 0;
+      this.addTokens(data.sessionId, tokens, this.now());
+      try {
+        await this.save();
+      } catch {
+      }
+      return tokens;
+    }
+    memberUsage(botId, groupId, senderId, nowMs = this.now()) {
+      const day = dayKey(nowMs);
+      const month = monthKey(nowMs);
+      const record = this.data.members[memberKey(botId, groupId, senderId)];
+      const name = this.displayName(botId, groupId, senderId);
+      return {
+        group_openid: groupId,
+        member_openid: senderId,
+        ...name ? { name } : {},
+        day,
+        month,
+        today_tokens: record?.daily?.[day] || 0,
+        month_tokens: record?.monthly?.[month] || 0,
+        total_tokens: record?.total || 0
+      };
+    }
+    formatMemberUsageReply(botId, groupId, senderId, groupLabel = "", nowMs = this.now()) {
+      const stats = this.memberUsage(botId, groupId, senderId, nowMs);
+      const header = groupLabel ? `\u672C\u7FA4\uFF08${groupLabel}\uFF09\u4E2A\u4EBA Token \u7528\u91CF` : "\u5F53\u524D\u7FA4\u4E2A\u4EBA Token \u7528\u91CF";
+      const lines = [
+        header,
+        ...stats.name ? [`\u6210\u5458\uFF1A${stats.name}`] : [],
+        `\u4ECA\u65E5\uFF08${stats.day}\uFF09\uFF1A${formatTokens(stats.today_tokens)} tokens`,
+        `\u672C\u6708\uFF08${stats.month}\uFF09\uFF1A${formatTokens(stats.month_tokens)} tokens`,
+        `\u7D2F\u8BA1\uFF1A${formatTokens(stats.total_tokens)} tokens`
+      ];
+      return lines.join("\n").slice(0, MAX_QQ_TEXT);
+    }
+    ranking(botId, options = {}, nowMs = this.now()) {
+      const period = ["day", "month", "total"].includes(options.period) ? options.period : "total";
+      const groupId = typeof options.groupId === "string" && options.groupId ? options.groupId : "";
+      const limit = Number.isInteger(options.limit) && options.limit > 0 && options.limit <= 200 ? options.limit : 50;
+      const groupLabels = options.groupLabels || {};
+      const day = dayKey(nowMs);
+      const month = monthKey(nowMs);
+      const rows = [];
+      const seenKeys = /* @__PURE__ */ new Set();
+      const addRow = (bId, gId, sId, record) => {
+        const key = memberKey(bId, gId, sId);
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        const todayTokens = record?.daily?.[day] || 0;
+        const monthTokens = record?.monthly?.[month] || 0;
+        const totalTokens = record?.total || 0;
+        const meta = this.nameMeta(bId, gId, sId);
+        rows.push({
+          group_openid: gId,
+          group_label: groupLabels[gId] || "",
+          member_openid: sId,
+          name: meta.name,
+          alias: meta.alias,
+          observed_name: meta.observed,
+          today_tokens: todayTokens,
+          month_tokens: monthTokens,
+          total_tokens: totalTokens
+        });
+      };
+      for (const record of Object.values(this.data.members)) {
+        if (record.botId !== botId) continue;
+        if (groupId && record.groupId !== groupId) continue;
+        addRow(record.botId, record.groupId, record.senderId, record);
+      }
+      if (options.includeNamedZero === true) {
+        for (const [key] of Object.entries(this.data.names)) {
+          const [bId, gId, sId] = key.split(":");
+          if (bId !== botId) continue;
+          if (groupId && gId !== groupId) continue;
+          addRow(bId, gId, sId, null);
+        }
+      }
+      const metric = (row) => period === "day" ? row.today_tokens : period === "month" ? row.month_tokens : row.total_tokens;
+      rows.sort((a, b) => {
+        const diff = metric(b) - metric(a);
+        if (diff !== 0) return diff;
+        const totalDiff = b.total_tokens - a.total_tokens;
+        if (totalDiff !== 0) return totalDiff;
+        return a.member_openid.localeCompare(b.member_openid);
+      });
+      const summary = {
+        today_tokens: rows.reduce((s, r) => s + r.today_tokens, 0),
+        month_tokens: rows.reduce((s, r) => s + r.month_tokens, 0),
+        total_tokens: rows.reduce((s, r) => s + r.total_tokens, 0),
+        member_count: rows.length
+      };
+      return {
+        bot_id: botId,
+        ...groupId ? { group_openid: groupId, group_label: groupLabels[groupId] || "" } : {},
+        period,
+        day,
+        month,
+        summary,
+        members: rows.slice(0, limit)
+      };
+    }
+    formatAdminRankingReply(botId, options = {}, nowMs = this.now()) {
+      const period = ["day", "month", "total"].includes(options.period) ? options.period : "total";
+      const knownGroups = Array.isArray(options.knownGroups) ? options.knownGroups : [];
+      const groupLabels = Object.fromEntries(knownGroups.map((g) => [g.groupOpenid, g.label || ""]));
+      let groupId = "";
+      const query = typeof options.groupQuery === "string" ? options.groupQuery.trim() : "";
+      if (query) {
+        const exact = knownGroups.find((g) => g.groupOpenid === query || g.label && g.label === query);
+        const partial = exact || knownGroups.find((g) => g.groupOpenid.startsWith(query) || g.label && g.label.includes(query));
+        if (!partial) {
+          const list = knownGroups.length ? knownGroups.slice(0, 10).map((g) => `- ${g.label ? `${g.label}\uFF08${g.groupOpenid}\uFF09` : g.groupOpenid}`).join("\n") : "\uFF08\u5F53\u524D\u673A\u5668\u4EBA\u6682\u65E0\u5DF2\u77E5\u7FA4\uFF09";
+          return `\u672A\u627E\u5230\u5339\u914D\u300C${query}\u300D\u7684\u7FA4\u3002
+\u5F53\u524D\u673A\u5668\u4EBA\u5DF2\u77E5\u7FA4\uFF1A
+${list}`.slice(0, MAX_QQ_TEXT);
+        }
+        groupId = partial.groupOpenid;
+      }
+      const report = this.ranking(botId, { groupId, period, limit: 30, groupLabels }, nowMs);
+      const periodLabel = period === "day" ? `\u4ECA\u65E5\uFF08${report.day}\uFF09` : period === "month" ? `\u672C\u6708\uFF08${report.month}\uFF09` : "\u7D2F\u8BA1";
+      const scopeLabel = groupId ? groupLabels[groupId] ? `\u7FA4\u300C${groupLabels[groupId]}\u300D` : `\u7FA4 ${groupId}` : "\u672C\u673A\u5668\u4EBA\u5168\u90E8\u7FA4";
+      const lines = [
+        `${scopeLabel} Token \u6392\u884C\uFF08\u6309${periodLabel}\u6392\u5E8F\uFF09`,
+        `\u6C47\u603B\uFF1A\u4ECA\u65E5 ${formatTokens(report.summary.today_tokens)} \xB7 \u672C\u6708 ${formatTokens(report.summary.month_tokens)} \xB7 \u7D2F\u8BA1 ${formatTokens(report.summary.total_tokens)} tokens\uFF08\u5171 ${report.summary.member_count} \u4EBA\uFF09`
+      ];
+      if (!report.members.length) {
+        lines.push("\u6682\u65E0\u6210\u5458 Token \u7528\u91CF\u8BB0\u5F55\u3002");
+        return lines.join("\n");
+      }
+      let shown = 0;
+      for (let i = 0; i < report.members.length; i++) {
+        const m = report.members[i];
+        const shortId = m.member_openid.length > 12 ? `${m.member_openid.slice(0, 6)}\u2026${m.member_openid.slice(-4)}` : m.member_openid;
+        const who = m.name ? `${m.name}\uFF08${shortId}\uFF09` : shortId;
+        const groupPrefix = !groupId ? `[${m.group_label || m.group_openid.slice(0, 8)}] ` : "";
+        const line = `${i + 1}. ${groupPrefix}${who}\uFF1A\u4ECA ${formatTokens(m.today_tokens)} / \u6708 ${formatTokens(m.month_tokens)} / \u7D2F ${formatTokens(m.total_tokens)}`;
+        const candidate = [...lines, line].join("\n");
+        if (candidate.length > MAX_QQ_TEXT - 40) {
+          lines.push(`\u2026\u5176\u4F59 ${report.summary.member_count - shown} \u4F4D\u6210\u5458\u53EF\u5728\u63D2\u4EF6\u8BBE\u7F6E\u9762\u677F\u67E5\u770B`);
+          break;
+        }
+        lines.push(line);
+        shown++;
+      }
+      return lines.join("\n").slice(0, MAX_QQ_TEXT);
+    }
+  };
+
   // src/main.mjs
   var channel = new BroadcastChannel("qq-companion-bot-ui");
   async function readState(path) {
@@ -1752,6 +2259,7 @@
       }
       if (!task || task.taskId !== params.taskId) throw Object.assign(fault2("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u56DE\u6267\u4E0D\u5339\u914D\u3002"), { beforeSend: true });
       if (params.quiet && task.hidden !== true) throw beforeSendFault("TARGET_NOT_HIDDEN", "\u4EFB\u52A1\u5DF2\u663E\u793A\u5230\u5217\u8868\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u7FA4\u6D88\u606F\u3002");
+      if (params.chatType === "group") void usageLedger.bindSession(task.taskId, { botId: params.botId, groupId: params.groupId, senderId: params.senderId }, true);
       const sendTaskQueue = async (targetTask) => {
         if (params.quiet) quietSubmittingTasks.add(targetTask.taskId);
         let run;
@@ -1800,6 +2308,7 @@
       if (!created?.taskId || created.hidden !== true || !Number.isInteger(created.revision)) throw beforeSendFault("TARGET_NOT_HIDDEN", "\u672A\u53D6\u5F97\u540E\u53F0\u4EFB\u52A1\uFF0C\u7FA4\u6D88\u606F\u5C1A\u672A\u6295\u9012\u3002");
       await recordSource(created.taskId);
       assertCurrent();
+      if (params.chatType === "group") void usageLedger.bindSession(created.taskId, { botId: params.botId, groupId: params.groupId, senderId: params.senderId }, true);
       const current = await getHostTask(created.taskId);
       assertCurrent();
       if (current.hidden !== true || current.status !== "active" || current.revision !== created.revision) throw beforeSendFault("TARGET_NOT_HIDDEN", "\u540E\u53F0\u4EFB\u52A1\u5DF2\u6539\u53D8\uFF0C\u7FA4\u6D88\u606F\u5C1A\u672A\u6295\u9012\u3002");
@@ -1817,6 +2326,7 @@
     if (!receipt?.accepted || !receipt.taskId) throw fault2("DELIVERY_UNCERTAIN", "\u9879\u76EE\u6295\u9012\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
     await recordSource(receipt.taskId);
     assertCurrent();
+    if (params.chatType === "group") void usageLedger.bindSession(receipt.taskId, { botId: params.botId, groupId: params.groupId, senderId: params.senderId }, true);
     return receipt;
   }
   var connectionScopes = /* @__PURE__ */ new Map();
@@ -1837,6 +2347,59 @@
   var sourceStore = new StateStore(rawIO, "member-sources");
   var sourcesReady = false;
   var sourceWrite = Promise.resolve();
+  var usageStore = new StateStore(rawIO, "usage-ledger");
+  var usageLedger = new UsageLedger({ read: () => usageStore.read(), write: (data) => usageStore.write(data), now: () => Date.now() });
+  var usageError = null;
+  function knownGroupsForBot(botId) {
+    const cfg = controller.config.bots.find((b) => b.id === botId), bridge = controller.controllers.get(botId);
+    const byId = /* @__PURE__ */ new Map();
+    for (const g of cfg?.groups || []) byId.set(g.groupOpenid, { groupOpenid: g.groupOpenid, label: g.label || "" });
+    for (const g of bridge?.groups || []) if (!byId.has(g.id)) byId.set(g.id, { groupOpenid: g.id, label: "" });
+    return [...byId.values()];
+  }
+  function groupLabelsForBot(botId) {
+    return Object.fromEntries(knownGroupsForBot(botId).map((g) => [g.groupOpenid, g.label || ""]));
+  }
+  async function handleGroupCommand(botId, cmd, ctx) {
+    if (cmd.kind === "usage-self") return usageLedger.formatMemberUsageReply(botId, ctx.groupId, ctx.senderId, ctx.groupLabel);
+    if (cmd.kind === "usage-forbidden") return "\u7FA4\u5185\u4EC5\u652F\u6301\u67E5\u8BE2\u4E2A\u4EBA Token \u7528\u91CF\uFF08\u53D1\u9001 /usage\uFF09\uFF1B\u6392\u884C\u4E0E\u5168\u7FA4\u7EDF\u8BA1\u4EC5\u9650\u7BA1\u7406\u5458\u5728\u79C1\u804A\u6216\u63D2\u4EF6\u9762\u677F\u67E5\u770B\u3002";
+    if (cmd.kind === "set-self-name") {
+      if (!cmd.rawName) return "\u7528\u6CD5\uFF1A/name \u4F60\u7684\u6635\u79F0\uFF08\u6700\u591A 30 \u5B57\uFF09\uFF0C\u7528\u4E8E\u5728\u7EDF\u8BA1\u4E2D\u5C55\u793A\u540D\u79F0\uFF1B\u53D1\u9001 /name - \u53EF\u6E05\u9664\u3002";
+      if (cmd.rawName === "-") {
+        await usageLedger.setAlias(botId, ctx.groupId, ctx.senderId, "");
+        channel.postMessage({ type: "usage-updated" });
+        return "\u5DF2\u6E05\u9664\u4F60\u5728\u672C\u7FA4\u7684\u81EA\u5B9A\u4E49\u7EDF\u8BA1\u540D\u79F0\u3002";
+      }
+      const clean = sanitizeDisplayName(cmd.rawName);
+      if (!clean) return "\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u4F7F\u7528\u666E\u901A\u6587\u5B57\uFF08\u6700\u591A 30 \u5B57\uFF0C\u4E0D\u80FD\u5305\u542B\u5C16\u62EC\u53F7\u6216\u63A7\u5236\u5B57\u7B26\uFF09\u3002";
+      await usageLedger.setAlias(botId, ctx.groupId, ctx.senderId, clean);
+      channel.postMessage({ type: "usage-updated" });
+      return "\u5DF2\u5C06\u4F60\u5728\u672C\u7FA4\u7684\u7EDF\u8BA1\u540D\u79F0\u8BBE\u4E3A\uFF1A" + clean;
+    }
+    return "";
+  }
+  async function handleAdminCommand(botId, cmd) {
+    if (cmd.kind === "rank") return usageLedger.formatAdminRankingReply(botId, { period: cmd.period, groupQuery: cmd.groupQuery, knownGroups: knownGroupsForBot(botId) });
+    if (cmd.kind === "set-member-name") {
+      const parts = cmd.rawArgs ? cmd.rawArgs.split(/\s+/) : [];
+      if (parts.length < 3) return "\u7528\u6CD5\uFF1A/name <group_openid> <member_openid> <\u5907\u6CE8\u540D>\uFF08\u4F20 - \u53EF\u6E05\u9664\uFF09\u3002";
+      const [groupId, memberId, ...rest] = parts;
+      if (!controller.knowsGroup(botId, groupId)) return "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u5F53\u524D\u673A\u5668\u4EBA\uFF0C\u672A\u4FEE\u6539\u5907\u6CE8\u3002";
+      if (!CHAT_ID_RE2.test(memberId)) return "member_openid \u683C\u5F0F\u65E0\u6548\uFF0C\u672A\u4FEE\u6539\u5907\u6CE8\u3002";
+      const rawAlias = rest.join(" ").trim();
+      if (rawAlias === "-") {
+        await usageLedger.setAlias(botId, groupId, memberId, "");
+        channel.postMessage({ type: "usage-updated" });
+        return "\u5DF2\u6E05\u9664\u8BE5\u6210\u5458\u7684\u7EDF\u8BA1\u540D\u79F0\u3002";
+      }
+      const clean = sanitizeDisplayName(rawAlias);
+      if (!clean) return "\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u4F7F\u7528\u666E\u901A\u6587\u5B57\uFF08\u6700\u591A 30 \u5B57\uFF0C\u4E0D\u80FD\u5305\u542B\u5C16\u62EC\u53F7\u6216\u63A7\u5236\u5B57\u7B26\uFF09\u3002";
+      await usageLedger.setAlias(botId, groupId, memberId, clean);
+      channel.postMessage({ type: "usage-updated" });
+      return "\u5DF2\u8BBE\u7F6E\u6210\u5458\u7EDF\u8BA1\u540D\u79F0\uFF1A" + clean;
+    }
+    return "";
+  }
   async function recordSource(id) {
     if (typeof id !== "string" || !id || id.length > 160) throw fault2("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u8EAB\u4EFD\u65E0\u6548\u3002");
     migratedQQSessions.add(id);
@@ -1857,6 +2420,10 @@
     defaultSupport,
     imageSupport,
     warnQuiet,
+    observeName: (groupId, senderId, name) => usageLedger.observeName(id, groupId, senderId, name),
+    bindUsageSession: (taskId, info) => usageLedger.bindSession(taskId, { botId: id, groupId: info.groupId, senderId: info.senderId }, true),
+    handleGroupCommand: (cmd, ctx) => handleGroupCommand(id, cmd, ctx),
+    handleAdminCommand: (cmd) => handleAdminCommand(id, cmd),
     getRun: async (runId) => {
       const caps = await cindy.tasks.capabilities();
       if (!caps.operations?.includes("getRun") || typeof cindy.tasks.getRun !== "function") throw fault2("HOST_UNSUPPORTED", "\u7F3A\u5C11\u539F\u751F\u8FD0\u884C\u72B6\u6001\u8BFB\u53D6\u80FD\u529B\u3002");
@@ -2002,6 +2569,30 @@
     if (scope.kind === "private-admin" && (botId !== scope.botId || !controller.configuredGroup(botId, groupId))) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
     return controller.endGroupSession(botId, groupId);
   }
+  async function getUsageStatsTool(args, sessionId) {
+    const scope = await callerScope(sessionId);
+    if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("USAGE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u65E0\u6743\u67E5\u770B\u7FA4\u5185\u7528\u91CF\u6392\u884C\u6216\u4ED6\u4EBA\u7EDF\u8BA1\u3002");
+    if (usageError) throw fault2(usageError.code, usageError.message);
+    const period = args.period === void 0 ? "total" : args.period;
+    if (!["day", "month", "total"].includes(period)) throw fault2("INVALID_USAGE_QUERY", "\u7EDF\u8BA1\u5468\u671F\u4EC5\u652F\u6301 day\u3001month \u6216 total\u3002");
+    const limit = args.limit === void 0 ? 50 : args.limit;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw fault2("INVALID_USAGE_QUERY", "limit \u987B\u4E3A 1 \u5230 200 \u7684\u6574\u6570\u3002");
+    const groupId = args.group_openid === void 0 ? "" : args.group_openid;
+    if (groupId && (typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId))) throw fault2("INVALID_USAGE_QUERY", "\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+    if (scope.kind === "private-admin") {
+      const botId = args.bot_id === void 0 ? scope.botId : args.bot_id;
+      if (botId !== scope.botId) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u67E5\u770B\u672C\u673A\u5668\u4EBA\u7684\u7528\u91CF\u7EDF\u8BA1\u3002");
+      if (groupId && !controller.knowsGroup(scope.botId, groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u672C\u673A\u5668\u4EBA\u3002");
+      return usageLedger.ranking(scope.botId, { groupId, period, limit, groupLabels: groupLabelsForBot(scope.botId) });
+    }
+    if (args.bot_id !== void 0) {
+      if (!BOT_IDS.includes(args.bot_id)) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
+      if (groupId && !controller.knowsGroup(args.bot_id, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\u3002");
+      return usageLedger.ranking(args.bot_id, { groupId, period, limit, groupLabels: groupLabelsForBot(args.bot_id) });
+    }
+    if (groupId) throw fault2("INVALID_USAGE_QUERY", "\u6309\u7FA4\u7B5B\u9009\u65F6\u8BF7\u540C\u65F6\u6307\u5B9A bot_id\u3002");
+    return { period, bots: controller.config.bots.map((b) => usageLedger.ranking(b.id, { period, limit, groupLabels: groupLabelsForBot(b.id) })) };
+  }
   var bootError = null;
   var checkedAt = null;
   var proactiveError = null;
@@ -2056,6 +2647,15 @@
     for (const b of controller.controllers.values()) for (const j of b.jobs) if (j.taskId) migratedQQSessions.add(j.taskId);
     await sourceStore.write({ schema: 1, sessionIds: [...migratedQQSessions] });
     sourcesReady = true;
+    try {
+      await usageLedger.init();
+      for (const [botId, b] of controller.controllers) {
+        for (const item of [...b.histories, ...b.jobs]) if (item.chatType !== "c2c" && item.taskId && item.groupId && item.senderId) usageLedger.bindSession(item.taskId, { botId, groupId: item.groupId, senderId: item.senderId }, false);
+      }
+      if (usageLedger.dirty) await usageLedger.save();
+    } catch (error2) {
+      usageError = { code: error2.code || "USAGE_STATE_INVALID", message: error2.message || "\u7528\u91CF\u7EDF\u8BA1\u6570\u636E\u65E0\u6CD5\u8BFB\u53D6\u3002" };
+    }
     await controller.configure(config);
     checkedAt = Date.now();
     try {
@@ -2103,6 +2703,7 @@
             j.blockMember = false;
             j.nativeSubmissionUnknown = false;
             j.code = "HOST_RECEIPT_RECOVERED";
+            if (j.chatType !== "c2c" && j.groupId && j.senderId) void usageLedger.bindSession(receipt.taskId, { botId: b.host.botId || "bot1", groupId: j.groupId, senderId: j.senderId }, true);
             if (h) h.taskId = receipt.taskId;
             await b.save();
           }
@@ -2202,6 +2803,20 @@
             } else if (msg.action === "clear-bot") {
               await controller.clearBot(msg.botId);
               data = snapshot();
+            } else if (msg.action === "usage-stats") {
+              if (!BOT_IDS.includes(msg.botId)) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
+              if (usageError) throw fault2(usageError.code, usageError.message);
+              const groupId = typeof msg.groupId === "string" && msg.groupId ? msg.groupId : "";
+              if (groupId && !CHAT_ID_RE2.test(groupId)) throw fault2("INVALID_USAGE_QUERY", "\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+              const period = ["day", "month", "total"].includes(msg.period) ? msg.period : "total";
+              data = { ...usageLedger.ranking(msg.botId, { groupId, period, limit: 200, groupLabels: groupLabelsForBot(msg.botId), includeNamedZero: true }), groups: knownGroupsForBot(msg.botId) };
+            } else if (msg.action === "set-member-alias") {
+              if (!BOT_IDS.includes(msg.botId)) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
+              if (usageError) throw fault2(usageError.code, usageError.message);
+              const updated = await usageLedger.setAlias(msg.botId, msg.groupId, msg.memberId, msg.alias);
+              const groupId = typeof msg.filterGroupId === "string" && msg.filterGroupId ? msg.filterGroupId : "";
+              const period = ["day", "month", "total"].includes(msg.period) ? msg.period : "total";
+              data = { updated, stats: { ...usageLedger.ranking(msg.botId, { groupId, period, limit: 200, groupLabels: groupLabelsForBot(msg.botId), includeNamedZero: true }), groups: knownGroupsForBot(msg.botId) } };
             } else throw fault2("INVALID_UI_REQUEST", "\u4E0D\u652F\u6301\u7684\u64CD\u4F5C\u3002");
           }
         }
@@ -2219,6 +2834,16 @@
     if (msg.type === "event" && ["did-approval-start", "did-user-input-start"].includes(msg.name)) {
       const sessionId = msg.data?.sessionId;
       if (sessionId && (quietSubmittingTasks.has(sessionId) || [...controller.controllers.values()].some((b) => b.jobs.some((j) => j.quiet && j.taskId === sessionId && j.finalEligible)))) void warnQuiet();
+      return;
+    }
+    if (msg.type === "event" && msg.name === "did-turn-end" && !bootError && !usageError) {
+      const added = await usageLedger.recordTurnEnd(msg.data);
+      if (added > 0) channel.postMessage({ type: "usage-updated" });
+      return;
+    }
+    if (msg.type === "event" && msg.name === "did-subagent-usage" && !bootError && !usageError) {
+      const added = await usageLedger.recordSubagentUsage(msg.data);
+      if (added > 0) channel.postMessage({ type: "usage-updated" });
       return;
     }
     if (msg.type === "event" && msg.name === "node-notification" && !bootError) {
@@ -2289,6 +2914,7 @@
         result = await proactive.send(args, args.session_context?.session_id, msg.callId);
       } else if (msg.tool === "update_group_settings") result = await updateGroupSettings(args, args.session_context?.session_id);
       else if (msg.tool === "end_group_session") result = await endGroupSession(args, args.session_context?.session_id);
+      else if (msg.tool === "get_usage_stats") result = await getUsageStatsTool(args, args.session_context?.session_id);
       else throw fault2("UNKNOWN_TOOL", "\u4E0D\u652F\u6301\u7684\u5DE5\u5177\u3002");
       await cindy.send({ type: "tool-result", callId: msg.callId, ok: true, result });
     } catch (error2) {

@@ -171,7 +171,13 @@ export class QQClientBridge {
         if (!this.inboundImages.has(id)) this.inboundImages.set(id, { images, requestId, chatType, targetId, groupId: chatType === "group" ? msg.groupOpenid : undefined, senderId: msg.senderId, messageId: msg.messageId, at: Date.now() });
         if (this.inboundImages.size > 200) this.inboundImages.delete(this.inboundImages.keys().next().value);
       }
-      this.notify("qq/message", { appId: params.appId, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...(chatType === "group" ? { groupId: msg.groupOpenid } : {}), senderId: msg.senderId, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === 'string' && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : undefined, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
+      const rawName = typeof msg.senderName === 'string' && msg.senderName.trim()
+        ? msg.senderName
+        : (typeof msg.raw?.author?.member_nickname === 'string' && msg.raw.author.member_nickname.trim()
+          ? msg.raw.author.member_nickname
+          : (typeof msg.raw?.author?.username === 'string' ? msg.raw.author.username : ''));
+      const senderName = rawName.replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      this.notify("qq/message", { appId: params.appId, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...(chatType === "group" ? { groupId: msg.groupOpenid } : {}), senderId: msg.senderId, ...(senderName ? { senderName } : {}), messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === 'string' && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : undefined, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
     });
     this.emitGateway();
     this.status("connecting");
@@ -318,6 +324,32 @@ export class QQClientBridge {
       extra:{msg_seq:1}
     });
     return {sent:typeof result?.id==='string'&&!!result.id.trim()};
+  }
+
+  async commandReply(params) {
+    const c2c = params.chatType === 'c2c' || params.scope === 'c2c';
+    const targetId = c2c ? params.senderId : params.groupId;
+    const { appId, sandbox, epoch, messageId, msgIdx, senderId } = params;
+    const text = typeof params.text === 'string' ? params.text.trim() : '';
+    if (!this.client || this.appId !== appId || this.connectionState !== 'connected' || epoch !== this.epoch || !!sandbox !== !!this.sandbox) {
+      throw fault('QQ_NOT_CONNECTED', '原机器人连接已失效，未发送。');
+    }
+    if (![targetId, messageId, senderId].every(x => typeof x === 'string' && x.length > 0 && x.length <= 160)
+      || !text || text.length > 1800
+      || (msgIdx !== undefined && (typeof msgIdx !== 'string' || !msgIdx.trim() || msgIdx.length > 256))
+      || (!c2c && !msgIdx && !/^[a-zA-Z0-9_-]+$/.test(senderId))) {
+      throw fault('INVALID_REPLY', '指令回复参数无效。');
+    }
+    const result = await this.client.send({
+      target: { scope: c2c ? 'c2c' : 'group', targetId, msgId: messageId },
+      ...(c2c
+        ? { msgType: 0, content: text, ...(msgIdx ? { messageReference: { message_id: msgIdx } } : {}) }
+        : msgIdx
+          ? { msgType: 0, content: text, messageReference: { message_id: msgIdx } }
+          : { msgType: 2, markdown: { content: `<qqbot-at-user id="${senderId}" /> ${text}` } }),
+      extra: { msg_seq: 1 },
+    });
+    return { sent: typeof result?.id === 'string' && !!result.id.trim(), ...(typeof result?.id === 'string' && result.id.trim() ? { messageId: result.id } : {}) };
   }
 
   reply(params) {return this.sendFinal(params,'reply');}

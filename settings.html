@@ -30,8 +30,12 @@
 <div class="actions"><button id="save-private" class="primary">保存私聊设置</button></div>
 <p class="muted">私聊 Admin 可通过插件工具查看本机器人状态和群列表、向本机器人已配置群主动发送文字/图片/文件，以及修改群备注与发送开关、结束指定群续聊。未配置群只显示不能管理，不能操作其它机器人或未知群；撤权、关闭私聊或机器人身份变化后，未完成私聊会取消并拒绝后续发送。</p>
 </section>
+<section><div class="section-heading"><h2>成员 Token 用量统计</h2><button id="refresh-usage">刷新统计</button></div>
+<p class="muted">由插件本地统计，不消耗 AI 流量。群成员可发送 <code>@机器人 /usage</code> 仅查自己的今日、本月与累计 Token，发送 <code>@机器人 /name 昵称</code> 设置展示名；管理员可在私聊发送 <code>/rank</code> 或在此查看本机器人各群排行。统计仅记录升级启用后的新对话（此前已发生或已删除的任务无法补录）。</p>
+<div class="usage-controls"><label>群筛选 <select id="usage-group"><option value="">全部群</option></select></label><label>排序维度 <select id="usage-period"><option value="total">按累计排序</option><option value="month">按本月排序</option><option value="day">按今日排序</option></select></label></div>
+<p id="usage-summary" class="muted"></p><div id="usage-list"></div></section>
 <section><div class="section-heading"><h2>运行与等待</h2><button id="refresh">刷新状态</button></div><p id="connection" class="status-pill"></p><p id="history-state" class="muted"></p>
-<p class="muted">群内发送 <code>@机器人 /new 你的问题</code> 可立即用新会话处理。只发 <code>@机器人 /new</code> 会结束自己的续聊，下次 @ 提问时再新建。超过空闲时长（默认 120 分钟）也会自动新建。最终答案先回复原消息，明确失败后主动补发一次；结果不确定不会补发。</p>
+<p class="muted">群内发送 <code>@机器人 /new 你的问题</code> 可立即用新会话处理。只发 <code>@机器人 /new</code> 会结束自己的续聊，下次 @ 提问时再新建。超过空闲时长（默认 120 分钟）也会自动新建。群内发送 <code>@机器人 /usage</code> 可查看本人今日、本月和累计 Token 用量（纯插件回复，不消耗 AI 流量）。最终答案先回复原消息，明确失败后主动补发一次；结果不确定不会补发。</p>
 <div id="jobs"></div>
 <details><summary>管理会话与凭证</summary><div class="actions"><button id="clear-history">结束连续会话</button><button id="clear-secret">清除凭证并暂停</button></div><p class="muted">结束会话只影响下一次 @，Cindy 原任务和历史保留。发送记录不被清空。</p></details></section>
 </div>

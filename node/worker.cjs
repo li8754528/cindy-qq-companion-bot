@@ -7949,7 +7949,9 @@ var QQClientBridge = class {
         if (!this.inboundImages.has(id)) this.inboundImages.set(id, { images, requestId, chatType, targetId, groupId: chatType === "group" ? msg.groupOpenid : void 0, senderId: msg.senderId, messageId: msg.messageId, at: Date.now() });
         if (this.inboundImages.size > 200) this.inboundImages.delete(this.inboundImages.keys().next().value);
       }
-      this.notify("qq/message", { appId: params.appId, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...chatType === "group" ? { groupId: msg.groupOpenid } : {}, senderId: msg.senderId, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === "string" && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : void 0, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
+      const rawName = typeof msg.senderName === "string" && msg.senderName.trim() ? msg.senderName : typeof msg.raw?.author?.member_nickname === "string" && msg.raw.author.member_nickname.trim() ? msg.raw.author.member_nickname : typeof msg.raw?.author?.username === "string" ? msg.raw.author.username : "";
+      const senderName = rawName.replace(/[\u0000-\u001f\u007f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
+      this.notify("qq/message", { appId: params.appId, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...chatType === "group" ? { groupId: msg.groupOpenid } : {}, senderId: msg.senderId, ...senderName ? { senderName } : {}, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === "string" && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : void 0, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
     });
     this.emitGateway();
     this.status("connecting");
@@ -8121,6 +8123,24 @@ var QQClientBridge = class {
     });
     return { sent: typeof result?.id === "string" && !!result.id.trim() };
   }
+  async commandReply(params) {
+    const c2c = params.chatType === "c2c" || params.scope === "c2c";
+    const targetId = c2c ? params.senderId : params.groupId;
+    const { appId, sandbox, epoch, messageId, msgIdx, senderId } = params;
+    const text = typeof params.text === "string" ? params.text.trim() : "";
+    if (!this.client || this.appId !== appId || this.connectionState !== "connected" || epoch !== this.epoch || !!sandbox !== !!this.sandbox) {
+      throw fault2("QQ_NOT_CONNECTED", "\u539F\u673A\u5668\u4EBA\u8FDE\u63A5\u5DF2\u5931\u6548\uFF0C\u672A\u53D1\u9001\u3002");
+    }
+    if (![targetId, messageId, senderId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160) || !text || text.length > 1800 || msgIdx !== void 0 && (typeof msgIdx !== "string" || !msgIdx.trim() || msgIdx.length > 256) || !c2c && !msgIdx && !/^[a-zA-Z0-9_-]+$/.test(senderId)) {
+      throw fault2("INVALID_REPLY", "\u6307\u4EE4\u56DE\u590D\u53C2\u6570\u65E0\u6548\u3002");
+    }
+    const result = await this.client.send({
+      target: { scope: c2c ? "c2c" : "group", targetId, msgId: messageId },
+      ...c2c ? { msgType: 0, content: text, ...msgIdx ? { messageReference: { message_id: msgIdx } } : {} } : msgIdx ? { msgType: 0, content: text, messageReference: { message_id: msgIdx } } : { msgType: 2, markdown: { content: `<qqbot-at-user id="${senderId}" /> ${text}` } },
+      extra: { msg_seq: 1 }
+    });
+    return { sent: typeof result?.id === "string" && !!result.id.trim(), ...typeof result?.id === "string" && result.id.trim() ? { messageId: result.id } : {} };
+  }
   reply(params) {
     return this.sendFinal(params, "reply");
   }
@@ -8209,6 +8229,7 @@ var QQBotFleet = class {
     }
     if (method === "qq/disconnect") return b.disconnect();
     if (method === "qq/ack") return b.acknowledge(params);
+    if (method === "qq/command-reply") return b.commandReply(params);
     if (method === "qq/reply") return b.reply(params);
     if (method === "qq/final-active") return b.finalActive(params);
     if (method === "qq/send-group") return b.sendGroup(params);

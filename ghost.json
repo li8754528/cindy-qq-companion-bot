@@ -3,11 +3,11 @@
   "minCindyVersion": "0.1.124",
   "id": "qq-companion-bot",
   "name": "QQ 群伙伴",
-  "description": "按群选择项目、模型与推理强度；群成员 @ 即独立续聊，达到设置的空闲时长（默认 120 分钟）后新建，也可用 /new 强制切换。私聊默认关闭，开启后可单独配置项目与模型，默认所有私聊用户都是 Admin，也可用 user_openid 白名单收紧。最终答案先回复原消息，明确拒绝后主动补发一次。可按群开启发送图片与文件，默认关闭。",
-  "whenToUse": "主人要主动给 QQ 群发通知、文字、图片或文件，回复通过 QQ 群机器人转交的问题，查看连接状态和发送回执时使用。私聊 Admin 还可查看本机器人状态与群列表、修改群备注/发送开关、结束指定群续聊。发送图片或文件前需在插件设置中为目标群单独开启对应开关。",
-  "version": "1.14.1",
+  "description": "按群选择项目、模型与推理强度；群成员 @ 即独立续聊，达到设置的空闲时长（默认 120 分钟）后新建，也可用 /new 强制切换。插件本地统计群成员每日、每月与累计 Token 用量（不消耗 AI 流量）：群成员可发送 /usage 仅查本人 Token（不展示模型/供应商/harness），管理员可在私聊发送 /rank 或在插件设置面板查看排行。私聊默认关闭，开启后可单独配置项目与模型，默认所有私聊用户都是 Admin，也可用 user_openid 白名单收紧。",
+  "whenToUse": "主人要主动给 QQ 群发通知、文字、图片或文件，回复通过 QQ 群机器人转交的问题，查看连接状态、发送回执或群成员 Token 用量排行时使用。私聊 Admin 还可查看本机器人状态、群列表与成员 Token 排行、修改群备注/发送开关、结束指定群续聊。发送图片或文件前需在插件设置中为目标群单独开启对应开关。",
+  "version": "1.15.0",
   "kind": "chip",
-  "releaseNotes": "优化已有可见会话的续聊投递：普通可见群与私聊续聊改用同轮插入（steer），任务运行中且引擎支持时直接插入，空闲或不支持时由 Cindy 自动回退排队；静默运行及隐藏会话保持自动切换为排队方式，并在并发隐藏时校验未投递后再安全切换，同时支持自检恢复丢回执的续聊请求。",
+  "releaseNotes": "新增纯插件侧群成员 Token 用量统计（订阅宿主 turn 事件本地记账，零 AI 流量查询）：群成员发送 /usage 仅可查看自己的今日、本月和累计 Token（仅展示 Token 数，不展示模型、供应商或 harness），发送 /name 可设置自己的展示名；群内排行查询被拒绝，仅管理员可通过私聊 /rank、插件设置页「成员 Token 用量统计」面板或 get_usage_stats 工具查看本机器人各群排行并维护成员备注名。",
   "entry": "main.js",
   "icon": "assets/icon.png",
   "command": "QQ群伙伴",
@@ -20,7 +20,7 @@
   },
   "showTaskPreferences": true,
   "sessionContext": true,
-  "subscribe": { "topics": ["activity"] },
+  "subscribe": { "topics": ["activity", "turn"] },
   "notify": true,
   "fs": true,
   "agent": {
@@ -247,6 +247,47 @@
           "bot_id",
           "group_openid"
         ]
+      }
+    },
+    {
+      "name": "get_usage_stats",
+      "description": "查看 QQ 群成员每日、每月与累计 Token 用量及排行（纯 Token 计数，不含模型、供应商或 harness）。仅主人或私聊 Admin 可调用；私聊 Admin 只能查看本机器人已知群的数据；群问答任务禁止调用。日常查询可直接在插件设置页或私聊发送 /rank 完成，不消耗 AI 流量。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "bot_id": {
+            "type": "string",
+            "enum": [
+              "bot1",
+              "bot2",
+              "bot3",
+              "bot4"
+            ],
+            "description": "目标机器人编号；主人省略时返回所有已配置机器人，私聊 Admin 默认且仅限本机器人。"
+          },
+          "group_openid": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "可选：按指定群 OpenID 筛选（主人按群筛选时须同时传 bot_id）。"
+          },
+          "period": {
+            "type": "string",
+            "enum": [
+              "day",
+              "month",
+              "total"
+            ],
+            "description": "排行排序维度：day（今日）、month（本月）或 total（累计，默认）。"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "最多返回的成员数，默认 50。"
+          }
+        }
       }
     }
   ],
