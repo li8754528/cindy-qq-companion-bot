@@ -1,7 +1,7 @@
 import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom,privateChatFrom,privateAdmin} from './config.mjs';
 import {mediaErrorMessage,outboundCatalog,outboundPolicy,privateOutboundPolicy,preparedItems} from './attachments.mjs';
 import {bumpMap,MAX_RECENT_EVENTS,mergeGatewaySnapshots,sanitizeEventType,sanitizeReason} from './gateway-diagnostics.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.14.0',TALK_IDLE_MS=2*60*60*1000;
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.14.1',TALK_IDLE_MS=2*60*60*1000;
 const DONE=new Set(['replied','failed','cancelled','expired','no_reply','uncertain']);
 const SEND_STATES=new Set(['replying','proactive_sending']);
 const STATES=new Set([...DONE,'queued','sending','waiting','replying','reply_rejected','proactive_sending']);

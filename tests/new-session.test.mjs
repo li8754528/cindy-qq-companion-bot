@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { route, runtime } from './runtime-fixture.mjs';
 
-const submissions = h => h.calls.filter(c => c.kind === 'project' || c.kind === 'task');
+const submissions = h => h.calls.filter(c => c.kind === 'project' || c.kind === 'target-task' || c.kind === 'task');
 const question = ({req}) => JSON.parse(req.text).question;
 
 test('a real-looking group mention with /new creates a fresh task and keeps old replies bound', async () => {
@@ -53,10 +53,10 @@ test('buffered messages on each side of /new use the right task in input order',
   assert.equal(submissions(h).length, 1);
   await h.notify('qq/status', {botId:'bot1',state:'connected'});
   const [,before,opening,after,last] = submissions(h);
-  assert.deepEqual(submissions(h).map(c => c.kind), ['project','task','project','task','project']);
+  assert.deepEqual(submissions(h).map(c => c.kind), ['project','target-task','project','target-task','project']);
   assert.deepEqual([before,opening,after,last].map(question), ['before','first fresh','after','after bare reset']);
-  assert.equal(before.req.taskId, old.taskId);
-  assert.equal(after.req.taskId, h.receipts.get(opening.req.requestKey).taskId);
+  assert.equal(before.req.target.id, old.taskId);
+  assert.equal(after.req.target.id, h.receipts.get(opening.req.requestKey).taskId);
 });
 
 test('/new without text can still open a new task with an image', async () => {

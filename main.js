@@ -355,7 +355,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.14.0";
+  var PLUGIN_VERSION = "1.14.1";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
@@ -1752,15 +1752,44 @@
       }
       if (!task || task.taskId !== params.taskId) throw Object.assign(fault2("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u56DE\u6267\u4E0D\u5339\u914D\u3002"), { beforeSend: true });
       if (params.quiet && task.hidden !== true) throw beforeSendFault("TARGET_NOT_HIDDEN", "\u4EFB\u52A1\u5DF2\u663E\u793A\u5230\u5217\u8868\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u7FA4\u6D88\u606F\u3002");
-      if (params.quiet) quietSubmittingTasks.add(task.taskId);
-      let run;
+      const sendTaskQueue = async (targetTask) => {
+        if (params.quiet) quietSubmittingTasks.add(targetTask.taskId);
+        let run;
+        try {
+          run = await cindy.tasks.send({ taskId: targetTask.taskId, expectedRevision: targetTask.revision, requestKey: params.requestKey, text: params.text, ...params.attachments ? { attachments: params.attachments } : {} });
+        } finally {
+          if (params.quiet) quietSubmittingTasks.delete(targetTask.taskId);
+        }
+        if (!run?.runId) throw fault2("DELIVERY_UNCERTAIN", "\u4EFB\u52A1\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
+        return { accepted: true, taskId: targetTask.taskId, runId: run.runId };
+      };
+      if (params.quiet || task.hidden === true) return sendTaskQueue(task);
       try {
-        run = await cindy.tasks.send({ taskId: task.taskId, expectedRevision: task.revision, requestKey: params.requestKey, text: params.text, ...params.attachments ? { attachments: params.attachments } : {} });
-      } finally {
-        if (params.quiet) quietSubmittingTasks.delete(task.taskId);
+        const receipt2 = await cindy.targets.send({ target: { kind: "task", id: task.taskId }, requestKey: params.requestKey, text: params.text, delivery: "steer", ...params.attachments ? { attachments: params.attachments } : {} });
+        if (receipt2?.accepted !== true || receipt2.taskId !== task.taskId) throw fault2("DELIVERY_UNCERTAIN", "\u4EFB\u52A1\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
+        return { accepted: true, taskId: task.taskId };
+      } catch (error2) {
+        let receipt2;
+        try {
+          receipt2 = await cindy.targets.get({ requestKey: params.requestKey });
+        } catch {
+          throw error2;
+        }
+        if (receipt2?.found === true) {
+          if (receipt2.status === "accepted" && receipt2.target?.kind === "task" && receipt2.target.id === task.taskId && receipt2.taskId === task.taskId) return { accepted: true, taskId: task.taskId };
+          throw error2;
+        }
+        assertCurrent();
+        let latest;
+        try {
+          latest = await getHostTask(task.taskId);
+        } catch {
+          throw error2;
+        }
+        assertCurrent();
+        if (latest?.status === "active" && latest.hidden === true) return sendTaskQueue(latest);
+        throw error2;
       }
-      if (!run?.runId) throw fault2("DELIVERY_UNCERTAIN", "\u4EFB\u52A1\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
-      return { accepted: true, taskId: task.taskId, runId: run.runId };
     }
     if (params.quiet) {
       const imProject = await quietProject(params.projectId);
@@ -2061,7 +2090,11 @@
       for (const b of controller.controllers.values()) for (const j of b.jobs) if (!j.legacy && !j.quiet && j.nativeSubmissionUnknown && j.projectId && j.sendKey) {
         try {
           const receipt = await cindy.targets.get({ requestKey: j.sendKey });
-          if (receipt.found === true && receipt.status === "accepted" && receipt.target?.kind === "project" && receipt.target.id === j.projectId && typeof receipt.taskId === "string" && receipt.taskId && receipt.taskId.length <= 160) {
+          const h = b.talkFor(j);
+          const knownTaskId = h?.taskId || b.jobs.find((x) => x !== j && x.talkId === j.talkId && typeof x.taskId === "string" && x.taskId)?.taskId;
+          const matchesProject = receipt.target?.kind === "project" && receipt.target.id === j.projectId;
+          const matchesTask = receipt.target?.kind === "task" && typeof knownTaskId === "string" && receipt.target.id === knownTaskId && receipt.taskId === knownTaskId;
+          if (receipt.found === true && receipt.status === "accepted" && (matchesProject || matchesTask) && typeof receipt.taskId === "string" && receipt.taskId && receipt.taskId.length <= 160) {
             await recordSource(receipt.taskId);
             j.taskId = receipt.taskId;
             j.state = "waiting";
@@ -2070,7 +2103,6 @@
             j.blockMember = false;
             j.nativeSubmissionUnknown = false;
             j.code = "HOST_RECEIPT_RECOVERED";
-            const h = b.talkFor(j);
             if (h) h.taskId = receipt.taskId;
             await b.save();
           }

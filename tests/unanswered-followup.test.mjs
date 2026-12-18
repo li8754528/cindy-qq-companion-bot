@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {runtime} from './runtime-fixture.mjs';
 import {StateStore} from '../src/state-store.mjs';
 
-const submissions=h=>h.calls.filter(c=>c.kind==='project'||c.kind==='task');
+const submissions=h=>h.calls.filter(c=>c.kind==='project'||c.kind==='target-task'||c.kind==='task');
 const jobs=async h=>(await h.tool('get_status',{session_context:{session_id:'owner'}})).result.bots[0].jobs;
 
 test('unanswered first message does not hold followups or other members in the plugin',async()=>{
@@ -13,7 +13,8 @@ test('unanswered first message does not hold followups or other members in the p
   assert.equal(submissions(h).length,2);
   assert.equal(b.taskId,a.taskId);
   assert.equal(b.state,'waiting');
-  assert.equal(h.runs.get(b.runId).status,'queued');
+  assert.equal(submissions(h)[1].kind,'target-task');
+  assert.equal(submissions(h)[1].req.delivery,'steer');
   const c=await h.receive('other','OTHER',{senderId:'other'});
   assert.notEqual(c.taskId,a.taskId);
   assert.equal(submissions(h).length,3);
@@ -74,10 +75,10 @@ test('unknown project acceptance rotates the next conversation without replaying
 
 test('unknown followup acceptance does not block a later message or reuse its uncertain conversation',async()=>{
   const h=await runtime(),a=await h.receive('first');
-  h.failures.taskSend='DELIVERY_UNCERTAIN';
+  h.failures.targetTaskSend='DELIVERY_UNCERTAIN';
   await h.receive('unknown-followup');
   const uncertainKey=submissions(h).at(-1).req.requestKey;
-  h.failures.taskSend=null;
+  h.failures.targetTaskSend=null;
   const b=await h.receive('after-unknown');
   assert.equal(submissions(h).length,3);
   assert.notEqual(b.taskId,a.taskId);
