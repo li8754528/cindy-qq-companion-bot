@@ -1,13 +1,14 @@
 import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom,privateChatFrom,privateAdmin} from './config.mjs';
-import {mediaErrorMessage,outboundCatalog,outboundPolicy,privateOutboundPolicy,preparedItems} from './attachments.mjs';
+import {lanDownloadAllowed,mediaErrorMessage,outboundCatalog,outboundPolicy,privateOutboundPolicy,preparedItems} from './attachments.mjs';
 import {bumpMap,MAX_RECENT_EVENTS,mergeGatewaySnapshots,sanitizeEventType,sanitizeReason} from './gateway-diagnostics.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.15.0',TALK_IDLE_MS=2*60*60*1000;
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.16.0',TALK_IDLE_MS=2*60*60*1000;
 const PERIOD_ALIASES={day:'day',today:'day','日':'day','今日':'day',month:'month','月':'month','本月':'month',total:'total',all:'total','累计':'total','总':'total','总计':'total'};
 export function parseGroupLocalCommand(commandText){
   const text=typeof commandText==='string'?commandText.trim():'';
   if(!text)return null;
   if(/^\/(?:usage|tokens|用量)(?:\s|$)/i.test(text))return {kind:'usage-self'};
   if(/^\/(?:rank|ranking|排行|排行榜|stats|统计)(?:\s+.*)?$/i.test(text))return {kind:'usage-forbidden'};
+  if(/^\/(?:files|downloads?|文件|下载)(?:\s+.*)?$/i.test(text))return {kind:'lan-files'};
   const m=/^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
   if(m)return {kind:'set-self-name',rawName:(m[1]||'').trim()};
   return null;
@@ -168,7 +169,9 @@ export class BridgeController {
     // Keep identities rather than evicting unresolved or confirmed sends. At the
     // bounded limit fail closed; clearing history never releases an identity.
     if(this.jobs.some(j=>j.id===id)||this.jobs.some(j=>j.legacy&&j.appId===m.appId&&j.messageId===m.messageId)){this.recordLocalFilter(m.rawEventType,'duplicate_message');this.changed();return;}
-    if(!this.groups.some(g=>g.id===m.groupId))this.groups.push({id:m.groupId,firstSeenAt:this.now()});this.groups=this.groups.slice(-40);
+    const isNewGroup=!this.groups.some(g=>g.id===m.groupId);
+    if(isNewGroup){this.groups.push({id:m.groupId,firstSeenAt:this.now()});this.host.onGroupObserved?.(m.groupId);}
+    this.groups=this.groups.slice(-40);
     if(typeof m.senderName==='string'&&m.senderName.trim())this.host.observeName?.(m.groupId,m.senderId,m.senderName);
     if(this.jobs.length>=200){this.recordLocalFilter(m.rawEventType,'inbox_full');this.connectionCode='INBOX_FULL';this.changed();await this.save();return;}
     const cfg=this.groupConfig(m.groupId),rawText=typeof m.text==='string'?m.text.trim():'';
@@ -178,7 +181,7 @@ export class BridgeController {
     const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
     const localCmd=cfg?.projectId&&cfg.route&&!m.hasAttachments&&!imageCount?parseGroupLocalCommand(commandText):null;
     if(localCmd&&typeof this.host.handleGroupCommand==='function'){
-      const code=localCmd.kind==='usage-forbidden'?'USAGE_ADMIN_ONLY':localCmd.kind==='set-self-name'?'MEMBER_ALIAS_UPDATED':'USAGE_QUERY';
+      const code=localCmd.kind==='usage-forbidden'?'USAGE_ADMIN_ONLY':localCmd.kind==='set-self-name'?'MEMBER_ALIAS_UPDATED':localCmd.kind==='lan-files'?'LAN_FILES_QUERY':'USAGE_QUERY';
       const j={id,chatType:'group',appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount:0,state:'replied',code,delivery:'passive',finalEligible:false};
       const replyText=await this.host.handleGroupCommand(localCmd,{groupId:m.groupId,groupLabel:cfg.label||'',senderId:m.senderId});
       this.jobs.push(j);await this.save();this.changed();
@@ -277,7 +280,7 @@ export class BridgeController {
     await this.pump();
   }
   async forCaller(id,session){if(this.targetFlight)await this.targetFlight.catch(()=>{});const j=this.jobs.find(j=>j.id===id);if(!j||j.legacy||!session||j.taskId!==session)throw fault('QUESTION_FORBIDDEN','仅接收原问题的任务可处理本请求。');if(this.chatType(j)==='c2c'&&!this.matches(j))throw fault('PRIVATE_ADMIN_REVOKED','私聊 Admin 授权已撤销或机器人配置已改变，未处理。');return j;}
-  async question(id,session){const j=await this.forCaller(id,session);const policy=this.outboundPolicyFor(j);const common={request_id:j.id,chat_type:this.chatType(j),sender_id:j.senderId,state:j.state,code:j.code,image_count:j.imageCount,allow_send_images:policy.allowImages,allow_send_files:policy.allowFiles};return this.chatType(j)==='c2c'?{...common,user_openid:j.senderId}:{...common,group_id:j.groupId};}
+  async question(id,session){const j=await this.forCaller(id,session);const policy=this.outboundPolicyFor(j);const isGroup=this.chatType(j)==='group';const allowLan=isGroup?lanDownloadAllowed(this.groupConfig(j.groupId)):false;const common={request_id:j.id,chat_type:this.chatType(j),sender_id:j.senderId,state:j.state,code:j.code,image_count:j.imageCount,allow_send_images:policy.allowImages,allow_send_files:policy.allowFiles,allow_lan_download:allowLan,...(isGroup&&typeof this.host.lanEnabled==='function'?{lan_download_enabled:allowLan&&this.host.lanEnabled()}:{})};return this.chatType(j)==='c2c'?{...common,user_openid:j.senderId}:{...common,group_id:j.groupId};}
   outboundPolicyFor(j){return this.chatType(j)==='c2c'?privateOutboundPolicy(this.cfg.privateChat):outboundPolicy(this.groupConfig(j.groupId));}
   async cleanupOutbound(catalog){
     const refs=(catalog?.handoffs||[]).map(f=>f.ref);

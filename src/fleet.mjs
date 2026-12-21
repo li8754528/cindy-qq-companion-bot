@@ -12,9 +12,9 @@ export class BridgeFleet {
   }
   snapshot() { return { version: PLUGIN_VERSION, config: this.config, bots: this.config.bots.map(b => ({ ...(this.controllers.get(b.id)?.snapshot() || { connection: "needs_config", connectionCode: "BOOT_PENDING", jobs: [] }), id: b.id, name: b.name, nextReconnectAt: this.recovery.get(b.id)?.due || null, lastAutoRecoveryAt: this.lastRecovery.get(b.id) || null })), hostImageAttachments: undefined }; }
   changed() { this.host.changed?.(this.snapshot()); }
-  configure(raw, reconnectId) {
+  configure(raw, reconnectId, options) {
     // Settings writes are serialized; invalid duplicate identities never partly reconnect.
-    const cfg = fleetConfig(raw);
+    const cfg = fleetConfig(raw, options);
     this.desired = cfg;
     const run = this.configuring.then(async () => {
       const old = this.config; this.config = cfg;
@@ -104,8 +104,8 @@ export class BridgeFleet {
     const b = this.controllers.get(id), cfg = this.config.bots.find(x => x.id === id);
     if (!b || !cfg) throw fault('BOT_CONFIG_INVALID', '机器人不存在。');
     const groups = new Map();
-    for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || '', configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, quiet: g.quiet === true });
-    for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: '', configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, quiet: false });
+    for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || '', configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, allow_lan_download: g.allowLanDownload !== false, quiet: g.quiet === true });
+    for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: '', configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, allow_lan_download: true, quiet: false });
     const pc = cfg.privateChat || {};
     return { id: cfg.id, name: cfg.name, connection: b.connection, connectionCode: b.connectionCode, config: { appId: cfg.appId, enabled: cfg.enabled, sandbox: cfg.sandbox, privateChat: { enabled: pc.enabled === true, project_configured: !!pc.projectId, route_configured: !!pc.route, model: pc.route?.model || '', effort: pc.route?.effort || '', admin_whitelist_count: Array.isArray(pc.adminOpenids) ? pc.adminOpenids.length : 0, allow_send_images: pc.allowSendImages !== false, allow_send_files: pc.allowSendFiles !== false } }, groups: [...groups.values()], conversation_count: b.histories.filter(h => b.now() - h.updatedAt < cfg.idleMinutes * 60000).length, jobs: { queued: b.jobs.filter(j => j.state === 'queued').length, waiting: b.jobs.filter(j => j.state === 'waiting').length, total: b.jobs.length } };
   }

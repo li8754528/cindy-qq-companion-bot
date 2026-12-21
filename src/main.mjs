@@ -1,7 +1,7 @@
 import { fault } from "./controller.mjs";
-import { mediaErrorCode, mediaErrorMessage } from "./attachments.mjs";
+import { lanDownloadAllowed, mediaErrorCode, mediaErrorMessage, outboundCatalog } from "./attachments.mjs";
 import { BridgeFleet } from "./fleet.mjs";
-import { BOT_IDS, fleetConfig, privateAdmin, secretKey } from "./config.mjs";
+import { BOT_IDS, fleetConfig, lanDownloadFrom, privateAdmin, secretKey } from "./config.mjs";
 import { collectImages } from "./image-transfer.mjs";
 import { ProactiveSender, sendErrorMessage } from "./proactive.mjs";
 import { StateStore } from './state-store.mjs';
@@ -129,9 +129,110 @@ function knownGroupsForBot(botId){
   return [...byId.values()];
 }
 function groupLabelsForBot(botId){return Object.fromEntries(knownGroupsForBot(botId).map(g=>[g.groupOpenid,g.label||'']));}
+function formatFileSize(bytes){const n=Number(bytes)||0;if(n<1024)return n+' B';if(n<1024*1024)return (n/1024).toFixed(1)+' KB';return (n/(1024*1024)).toFixed(2)+' MB';}
+function formatRemainingDays(expiresAt,now=Date.now()){const left=expiresAt-now;if(left<=0)return '即将过期';const hours=Math.ceil(left/(60*60*1000));if(hours<24)return '剩余 '+hours+' 小时';return '剩余 '+Math.ceil(left/(24*60*60*1000))+' 天';}
+function isGroupLanEnabled(botId,groupId){
+  if(controller.config.lanDownload?.enabled===false)return false;
+  const bot=controller.config.bots.find(b=>b.id===botId);
+  if(!bot)return false;
+  const group=bot.groups?.find(g=>g.groupOpenid===groupId);
+  return group?lanDownloadAllowed(group):true;
+}
+function lanConfigPayload(){
+  const lan=lanDownloadFrom(controller.config.lanDownload);
+  const groups=[];
+  for(const bot of controller.config.bots){
+    const seen=new Set();
+    for(const g of bot.groups||[]){
+      seen.add(g.groupOpenid);
+      groups.push({botId:bot.id,groupOpenid:g.groupOpenid,label:g.label||'',allowed:g.allowLanDownload!==false});
+    }
+    for(const g of controller.controllers.get(bot.id)?.groups||[]){
+      if(seen.has(g.id))continue;
+      groups.push({botId:bot.id,groupOpenid:g.id,label:'',allowed:true});
+    }
+  }
+  return {...lan,groups};
+}
+let lanStatus=null,lanNeedsSync=true,lanSyncChain=Promise.resolve();
+function syncLanConfig(){
+  const run=lanSyncChain.then(async()=>{
+    try{
+      const res=await cindy.node.request({method:'lan/configure',params:lanConfigPayload(),timeoutMs:30000});
+      if(res?.ok&&res.result&&typeof res.result.state==='string'){
+        lanStatus=res.result;
+        lanNeedsSync=false;
+        channel.postMessage({type:'snapshot',snapshot:snapshot()});
+      }else{
+        lanNeedsSync=true;
+        if(controller.config.lanDownload?.enabled!==false){
+          lanStatus=null;
+          channel.postMessage({type:'snapshot',snapshot:snapshot()});
+        }
+      }
+      return lanStatus;
+    }catch{
+      lanNeedsSync=true;
+      if(controller.config.lanDownload?.enabled!==false){
+        lanStatus=null;
+        channel.postMessage({type:'snapshot',snapshot:snapshot()});
+      }
+      return lanStatus;
+    }
+  });
+  lanSyncChain=run.catch(()=>{});
+  return run;
+}
+async function refreshLanStatus(){
+  try{
+    const res=await cindy.node.request({method:'lan/status',params:{},timeoutMs:15000});
+    if(res?.ok&&res.result&&typeof res.result.state==='string'){
+      lanStatus=res.result;
+      channel.postMessage({type:'snapshot',snapshot:snapshot()});
+    }
+  }catch{}
+  return lanStatus;
+}
+function scopedLanStatus(scope){
+  if(!lanStatus)return null;
+  if(scope.kind==='owner')return lanStatus;
+  if(scope.kind==='private-admin'){
+    const groups={};
+    let totalFiles=0,totalBytes=0;
+    for(const [k,g] of Object.entries(lanStatus.groups||{})){
+      if(g.botId===scope.botId&&controller.configuredGroup(scope.botId,g.groupOpenid)){
+        groups[k]=g;
+        totalFiles+=g.fileCount||0;
+        totalBytes+=g.totalBytes||0;
+      }
+    }
+    return {...lanStatus,totalFiles,totalBytes,groups};
+  }
+  return null;
+}
 async function handleGroupCommand(botId,cmd,ctx){
   if(cmd.kind==='usage-self')return usageLedger.formatMemberUsageReply(botId,ctx.groupId,ctx.senderId,ctx.groupLabel);
   if(cmd.kind==='usage-forbidden')return '群内仅支持查询个人 Token 用量（发送 /usage）；排行与全群统计仅限管理员在私聊或插件面板查看。';
+  if(cmd.kind==='lan-files'){
+    if(!isGroupLanEnabled(botId,ctx.groupId))return '本群暂未开启内网文件下载。';
+    if(lanNeedsSync||!lanStatus?.running)await syncLanConfig();
+    let res;
+    try{res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:ctx.groupId,limit:10},timeoutMs:15000});}catch{lanNeedsSync=true;lanStatus=null;return '内网文件下载服务暂不可用，请联系管理员检查插件设置。';}
+    if(!res?.ok||!res.result){lanNeedsSync=true;return '内网文件下载服务暂不可用，请联系管理员检查插件设置。';}
+    const data=res.result;
+    if(!data.lan_enabled||!data.allow_lan_download)return '本群暂未开启内网文件下载。';
+    if(!data.server_running)return '内网文件下载服务暂未就绪，请联系管理员检查插件设置。';
+    const files=Array.isArray(data.files)?data.files:[];
+    if(!files.length)return '本群暂无可下载的内网文件。';
+    const lines=['本群内网可下载文件（共 '+data.total_count+' 个，仅展示最新 '+files.length+' 个）：'];
+    for(const [idx,f] of files.entries()){
+      const item=(idx+1)+'. '+f.file_name+'（'+formatFileSize(f.bytes)+'）| 提取码：'+f.pickup_code+' | '+formatRemainingDays(f.expires_at);
+      if((lines.join('\n')+'\n'+item).length>1680)break;
+      lines.push(item);
+    }
+    lines.push('请在公司内网打开本群专属下载页或提取码页面下载（入口见群公告或向管理员获取）。');
+    return lines.join('\n').slice(0,1800);
+  }
   if(cmd.kind==='set-self-name'){
     if(!cmd.rawName)return '用法：/name 你的昵称（最多 30 字），用于在统计中展示名称；发送 /name - 可清除。';
     if(cmd.rawName==='-'){await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,'');channel.postMessage({type:'usage-updated'});return '已清除你在本群的自定义统计名称。';}
@@ -167,6 +268,8 @@ const controller = new BridgeFleet({forBot:id=>({
   resolve:projectId=>cindy.targets.resolve({target:{kind:'project',id:projectId}}),
   send:sendQuestion,defaultSupport,imageSupport,warnQuiet,
   observeName:(groupId,senderId,name)=>usageLedger.observeName(id,groupId,senderId,name),
+  onGroupObserved:()=>{void syncLanConfig();},
+  lanEnabled:()=>controller.config.lanDownload?.enabled!==false&&(lanStatus?lanStatus.running===true:true),
   bindUsageSession:(taskId,info)=>usageLedger.bindSession(taskId,{botId:id,groupId:info.groupId,senderId:info.senderId},true),
   handleGroupCommand:(cmd,ctx)=>handleGroupCommand(id,cmd,ctx),
   handleAdminCommand:cmd=>handleAdminCommand(id,cmd),
@@ -247,10 +350,10 @@ async function updateGroupSettings(args,sessionId){
   if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务不能修改机器人配置。');
   const botId=args.bot_id,groupId=args.group_openid;
   if(!BOT_IDS.includes(botId)||typeof groupId!=='string'||!CHAT_ID_RE.test(groupId))throw fault('INVALID_GROUP_SETTINGS','请指定有效的机器人和群标识。');
-  const hasLabel=args.label!==undefined,hasImages=args.allow_send_images!==undefined,hasFiles=args.allow_send_files!==undefined;
-  if(!hasLabel&&!hasImages&&!hasFiles)throw fault('INVALID_GROUP_SETTINGS','请至少提供备注、图片开关或文件开关之一。');
+  const hasLabel=args.label!==undefined,hasImages=args.allow_send_images!==undefined,hasFiles=args.allow_send_files!==undefined,hasLan=args.allow_lan_download!==undefined;
+  if(!hasLabel&&!hasImages&&!hasFiles&&!hasLan)throw fault('INVALID_GROUP_SETTINGS','请至少提供备注、图片开关、文件开关或内网下载开关之一。');
   if(hasLabel&&(typeof args.label!=='string'||args.label.length>60))throw fault('INVALID_GROUP_SETTINGS','群备注最多 60 字。');
-  if(hasImages&&typeof args.allow_send_images!=='boolean'||hasFiles&&typeof args.allow_send_files!=='boolean')throw fault('INVALID_GROUP_SETTINGS','群发送开关必须是布尔值。');
+  if(hasImages&&typeof args.allow_send_images!=='boolean'||hasFiles&&typeof args.allow_send_files!=='boolean'||hasLan&&typeof args.allow_lan_download!=='boolean')throw fault('INVALID_GROUP_SETTINGS','群开关必须是布尔值。');
   if(scope.kind==='private-admin'&&botId!==scope.botId)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
   if(scope.kind!=='private-admin'&&!controller.knowsGroup(botId,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人，未修改配置。');
   const run=configWrite.then(async()=>{
@@ -262,15 +365,16 @@ async function updateGroupSettings(args,sessionId){
     }
     if(scope.kind==='private-admin'&&!bot.groups.some(g=>g.groupOpenid===groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
     let group=bot.groups.find(g=>g.groupOpenid===groupId);
-    if(!group){group={groupOpenid:groupId,label:'',projectId:'',route:null,allowSendImages:false,allowSendFiles:false,quiet:false,quietPermission:'follow'};bot.groups=[...bot.groups,group];}
-    const next={...group,...(hasLabel?{label:args.label.trim()}:{}),...(hasImages?{allowSendImages:args.allow_send_images}:{}),...(hasFiles?{allowSendFiles:args.allow_send_files}:{})};
+    if(!group){group={groupOpenid:groupId,label:'',projectId:'',route:null,allowSendImages:false,allowSendFiles:false,allowLanDownload:true,quiet:false,quietPermission:'follow'};bot.groups=[...bot.groups,group];}
+    const next={...group,...(hasLabel?{label:args.label.trim()}:{}),...(hasImages?{allowSendImages:args.allow_send_images}:{}),...(hasFiles?{allowSendFiles:args.allow_send_files}:{}),...(hasLan?{allowLanDownload:args.allow_lan_download}:{})};
     bot.groups=bot.groups.map(g=>g.groupOpenid===groupId?next:g);
     const saved=fleetConfig(cfg);
     const put=await fetch('/kv',{method:'PUT',body:JSON.stringify(saved)});
     if(!put.ok)throw fault('CONFIG_SAVE_FAILED','群配置保存失败，原配置未被替换。');
     await put.json().catch(()=>{});
     await controller.configure(saved);
-    return {ok:true,bot_id:botId,group_openid:groupId,label:next.label,allow_send_images:next.allowSendImages===true,allow_send_files:next.allowSendFiles===true};
+    await syncLanConfig();
+    return {ok:true,bot_id:botId,group_openid:groupId,label:next.label,allow_send_images:next.allowSendImages===true,allow_send_files:next.allowSendFiles===true,allow_lan_download:next.allowLanDownload!==false};
   });
   configWrite=run.catch(()=>{});
   return run;
@@ -307,6 +411,170 @@ async function getUsageStatsTool(args,sessionId){
   if(groupId)throw fault('INVALID_USAGE_QUERY','按群筛选时请同时指定 bot_id。');
   return {period,bots:controller.config.bots.map(b=>usageLedger.ranking(b.id,{period,limit,groupLabels:groupLabelsForBot(b.id)}))};
 }
+const LAN_FILE_ID_RE=/^[a-f0-9]{24}$/;
+async function cleanupHandoffRefs(args){
+  const files=Array.isArray(args?.cindy_handoff_files)?args.cindy_handoff_files:[];
+  const refs=files.map(f=>f?.ref).filter(ref=>typeof ref==='string');
+  if(!refs.length)return;
+  try{await cindy.node.request({method:'qq/cleanup-handoff',params:{refs},timeoutMs:30000});}catch{}
+}
+async function assertPrivateAdminActive(scope){
+  const bot=controller.config.bots.find(b=>b.id===scope.botId);
+  const identity=controller.taskIdentity(scope.taskId);
+  if(!bot||!bot.enabled||!identity||identity.appId!==bot.appId||!!identity.sandbox!==!!bot.sandbox||!privateAdmin(bot.privateChat,scope.senderId)){
+    throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 授权已撤销或机器人配置已变更，未执行。');
+  }
+}
+async function publishLanFileTool(args,sessionId,callId){
+  let catalog;
+  try{
+    let botId,groupId,requestId='',uploadedBy='';
+    if(args.request_id!==undefined){
+      if(typeof args.request_id!=='string'||!args.request_id.trim())throw fault('INVALID_LAN_TARGET','request_id 无效。');
+      const ownerBot=controller.owner(args.request_id);
+      const job=await ownerBot.forCaller(args.request_id,sessionId);
+      if(ownerBot.chatType(job)!=='group')throw fault('INVALID_LAN_TARGET','私聊任务发布群内网下载文件时请传 bot_id 与 group_openid 指定目标群，勿传私聊 request_id。');
+      botId=ownerBot.host.botId||'bot1';
+      groupId=job.groupId;
+      if((args.bot_id!==undefined&&args.bot_id!==botId)||(args.group_openid!==undefined&&args.group_openid!==groupId)){
+        throw fault('QUESTION_FORBIDDEN','群问答任务只能将文件发布到原问题所在的群，禁止跨群发布。');
+      }
+      requestId=job.id;
+      uploadedBy=job.senderId||'';
+    }else{
+      const scope=await callerScope(sessionId);
+      if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务发布内网文件必须传入原问题 request_id，且仅限发布到原群。');
+      botId=args.bot_id;
+      groupId=args.group_openid;
+      if(!BOT_IDS.includes(botId)||typeof groupId!=='string'||!CHAT_ID_RE.test(groupId))throw fault('INVALID_LAN_TARGET','请指定有效的 bot_id 与 group_openid。');
+      if(scope.kind==='private-admin'){
+        await assertPrivateAdminActive(scope);
+        if(botId!==scope.botId||!controller.configuredGroup(scope.botId,groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能向本机器人已在设置中配置的群发布内网文件。');
+        uploadedBy=scope.senderId||'';
+      }else{
+        if(!controller.knowsGroup(botId,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人，未发布文件。');
+        uploadedBy='owner';
+      }
+    }
+    if(args.note!==undefined&&(typeof args.note!=='string'||args.note.length>120))throw fault('INVALID_MEDIA','文件备注不能超过 120 字。');
+    if(args.retention_days!==undefined&&(!Number.isInteger(args.retention_days)||args.retention_days<1||args.retention_days>30))throw fault('INVALID_MEDIA','retention_days 须为 1 到 30 之间的整数。');
+    catalog=outboundCatalog(args);
+    if(!catalog.count)throw fault('INVALID_MEDIA','请通过 ghost_call 顶层 attachments 交接至少一个要发布的文件（最多 4 项，单个最大 64 MiB）。');
+    if(controller.config.lanDownload?.enabled===false)throw fault('LAN_DOWNLOAD_DISABLED',mediaErrorMessage('LAN_DOWNLOAD_DISABLED'));
+    if(!isGroupLanEnabled(botId,groupId))throw fault('GROUP_LAN_DOWNLOAD_DISABLED',mediaErrorMessage('GROUP_LAN_DOWNLOAD_DISABLED'));
+    if(lanNeedsSync||!lanStatus?.running)await syncLanConfig();
+    const botCfg=controller.config.bots.find(b=>b.id===botId);
+    const groupCfg=botCfg?.groups?.find(g=>g.groupOpenid===groupId);
+    const res=await cindy.node.request({
+      method:'lan/publish',
+      callId,
+      params:{
+        botId,
+        groupId,
+        groupLabel:groupCfg?.label||'',
+        attachments:catalog.media,
+        cindy_handoff_files:catalog.handoffs,
+        note:typeof args.note==='string'?args.note.trim():'',
+        ...(args.retention_days!==undefined?{retentionDays:args.retention_days}:{}),
+        requestId,
+        uploadedBy,
+      },
+      timeoutMs:120000,
+      maxTotalMs:300000,
+    });
+    if(!res?.ok){
+      const code=mediaErrorCode(res?.errorCode==='PERMISSION_DENIED'?'PERMISSION_DENIED':res?.message);
+      if(code==='LAN_SERVER_UNAVAILABLE'){lanNeedsSync=true;lanStatus=null;}
+      throw fault(code,mediaErrorMessage(code));
+    }
+    void refreshLanStatus();
+    channel.postMessage({type:'lan-updated',botId,groupId});
+    return {
+      ...res.result,
+      qq_reply_tip:'文件已发布到本群专属隔离的内网下载区。请使用 reply_to_qq（或 send_group_message）告知玩家文件名、8 位提取码，并提示其在公司内网打开本群下载页或提取码首页下载（也可在群内发 /files 随时查看本群待下载文件）。注意：QQ 官方机器人群消息可能拦截含 http:// 或 IP 的外链（报错 40054010），如发链接被拒请改发纯文字说明 + 文件名 + 提取码。',
+    };
+  }catch(error){
+    await cleanupHandoffRefs(args);
+    throw error;
+  }
+}
+async function listLanFilesTool(args,sessionId){
+  const limit=args.limit===undefined?50:args.limit;
+  if(!Number.isInteger(limit)||limit<1||limit>200)throw fault('INVALID_LAN_QUERY','limit 须为 1 到 200 之间的整数。');
+  if(controller.config.lanDownload?.enabled!==false&&(lanNeedsSync||!lanStatus?.running))await syncLanConfig();
+  if(args.request_id!==undefined){
+    if(typeof args.request_id!=='string'||!args.request_id.trim())throw fault('INVALID_LAN_QUERY','request_id 无效。');
+    const ownerBot=controller.owner(args.request_id);
+    const job=await ownerBot.forCaller(args.request_id,sessionId);
+    if(ownerBot.chatType(job)!=='group')throw fault('INVALID_LAN_QUERY','私聊任务请通过 bot_id 与 group_openid 查询群文件。');
+    const botId=ownerBot.host.botId||'bot1',groupId=job.groupId;
+    if((args.bot_id!==undefined&&args.bot_id!==botId)||(args.group_openid!==undefined&&args.group_openid!==groupId)){
+      throw fault('QUESTION_FORBIDDEN','群问答任务仅可查看原问题所在群的内网文件，禁止跨群查看。');
+    }
+    const res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:groupId,limit},timeoutMs:15000});
+    if(!res?.ok){const code=mediaErrorCode(res?.message);throw fault(code,mediaErrorMessage(code));}
+    return res.result;
+  }
+  const scope=await callerScope(sessionId);
+  if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务查看内网文件必须传入原问题 request_id，且仅限查看本群。');
+  const groupId=args.group_openid===undefined?'':args.group_openid;
+  if(groupId&&(typeof groupId!=='string'||!CHAT_ID_RE.test(groupId)))throw fault('INVALID_LAN_QUERY','群标识无效。');
+  if(scope.kind==='private-admin'){
+    await assertPrivateAdminActive(scope);
+    const botId=args.bot_id===undefined?scope.botId:args.bot_id;
+    if(botId!==scope.botId)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能查看本机器人的内网文件。');
+    if(groupId){
+      if(!controller.configuredGroup(scope.botId,groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能查看本机器人已在设置中配置的群。');
+      const res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:groupId,limit},timeoutMs:15000});
+      if(!res?.ok){const code=mediaErrorCode(res?.message);throw fault(code,mediaErrorMessage(code));}
+      return res.result;
+    }
+    const botCfg=controller.config.bots.find(b=>b.id===botId);
+    const groups=[];
+    for(const g of botCfg?.groups||[]){
+      const res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:g.groupOpenid,limit},timeoutMs:15000});
+      if(res?.ok&&res.result)groups.push(res.result);
+    }
+    return {bot_id:botId,lan:scopedLanStatus(scope),groups};
+  }
+  if(args.bot_id!==undefined){
+    if(!BOT_IDS.includes(args.bot_id))throw fault('BOT_CONFIG_INVALID','机器人编号无效。');
+    if(groupId){
+      if(!controller.knowsGroup(args.bot_id,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人。');
+      const res=await cindy.node.request({method:'lan/list',params:{botId:args.bot_id,groupOpenid:groupId,limit},timeoutMs:15000});
+      if(!res?.ok){const code=mediaErrorCode(res?.message);throw fault(code,mediaErrorMessage(code));}
+      return res.result;
+    }
+    const groups=[];
+    for(const g of knownGroupsForBot(args.bot_id)){
+      const res=await cindy.node.request({method:'lan/list',params:{botId:args.bot_id,groupOpenid:g.groupOpenid,limit},timeoutMs:15000});
+      if(res?.ok&&res.result)groups.push(res.result);
+    }
+    return {bot_id:args.bot_id,lan:lanStatus,groups};
+  }
+  if(groupId)throw fault('INVALID_LAN_QUERY','按群筛选时请同时指定 bot_id。');
+  await refreshLanStatus();
+  return {lan:lanStatus};
+}
+async function deleteLanFileTool(args,sessionId){
+  const scope=await callerScope(sessionId);
+  if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务无权删除内网下载文件；仅主人或私聊 Admin 可删除。');
+  const botId=args.bot_id,groupId=args.group_openid,fileId=args.file_id;
+  if(!BOT_IDS.includes(botId)||typeof groupId!=='string'||!CHAT_ID_RE.test(groupId)||typeof fileId!=='string'||!LAN_FILE_ID_RE.test(fileId)){
+    throw fault('LAN_FILE_NOT_FOUND','请提供有效的 bot_id、group_openid 与 file_id。');
+  }
+  if(scope.kind==='private-admin'){
+    await assertPrivateAdminActive(scope);
+    if(botId!==scope.botId||!controller.configuredGroup(scope.botId,groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能删除本机器人已在设置中配置群的文件。');
+  }else if(!controller.knowsGroup(botId,groupId)){
+    throw fault('GROUP_NOT_FOUND','该群不属于此机器人。');
+  }
+  const res=await cindy.node.request({method:'lan/delete',params:{botId,groupOpenid:groupId,fileId},timeoutMs:15000});
+  if(!res?.ok){const code=mediaErrorCode(res?.message);throw fault(code,mediaErrorMessage(code));}
+  await refreshLanStatus();
+  channel.postMessage({type:'lan-updated',botId,groupId});
+  return res.result;
+}
 let bootError = null, checkedAt = null, proactiveError = null, lastHandoffSweepAt = 0;
 const HANDOFF_SWEEP_MS = 15 * 60 * 1000;
 // Maintenance only: a missing worker or an unsupported host must never fail boot.
@@ -316,7 +584,7 @@ async function sweepHandoffs(force = false) {
   lastHandoffSweepAt = now;
   try { await cindy.node.request({ method: "qq/sweep-handoff", params: {}, timeoutMs: 30000 }); } catch {}
 }
-const snapshot = () => ({ ...controller.snapshot(), bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError });
+const snapshot = () => ({ ...controller.snapshot(), lanDownload: lanStatus, bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError });
 function failBoot(error, message) {
   bootError = { code: error.code || "BOOT_FAILED", message }; checkedAt = Date.now();
   channel.postMessage({ type: "boot-error", error: bootError });
@@ -324,7 +592,7 @@ function failBoot(error, message) {
 }
 const ready = (async () => {
   if (typeof cindy.targets?.send !== "function") throw fault("HOST_UNSUPPORTED", "当前 Cindy 缺少项目投递接口。");
-  const raw = await (await fetch("/kv")).json(), config = fleetConfig(raw);
+  const raw = await (await fetch("/kv")).json(), config = fleetConfig(raw, { enforceSizeLimit: false });
   // Same-source migration retains the original vault key; credentials never enter /kv.
   if (raw.schema !== 3) { if(await rawIO.read("config-legacy-1.5.1.json")===null)await rawIO.write("config-legacy-1.5.1.json",JSON.stringify(raw)); const saved = await fetch("/kv", { method: "PUT", body: JSON.stringify(config) }); if (!saved.ok) throw fault("CONFIG_SAVE_FAILED", "旧配置转换后无法保存。"); }
   const previousSessions = await readState("qq-source-session-compat.json");
@@ -349,11 +617,11 @@ const ready = (async () => {
     }
     if(usageLedger.dirty)await usageLedger.save();
   } catch (error) { usageError = { code: error.code || 'USAGE_STATE_INVALID', message: error.message || '用量统计数据无法读取。' }; }
-  await controller.configure(config); checkedAt=Date.now();
+  await controller.configure(config, undefined, { enforceSizeLimit: false }); await syncLanConfig(); checkedAt=Date.now();
   try { await proactive.init(); } catch (error) { proactiveError = { code: error.code || "PROACTIVE_STATE_INVALID", message: error.message || "主动消息记录无法读取，请检查插件数据。" }; }
 })().catch(error => { failBoot(error, "插件启动自检未通过，请检查权限或保存的数据；修复后重新启用插件。"); });
 const uiRequests = new Map();
-setInterval(async () => { await ready; if (!bootError) { try { await controller.tick(); } catch (error) { failBoot(error, "状态保存失败，已停止发送，请检查插件数据。"); } if (!bootError) { try { await sweepHandoffs(); if (!proactiveError) await proactive.prune(); } catch {} } } }, 15000);
+setInterval(async () => { await ready; if (!bootError) { try { await controller.tick(); } catch (error) { failBoot(error, "状态保存失败，已停止发送，请检查插件数据。"); } if (!bootError) { try { if (lanNeedsSync || (controller.config.lanDownload?.enabled !== false && !lanStatus)) await syncLanConfig(); await sweepHandoffs(); if (!proactiveError) await proactive.prune(); } catch {} } } }, 15000);
 async function selfCheck() {
   await ready;
   if (!bootError) {
@@ -390,6 +658,7 @@ async function selfCheck() {
         else await controller.status({ botId: cfg.id, state: "error", code: "NODE_STOPPED", epoch: b.connectionEpoch });
       } catch (error) { await controller.status({ botId: cfg.id, state: ["PERMISSION_DENIED", "QQ_SECRET_REQUIRED"].includes(error.code) ? "needs_config" : "error", code: error.code || "NODE_REQUEST_FAILED", epoch: b.connectionEpoch }); }
     }
+    await syncLanConfig();
     await sweepHandoffs(true);
     if (!proactiveError) { try { await proactive.prune(); } catch {} }
     await controller.tick();
@@ -413,7 +682,7 @@ channel.onmessage = async event => {
         else if (msg.action === "self-check") data = await selfCheck();
         else {
           if (bootError) throw fault(bootError.code, bootError.message);
-          if (msg.action === "reload") { await controller.configure(await (await fetch("/kv")).json(), msg.botId); data = snapshot(); }
+          if (msg.action === "reload") { await controller.configure(await (await fetch("/kv")).json(), msg.botId); await syncLanConfig(); data = snapshot(); }
           else if(msg.action==='quiet-prepare') {
             const group=controller.config.bots.find(b=>b.id===msg.botId)?.groups.find(g=>g.groupOpenid===msg.groupId);
             if(!group?.projectId||!group.route)throw fault('GROUP_CONFIG_REQUIRED','请先为群选择项目和模型。');
@@ -433,7 +702,34 @@ channel.onmessage = async event => {
           else if(msg.action==='release-waiting'){const b=controller.controllers.get(msg.botId);if(!b)throw fault('BOT_CONFIG_INVALID','机器人不存在。');await b.releaseWaiting(msg.requestId);data=snapshot();}
           else if (msg.action === "clear-history") { await controller.clearHistory(msg.botId); data = snapshot(); }
           else if (msg.action === "end-group-session") { data = { ...(await controller.endGroupSession(msg.botId, msg.groupId)), snapshot: snapshot() }; }
-          else if (msg.action === "clear-bot") { await controller.clearBot(msg.botId); data = snapshot(); }
+          else if (msg.action === "clear-bot") { await controller.clearBot(msg.botId); await syncLanConfig(); data = snapshot(); }
+          else if (msg.action === "lan-list-files") {
+            if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== 'string' || !CHAT_ID_RE.test(msg.groupId)) throw fault('INVALID_LAN_QUERY', '群标识无效。');
+            const res = await cindy.node.request({ method: 'lan/list', params: { botId: msg.botId, groupOpenid: msg.groupId, limit: 200 }, timeoutMs: 15000 });
+            if (!res?.ok) { const code = mediaErrorCode(res?.message); throw fault(code, mediaErrorMessage(code)); }
+            data = res.result;
+          }
+          else if (msg.action === "lan-delete-file") {
+            if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== 'string' || !CHAT_ID_RE.test(msg.groupId) || typeof msg.fileId !== 'string' || !LAN_FILE_ID_RE.test(msg.fileId)) throw fault('LAN_FILE_NOT_FOUND', '文件或群标识无效。');
+            const res = await cindy.node.request({ method: 'lan/delete', params: { botId: msg.botId, groupOpenid: msg.groupId, fileId: msg.fileId }, timeoutMs: 15000 });
+            if (!res?.ok) { const code = mediaErrorCode(res?.message); throw fault(code, mediaErrorMessage(code)); }
+            await refreshLanStatus();
+            data = { deleted: res.result, snapshot: snapshot() };
+          }
+          else if (msg.action === "lan-clear-group") {
+            if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== 'string' || !CHAT_ID_RE.test(msg.groupId)) throw fault('INVALID_LAN_QUERY', '群标识无效。');
+            const res = await cindy.node.request({ method: 'lan/clear-group', params: { botId: msg.botId, groupOpenid: msg.groupId }, timeoutMs: 15000 });
+            if (!res?.ok) { const code = mediaErrorCode(res?.message); throw fault(code, mediaErrorMessage(code)); }
+            await refreshLanStatus();
+            data = { cleared: res.result, snapshot: snapshot() };
+          }
+          else if (msg.action === "lan-rotate-token") {
+            if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== 'string' || !CHAT_ID_RE.test(msg.groupId)) throw fault('INVALID_LAN_QUERY', '群标识无效。');
+            const res = await cindy.node.request({ method: 'lan/rotate-token', params: { botId: msg.botId, groupOpenid: msg.groupId }, timeoutMs: 15000 });
+            if (!res?.ok) { const code = mediaErrorCode(res?.message); throw fault(code, mediaErrorMessage(code)); }
+            await refreshLanStatus();
+            data = { rotated: res.result, snapshot: snapshot() };
+          }
           else if (msg.action === "usage-stats") {
             if (!BOT_IDS.includes(msg.botId)) throw fault('BOT_CONFIG_INVALID', '机器人编号无效。');
             if (usageError) throw fault(usageError.code, usageError.message);
@@ -481,12 +777,14 @@ cindy.onHostMessage(async msg => {
       if (msg.method === "qq/message") await controller.receive(msg.params);
       else if (msg.method === "qq/status") await controller.status(msg.params);
       else if (msg.method === "qq/gateway") controller.gateway(msg.params);
-      else if (msg.method === "qq/tick") { controller.syncGateways(msg.params?.bots); await controller.tick(); }
+      else if (msg.method === "qq/tick") { controller.syncGateways(msg.params?.bots); await controller.tick(); if (lanNeedsSync || (controller.config.lanDownload?.enabled !== false && !lanStatus)) void syncLanConfig(); }
     } catch (error) { failBoot(error, "消息处理或保存失败，已停止发送，请保留数据检查；未自动重发。"); }
   }
   if (msg.type === "event" && msg.name === "node-status" && ["stopped", "crashed"].includes(msg.state) && !bootError) {
+    lanNeedsSync = true;
+    lanStatus = null;
     await controller.stopped();
-    setTimeout(async () => { if (!bootError) { try { await controller.recover(); } catch {} } }, 2000);
+    setTimeout(async () => { if (!bootError) { try { await controller.recover(); await syncLanConfig(); } catch {} } }, 2000);
   }
   if (msg.type !== "tool-call") return;
   try {
@@ -499,6 +797,7 @@ cindy.onHostMessage(async msg => {
       if(isAdmin){
         view.bots=[controller.adminView(scope.botId)];
         delete view.config;
+        view.lanDownload=scopedLanStatus(scope);
         view.proactiveMessages=(view.proactiveMessages||[]).filter(r=>r.botId===scope.botId);
         view.proactiveError=null;
       } else if(!isOwner){
@@ -506,6 +805,7 @@ cindy.onHostMessage(async msg => {
         // This is a caller-scoped request view, not the persisted global KV.
         // An empty visible request list must never impersonate bots:[] in KV.
         delete view.config;
+        delete view.lanDownload;
       }
       result = { ...view, caller_scope:isAdmin?{kind:'private-admin',bot_id:scope.botId}:scope, config_visibility:isOwner?'full':isAdmin?'scoped':'not-included', ...(!isOwner && !isAdmin ? { proactiveMessages: [], proactiveError: null, scope_message:scope.kind==='unverified'?'调用来源未核实，未提供全局机器人配置；空的可见请求列表不代表账号或凭证被删除。':'仅显示本任务请求；未提供全局机器人配置。' } : isAdmin ? { scope_message:'仅显示本机器人状态与群列表；不读取成员会话历史或其它机器人配置。' } : {}), hostImageAttachments: await imageSupport().catch(() => false),
         ...(isOwner || isAdmin ? { hostTaskCapabilities: await (async () => cindy.tasks?.capabilities?.())().catch(() => null) } : {}) };
@@ -523,6 +823,9 @@ cindy.onHostMessage(async msg => {
     else if (msg.tool === "update_group_settings") result = await updateGroupSettings(args,args.session_context?.session_id);
     else if (msg.tool === "end_group_session") result = await endGroupSession(args,args.session_context?.session_id);
     else if (msg.tool === "get_usage_stats") result = await getUsageStatsTool(args,args.session_context?.session_id);
+    else if (msg.tool === "publish_lan_file") result = await publishLanFileTool(args,args.session_context?.session_id,msg.callId);
+    else if (msg.tool === "list_lan_files") result = await listLanFilesTool(args,args.session_context?.session_id);
+    else if (msg.tool === "delete_lan_file") result = await deleteLanFileTool(args,args.session_context?.session_id);
     else throw fault("UNKNOWN_TOOL", "不支持的工具。");
     await cindy.send({ type: "tool-result", callId: msg.callId, ok: true, result });
   } catch (error) { await cindy.send({ type: "tool-result", callId: msg.callId, ok: false, errorCode: error.code || "QQ_PLUGIN_FAILED", message: error.message || "操作失败，请查看插件设置。" }); }

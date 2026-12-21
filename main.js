@@ -1,11 +1,33 @@
 (() => {
   // src/config.mjs
   var BOT_IDS = ["bot1", "bot2", "bot3", "bot4"];
+  var DEFAULT_LAN_PORT = 18765;
+  var DEFAULT_LAN_RETENTION_DAYS = 7;
   var secretKey = (id) => id === "bot1" ? "qq_app_secret" : "qq_app_secret_" + id.slice(3);
   var connectMethod = (id) => id === "bot1" ? "qq/connect" : "qq/connect/" + id.slice(3);
   var invalid = (message) => {
     throw Object.assign(new Error(message), { code: "BOT_CONFIG_INVALID" });
   };
+  function lanDownloadFrom(raw) {
+    if (raw == null) return { enabled: true, port: DEFAULT_LAN_PORT, publicHost: "", retentionDays: DEFAULT_LAN_RETENTION_DAYS };
+    if (typeof raw !== "object" || Array.isArray(raw)) invalid("\u5185\u7F51\u4E0B\u8F7D\u914D\u7F6E\u65E0\u6548\u3002");
+    if (raw.enabled !== void 0 && typeof raw.enabled !== "boolean") invalid("\u5185\u7F51\u4E0B\u8F7D\u603B\u5F00\u5173\u65E0\u6548\u3002");
+    const port = raw.port === void 0 ? DEFAULT_LAN_PORT : raw.port;
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) invalid("\u5185\u7F51\u4E0B\u8F7D\u7AEF\u53E3\u987B\u4E3A 1024 \u5230 65535 \u4E4B\u95F4\u7684\u6574\u6570\u3002");
+    const retentionDays = raw.retentionDays === void 0 ? DEFAULT_LAN_RETENTION_DAYS : raw.retentionDays;
+    if (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 30) invalid("\u6587\u4EF6\u4FDD\u7559\u5929\u6570\u987B\u4E3A 1 \u5230 30 \u4E4B\u95F4\u7684\u6574\u6570\u3002");
+    if (raw.publicHost !== void 0 && typeof raw.publicHost !== "string") invalid("\u5BF9\u5916\u8BBF\u95EE\u5730\u5740\u65E0\u6548\u3002");
+    const publicHost = typeof raw.publicHost === "string" ? raw.publicHost.trim() : "";
+    if (publicHost.length > 253 || /[\s/\\?#@\u0000-\u001f\u007f]/.test(publicHost) || publicHost.includes(":") && !/^[0-9a-fA-F:]+$/.test(publicHost)) {
+      invalid("\u5BF9\u5916\u8BBF\u95EE\u5730\u5740\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u4EC5\u586B\u5199 IP \u6216\u4E3B\u673A\u540D\uFF08\u4E0D\u542B\u534F\u8BAE\u548C\u7AEF\u53E3\uFF09\u3002");
+    }
+    return {
+      enabled: raw.enabled !== false,
+      port,
+      publicHost,
+      retentionDays
+    };
+  }
   function idleMinutesFrom(value = 120) {
     if (!Number.isInteger(value) || value < 5 || value > 1200) invalid("\u4F1A\u8BDD\u65F6\u957F\u987B\u4E3A 5 \u5230 1200 \u4E4B\u95F4\u7684\u6574\u6570\u5206\u949F\u3002");
     return value;
@@ -81,13 +103,14 @@
       seen.add(g.groupOpenid);
       const projectId = g.projectId || "";
       if (typeof projectId !== "string" || projectId.length > 4096 || projectId.includes("\0")) invalid("\u9879\u76EE\u6807\u8BC6\u65E0\u6548\u3002");
+      if (g.allowLanDownload !== void 0 && typeof g.allowLanDownload !== "boolean") invalid("\u7FA4\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u65E0\u6548\u3002");
       if (g.quiet !== void 0 && typeof g.quiet !== "boolean") invalid("\u9759\u9ED8\u8FD0\u884C\u8BBE\u7F6E\u65E0\u6548\u3002");
       if (g.quietPermission !== void 0 && !["follow", "ask", "auto", "bypassPermissions"].includes(g.quietPermission)) invalid("\u9759\u9ED8\u4EFB\u52A1\u6743\u9650\u65E0\u6548\u3002");
       if (g.quietGrant !== void 0 && (typeof g.quietGrant !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(g.quietGrant))) invalid("\u9759\u9ED8\u4EFB\u52A1\u6388\u6743\u65E0\u6548\u3002");
-      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true, quiet: g.quiet === true, quietPermission: g.quietPermission || "follow", ...g.quietGrant ? { quietGrant: g.quietGrant } : {} };
+      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true, allowLanDownload: g.allowLanDownload !== false, quiet: g.quiet === true, quietPermission: g.quietPermission || "follow", ...g.quietGrant ? { quietGrant: g.quietGrant } : {} };
     });
   }
-  function fleetConfig(raw = {}) {
+  function fleetConfig(raw = {}, options = {}) {
     if (raw.schema !== void 0 && ![1, 2, 3].includes(raw.schema)) throw Object.assign(new Error("\u7FA4\u914D\u7F6E\u6765\u81EA\u4E0D\u517C\u5BB9\u7248\u672C\uFF0C\u5DF2\u4FDD\u7559\u539F\u914D\u7F6E\uFF0C\u672A\u964D\u7EA7\u8986\u76D6\u3002"), { code: "CONFIG_UNSUPPORTED" });
     const input = Array.isArray(raw.bots) ? raw.bots : [{ ...raw, id: "bot1", name: "\u673A\u5668\u4EBA 1" }];
     if (input.length > 4) throw Object.assign(new Error("\u6700\u591A\u914D\u7F6E 4 \u4E2A\u673A\u5668\u4EBA\u3002"), { code: "BOT_LIMIT" });
@@ -102,8 +125,9 @@
       const privateChat = raw.schema === 3 && b.privateChat !== void 0 ? privateChatFrom(b.privateChat) : void 0;
       return { id: b.id, idleMinutes: idleMinutesFrom(b.idleMinutes), waitAttentionMinutes: waitAttentionMinutesFrom(b.waitAttentionMinutes), name: typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, 60) : "\u673A\u5668\u4EBA " + (index + 1), appId, enabled: b.enabled === true && !paused, paused, sandbox: b.sandbox === true, groupMode: "all", groups: raw.schema === 3 ? groupsFrom(b.groups) : [], ...privateChat ? { privateChat } : {} };
     });
-    const config = { schema: 3, bots };
-    if (new TextEncoder().encode(JSON.stringify(config)).length > 64e3) invalid("\u7FA4\u914D\u7F6E\u8D85\u8FC7\u5B58\u50A8\u4E0A\u9650\uFF0C\u8BF7\u51CF\u5C11\u914D\u7F6E\u540E\u4FDD\u5B58\uFF1B\u539F\u914D\u7F6E\u672A\u8986\u76D6\u3002");
+    const lanDownload = lanDownloadFrom(raw.lanDownload);
+    const config = { schema: 3, bots, lanDownload };
+    if (options.enforceSizeLimit !== false && new TextEncoder().encode(JSON.stringify(config)).length > 64e3) invalid("\u7FA4\u914D\u7F6E\u8D85\u8FC7\u5B58\u50A8\u4E0A\u9650\uFF0C\u8BF7\u51CF\u5C11\u914D\u7F6E\u540E\u4FDD\u5B58\uFF1B\u539F\u914D\u7F6E\u672A\u8986\u76D6\u3002");
     return config;
   }
 
@@ -120,7 +144,7 @@
   function sanitizeFileName(value) {
     if (typeof value !== "string") return "file";
     const cleaned = value.replace(/[\u0000-\u001f\u007f/\\]/g, "").trim().slice(0, MAX_FILE_NAME_LENGTH);
-    return cleaned || "file";
+    return !cleaned || cleaned === "." || cleaned === ".." ? "file" : cleaned;
   }
   function outboundCatalog(raw = {}) {
     const attachments = raw?.attachments;
@@ -171,6 +195,9 @@
   function outboundPolicy(group) {
     return { allowImages: group?.allowSendImages === true, allowFiles: group?.allowSendFiles === true };
   }
+  function lanDownloadAllowed(group) {
+    return group?.allowLanDownload !== false;
+  }
   function privateOutboundPolicy(privateChat) {
     return { allowImages: privateChat?.allowSendImages !== false, allowFiles: privateChat?.allowSendFiles !== false };
   }
@@ -179,6 +206,13 @@
     "GROUP_FILE_SEND_DISABLED",
     "C2C_IMAGE_SEND_DISABLED",
     "C2C_FILE_SEND_DISABLED",
+    "LAN_DOWNLOAD_DISABLED",
+    "GROUP_LAN_DOWNLOAD_DISABLED",
+    "LAN_SERVER_UNAVAILABLE",
+    "LAN_PORT_IN_USE",
+    "LAN_PORT_FORBIDDEN",
+    "LAN_FILE_NOT_FOUND",
+    "LAN_STORAGE_ERROR",
     "STORAGE_UNSUPPORTED",
     "MEDIA_UNAVAILABLE",
     "HANDOFF_UNAVAILABLE",
@@ -200,11 +234,25 @@
       case "GROUP_IMAGE_SEND_DISABLED":
         return "\u76EE\u6807\u7FA4\u672A\u5F00\u542F\u56FE\u7247\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u53D1\u9001\u56FE\u7247\u300D\u3002";
       case "GROUP_FILE_SEND_DISABLED":
-        return "\u76EE\u6807\u7FA4\u672A\u5F00\u542F\u6587\u4EF6/\u6587\u6863\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u53D1\u9001\u6587\u4EF6/\u6587\u6863\u300D\u3002";
+        return "\u76EE\u6807\u7FA4\u672A\u5F00\u542F\u76F4\u63A5\u53D1\u9001\u6587\u4EF6/\u6587\u6863\u5230\u7FA4\uFF1B\u5982\u9700\u8BA9\u73A9\u5BB6\u81EA\u884C\u4E0B\u8F7D\uFF0C\u8BF7\u6539\u7528 publish_lan_file \u53D1\u5E03\u5230\u672C\u7FA4\u5185\u7F51\u4E0B\u8F7D\u533A\uFF0C\u6216\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u53D1\u9001\u6587\u4EF6/\u6587\u6863\u300D\u3002";
       case "C2C_IMAGE_SEND_DISABLED":
         return "\u79C1\u804A\u672A\u5F00\u542F\u56FE\u7247\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u79C1\u804A\u52FE\u9009\u300C\u5141\u8BB8\u79C1\u804A\u53D1\u9001\u56FE\u7247\u300D\u3002";
       case "C2C_FILE_SEND_DISABLED":
         return "\u79C1\u804A\u672A\u5F00\u542F\u6587\u4EF6/\u6587\u6863\u53D1\u9001\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u79C1\u804A\u52FE\u9009\u300C\u5141\u8BB8\u79C1\u804A\u53D1\u9001\u6587\u4EF6/\u6587\u6863\u300D\u3002";
+      case "LAN_DOWNLOAD_DISABLED":
+        return "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u5DF2\u5173\u95ED\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u542F\u7528\u300C\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u300D\u3002";
+      case "GROUP_LAN_DOWNLOAD_DISABLED":
+        return "\u76EE\u6807\u7FA4\u5DF2\u5173\u95ED\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u4E3A\u8BE5\u7FA4\u52FE\u9009\u300C\u5141\u8BB8\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\uFF08\u672C\u7FA4\u9694\u79BB\uFF09\u300D\u3002";
+      case "LAN_SERVER_UNAVAILABLE":
+        return "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u7684\u670D\u52A1\u72B6\u6001\u3002";
+      case "LAN_PORT_IN_USE":
+        return "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u7AEF\u53E3\u5DF2\u88AB\u5360\u7528\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u66F4\u6362\u7AEF\u53E3\u3002";
+      case "LAN_PORT_FORBIDDEN":
+        return "\u65E0\u6743\u76D1\u542C\u8BE5\u5185\u7F51\u7AEF\u53E3\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u66F4\u6362\u4E3A 1024\u201365535 \u4E4B\u95F4\u7684\u7AEF\u53E3\u3002";
+      case "LAN_FILE_NOT_FOUND":
+        return "\u672A\u627E\u5230\u8BE5\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\uFF0C\u53EF\u80FD\u5DF2\u8FC7\u671F\u3001\u5DF2\u5220\u9664\u6216\u4E0D\u5C5E\u4E8E\u76EE\u6807\u7FA4\u3002";
+      case "LAN_STORAGE_ERROR":
+        return "\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\u5199\u5165\u6216\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u672C\u673A\u78C1\u76D8\u7A7A\u95F4\u4E0E\u6743\u9650\u3002";
       case "STORAGE_UNSUPPORTED":
         return "\u5F53\u524D Cindy \u5BBF\u4E3B\u4E0D\u652F\u6301\u5B58\u50A8\u8BFB\u53D6\uFF0C\u56FE\u7247\u6216\u6587\u4EF6\u672A\u53D1\u9001\u3002";
       case "MEDIA_UNAVAILABLE":
@@ -355,7 +403,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.15.0";
+  var PLUGIN_VERSION = "1.16.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
   function parseGroupLocalCommand(commandText) {
@@ -363,6 +411,7 @@
     if (!text) return null;
     if (/^\/(?:usage|tokens|用量)(?:\s|$)/i.test(text)) return { kind: "usage-self" };
     if (/^\/(?:rank|ranking|排行|排行榜|stats|统计)(?:\s+.*)?$/i.test(text)) return { kind: "usage-forbidden" };
+    if (/^\/(?:files|downloads?|文件|下载)(?:\s+.*)?$/i.test(text)) return { kind: "lan-files" };
     const m = /^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
     if (m) return { kind: "set-self-name", rawName: (m[1] || "").trim() };
     return null;
@@ -708,7 +757,11 @@
         this.changed();
         return;
       }
-      if (!this.groups.some((g) => g.id === m.groupId)) this.groups.push({ id: m.groupId, firstSeenAt: this.now() });
+      const isNewGroup = !this.groups.some((g) => g.id === m.groupId);
+      if (isNewGroup) {
+        this.groups.push({ id: m.groupId, firstSeenAt: this.now() });
+        this.host.onGroupObserved?.(m.groupId);
+      }
       this.groups = this.groups.slice(-40);
       if (typeof m.senderName === "string" && m.senderName.trim()) this.host.observeName?.(m.groupId, m.senderId, m.senderName);
       if (this.jobs.length >= 200) {
@@ -724,7 +777,7 @@
       const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
       const localCmd = cfg?.projectId && cfg.route && !m.hasAttachments && !imageCount ? parseGroupLocalCommand(commandText) : null;
       if (localCmd && typeof this.host.handleGroupCommand === "function") {
-        const code = localCmd.kind === "usage-forbidden" ? "USAGE_ADMIN_ONLY" : localCmd.kind === "set-self-name" ? "MEMBER_ALIAS_UPDATED" : "USAGE_QUERY";
+        const code = localCmd.kind === "usage-forbidden" ? "USAGE_ADMIN_ONLY" : localCmd.kind === "set-self-name" ? "MEMBER_ALIAS_UPDATED" : localCmd.kind === "lan-files" ? "LAN_FILES_QUERY" : "USAGE_QUERY";
         const j2 = { id, chatType: "group", appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount: 0, state: "replied", code, delivery: "passive", finalEligible: false };
         const replyText = await this.host.handleGroupCommand(localCmd, { groupId: m.groupId, groupLabel: cfg.label || "", senderId: m.senderId });
         this.jobs.push(j2);
@@ -961,7 +1014,9 @@
     async question(id, session) {
       const j = await this.forCaller(id, session);
       const policy = this.outboundPolicyFor(j);
-      const common = { request_id: j.id, chat_type: this.chatType(j), sender_id: j.senderId, state: j.state, code: j.code, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles };
+      const isGroup = this.chatType(j) === "group";
+      const allowLan = isGroup ? lanDownloadAllowed(this.groupConfig(j.groupId)) : false;
+      const common = { request_id: j.id, chat_type: this.chatType(j), sender_id: j.senderId, state: j.state, code: j.code, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles, allow_lan_download: allowLan, ...isGroup && typeof this.host.lanEnabled === "function" ? { lan_download_enabled: allowLan && this.host.lanEnabled() } : {} };
       return this.chatType(j) === "c2c" ? { ...common, user_openid: j.senderId } : { ...common, group_id: j.groupId };
     }
     outboundPolicyFor(j) {
@@ -1204,8 +1259,8 @@
     changed() {
       this.host.changed?.(this.snapshot());
     }
-    configure(raw, reconnectId) {
-      const cfg = fleetConfig(raw);
+    configure(raw, reconnectId, options) {
+      const cfg = fleetConfig(raw, options);
       this.desired = cfg;
       const run = this.configuring.then(async () => {
         const old = this.config;
@@ -1360,8 +1415,8 @@
       const b = this.controllers.get(id), cfg = this.config.bots.find((x) => x.id === id);
       if (!b || !cfg) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
       const groups = /* @__PURE__ */ new Map();
-      for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || "", configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, quiet: g.quiet === true });
-      for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: "", configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, quiet: false });
+      for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || "", configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, allow_lan_download: g.allowLanDownload !== false, quiet: g.quiet === true });
+      for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: "", configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, allow_lan_download: true, quiet: false });
       const pc = cfg.privateChat || {};
       return { id: cfg.id, name: cfg.name, connection: b.connection, connectionCode: b.connectionCode, config: { appId: cfg.appId, enabled: cfg.enabled, sandbox: cfg.sandbox, privateChat: { enabled: pc.enabled === true, project_configured: !!pc.projectId, route_configured: !!pc.route, model: pc.route?.model || "", effort: pc.route?.effort || "", admin_whitelist_count: Array.isArray(pc.adminOpenids) ? pc.adminOpenids.length : 0, allow_send_images: pc.allowSendImages !== false, allow_send_files: pc.allowSendFiles !== false } }, groups: [...groups.values()], conversation_count: b.histories.filter((h) => b.now() - h.updatedAt < cfg.idleMinutes * 6e4).length, jobs: { queued: b.jobs.filter((j) => j.state === "queued").length, waiting: b.jobs.filter((j) => j.state === "waiting").length, total: b.jobs.length } };
     }
@@ -2360,9 +2415,134 @@ ${list}`.slice(0, MAX_QQ_TEXT);
   function groupLabelsForBot(botId) {
     return Object.fromEntries(knownGroupsForBot(botId).map((g) => [g.groupOpenid, g.label || ""]));
   }
+  function formatFileSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+  function formatRemainingDays(expiresAt, now = Date.now()) {
+    const left = expiresAt - now;
+    if (left <= 0) return "\u5373\u5C06\u8FC7\u671F";
+    const hours = Math.ceil(left / (60 * 60 * 1e3));
+    if (hours < 24) return "\u5269\u4F59 " + hours + " \u5C0F\u65F6";
+    return "\u5269\u4F59 " + Math.ceil(left / (24 * 60 * 60 * 1e3)) + " \u5929";
+  }
+  function isGroupLanEnabled(botId, groupId) {
+    if (controller.config.lanDownload?.enabled === false) return false;
+    const bot = controller.config.bots.find((b) => b.id === botId);
+    if (!bot) return false;
+    const group = bot.groups?.find((g) => g.groupOpenid === groupId);
+    return group ? lanDownloadAllowed(group) : true;
+  }
+  function lanConfigPayload() {
+    const lan = lanDownloadFrom(controller.config.lanDownload);
+    const groups = [];
+    for (const bot of controller.config.bots) {
+      const seen = /* @__PURE__ */ new Set();
+      for (const g of bot.groups || []) {
+        seen.add(g.groupOpenid);
+        groups.push({ botId: bot.id, groupOpenid: g.groupOpenid, label: g.label || "", allowed: g.allowLanDownload !== false });
+      }
+      for (const g of controller.controllers.get(bot.id)?.groups || []) {
+        if (seen.has(g.id)) continue;
+        groups.push({ botId: bot.id, groupOpenid: g.id, label: "", allowed: true });
+      }
+    }
+    return { ...lan, groups };
+  }
+  var lanStatus = null;
+  var lanNeedsSync = true;
+  var lanSyncChain = Promise.resolve();
+  function syncLanConfig() {
+    const run = lanSyncChain.then(async () => {
+      try {
+        const res = await cindy.node.request({ method: "lan/configure", params: lanConfigPayload(), timeoutMs: 3e4 });
+        if (res?.ok && res.result && typeof res.result.state === "string") {
+          lanStatus = res.result;
+          lanNeedsSync = false;
+          channel.postMessage({ type: "snapshot", snapshot: snapshot() });
+        } else {
+          lanNeedsSync = true;
+          if (controller.config.lanDownload?.enabled !== false) {
+            lanStatus = null;
+            channel.postMessage({ type: "snapshot", snapshot: snapshot() });
+          }
+        }
+        return lanStatus;
+      } catch {
+        lanNeedsSync = true;
+        if (controller.config.lanDownload?.enabled !== false) {
+          lanStatus = null;
+          channel.postMessage({ type: "snapshot", snapshot: snapshot() });
+        }
+        return lanStatus;
+      }
+    });
+    lanSyncChain = run.catch(() => {
+    });
+    return run;
+  }
+  async function refreshLanStatus() {
+    try {
+      const res = await cindy.node.request({ method: "lan/status", params: {}, timeoutMs: 15e3 });
+      if (res?.ok && res.result && typeof res.result.state === "string") {
+        lanStatus = res.result;
+        channel.postMessage({ type: "snapshot", snapshot: snapshot() });
+      }
+    } catch {
+    }
+    return lanStatus;
+  }
+  function scopedLanStatus(scope) {
+    if (!lanStatus) return null;
+    if (scope.kind === "owner") return lanStatus;
+    if (scope.kind === "private-admin") {
+      const groups = {};
+      let totalFiles = 0, totalBytes = 0;
+      for (const [k, g] of Object.entries(lanStatus.groups || {})) {
+        if (g.botId === scope.botId && controller.configuredGroup(scope.botId, g.groupOpenid)) {
+          groups[k] = g;
+          totalFiles += g.fileCount || 0;
+          totalBytes += g.totalBytes || 0;
+        }
+      }
+      return { ...lanStatus, totalFiles, totalBytes, groups };
+    }
+    return null;
+  }
   async function handleGroupCommand(botId, cmd, ctx) {
     if (cmd.kind === "usage-self") return usageLedger.formatMemberUsageReply(botId, ctx.groupId, ctx.senderId, ctx.groupLabel);
     if (cmd.kind === "usage-forbidden") return "\u7FA4\u5185\u4EC5\u652F\u6301\u67E5\u8BE2\u4E2A\u4EBA Token \u7528\u91CF\uFF08\u53D1\u9001 /usage\uFF09\uFF1B\u6392\u884C\u4E0E\u5168\u7FA4\u7EDF\u8BA1\u4EC5\u9650\u7BA1\u7406\u5458\u5728\u79C1\u804A\u6216\u63D2\u4EF6\u9762\u677F\u67E5\u770B\u3002";
+    if (cmd.kind === "lan-files") {
+      if (!isGroupLanEnabled(botId, ctx.groupId)) return "\u672C\u7FA4\u6682\u672A\u5F00\u542F\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u3002";
+      if (lanNeedsSync || !lanStatus?.running) await syncLanConfig();
+      let res;
+      try {
+        res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: ctx.groupId, limit: 10 }, timeoutMs: 15e3 });
+      } catch {
+        lanNeedsSync = true;
+        lanStatus = null;
+        return "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458\u68C0\u67E5\u63D2\u4EF6\u8BBE\u7F6E\u3002";
+      }
+      if (!res?.ok || !res.result) {
+        lanNeedsSync = true;
+        return "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458\u68C0\u67E5\u63D2\u4EF6\u8BBE\u7F6E\u3002";
+      }
+      const data = res.result;
+      if (!data.lan_enabled || !data.allow_lan_download) return "\u672C\u7FA4\u6682\u672A\u5F00\u542F\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u3002";
+      if (!data.server_running) return "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u6682\u672A\u5C31\u7EEA\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458\u68C0\u67E5\u63D2\u4EF6\u8BBE\u7F6E\u3002";
+      const files = Array.isArray(data.files) ? data.files : [];
+      if (!files.length) return "\u672C\u7FA4\u6682\u65E0\u53EF\u4E0B\u8F7D\u7684\u5185\u7F51\u6587\u4EF6\u3002";
+      const lines = ["\u672C\u7FA4\u5185\u7F51\u53EF\u4E0B\u8F7D\u6587\u4EF6\uFF08\u5171 " + data.total_count + " \u4E2A\uFF0C\u4EC5\u5C55\u793A\u6700\u65B0 " + files.length + " \u4E2A\uFF09\uFF1A"];
+      for (const [idx, f] of files.entries()) {
+        const item = idx + 1 + ". " + f.file_name + "\uFF08" + formatFileSize(f.bytes) + "\uFF09| \u63D0\u53D6\u7801\uFF1A" + f.pickup_code + " | " + formatRemainingDays(f.expires_at);
+        if ((lines.join("\n") + "\n" + item).length > 1680) break;
+        lines.push(item);
+      }
+      lines.push("\u8BF7\u5728\u516C\u53F8\u5185\u7F51\u6253\u5F00\u672C\u7FA4\u4E13\u5C5E\u4E0B\u8F7D\u9875\u6216\u63D0\u53D6\u7801\u9875\u9762\u4E0B\u8F7D\uFF08\u5165\u53E3\u89C1\u7FA4\u516C\u544A\u6216\u5411\u7BA1\u7406\u5458\u83B7\u53D6\uFF09\u3002");
+      return lines.join("\n").slice(0, 1800);
+    }
     if (cmd.kind === "set-self-name") {
       if (!cmd.rawName) return "\u7528\u6CD5\uFF1A/name \u4F60\u7684\u6635\u79F0\uFF08\u6700\u591A 30 \u5B57\uFF09\uFF0C\u7528\u4E8E\u5728\u7EDF\u8BA1\u4E2D\u5C55\u793A\u540D\u79F0\uFF1B\u53D1\u9001 /name - \u53EF\u6E05\u9664\u3002";
       if (cmd.rawName === "-") {
@@ -2421,6 +2601,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     imageSupport,
     warnQuiet,
     observeName: (groupId, senderId, name) => usageLedger.observeName(id, groupId, senderId, name),
+    onGroupObserved: () => {
+      void syncLanConfig();
+    },
+    lanEnabled: () => controller.config.lanDownload?.enabled !== false && (lanStatus ? lanStatus.running === true : true),
     bindUsageSession: (taskId, info) => usageLedger.bindSession(taskId, { botId: id, groupId: info.groupId, senderId: info.senderId }, true),
     handleGroupCommand: (cmd, ctx) => handleGroupCommand(id, cmd, ctx),
     handleAdminCommand: (cmd) => handleAdminCommand(id, cmd),
@@ -2527,10 +2711,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u4E0D\u80FD\u4FEE\u6539\u673A\u5668\u4EBA\u914D\u7F6E\u3002");
     const botId = args.bot_id, groupId = args.group_openid;
     if (!BOT_IDS.includes(botId) || typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId)) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u6307\u5B9A\u6709\u6548\u7684\u673A\u5668\u4EBA\u548C\u7FA4\u6807\u8BC6\u3002");
-    const hasLabel = args.label !== void 0, hasImages = args.allow_send_images !== void 0, hasFiles = args.allow_send_files !== void 0;
-    if (!hasLabel && !hasImages && !hasFiles) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u81F3\u5C11\u63D0\u4F9B\u5907\u6CE8\u3001\u56FE\u7247\u5F00\u5173\u6216\u6587\u4EF6\u5F00\u5173\u4E4B\u4E00\u3002");
+    const hasLabel = args.label !== void 0, hasImages = args.allow_send_images !== void 0, hasFiles = args.allow_send_files !== void 0, hasLan = args.allow_lan_download !== void 0;
+    if (!hasLabel && !hasImages && !hasFiles && !hasLan) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u81F3\u5C11\u63D0\u4F9B\u5907\u6CE8\u3001\u56FE\u7247\u5F00\u5173\u3001\u6587\u4EF6\u5F00\u5173\u6216\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u4E4B\u4E00\u3002");
     if (hasLabel && (typeof args.label !== "string" || args.label.length > 60)) throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5907\u6CE8\u6700\u591A 60 \u5B57\u3002");
-    if (hasImages && typeof args.allow_send_images !== "boolean" || hasFiles && typeof args.allow_send_files !== "boolean") throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u53D1\u9001\u5F00\u5173\u5FC5\u987B\u662F\u5E03\u5C14\u503C\u3002");
+    if (hasImages && typeof args.allow_send_images !== "boolean" || hasFiles && typeof args.allow_send_files !== "boolean" || hasLan && typeof args.allow_lan_download !== "boolean") throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5F00\u5173\u5FC5\u987B\u662F\u5E03\u5C14\u503C\u3002");
     if (scope.kind === "private-admin" && botId !== scope.botId) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
     if (scope.kind !== "private-admin" && !controller.knowsGroup(botId, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\uFF0C\u672A\u4FEE\u6539\u914D\u7F6E\u3002");
     const run = configWrite.then(async () => {
@@ -2544,10 +2728,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (scope.kind === "private-admin" && !bot.groups.some((g) => g.groupOpenid === groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
       let group = bot.groups.find((g) => g.groupOpenid === groupId);
       if (!group) {
-        group = { groupOpenid: groupId, label: "", projectId: "", route: null, allowSendImages: false, allowSendFiles: false, quiet: false, quietPermission: "follow" };
+        group = { groupOpenid: groupId, label: "", projectId: "", route: null, allowSendImages: false, allowSendFiles: false, allowLanDownload: true, quiet: false, quietPermission: "follow" };
         bot.groups = [...bot.groups, group];
       }
-      const next = { ...group, ...hasLabel ? { label: args.label.trim() } : {}, ...hasImages ? { allowSendImages: args.allow_send_images } : {}, ...hasFiles ? { allowSendFiles: args.allow_send_files } : {} };
+      const next = { ...group, ...hasLabel ? { label: args.label.trim() } : {}, ...hasImages ? { allowSendImages: args.allow_send_images } : {}, ...hasFiles ? { allowSendFiles: args.allow_send_files } : {}, ...hasLan ? { allowLanDownload: args.allow_lan_download } : {} };
       bot.groups = bot.groups.map((g) => g.groupOpenid === groupId ? next : g);
       const saved = fleetConfig(cfg);
       const put = await fetch("/kv", { method: "PUT", body: JSON.stringify(saved) });
@@ -2555,7 +2739,8 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       await put.json().catch(() => {
       });
       await controller.configure(saved);
-      return { ok: true, bot_id: botId, group_openid: groupId, label: next.label, allow_send_images: next.allowSendImages === true, allow_send_files: next.allowSendFiles === true };
+      await syncLanConfig();
+      return { ok: true, bot_id: botId, group_openid: groupId, label: next.label, allow_send_images: next.allowSendImages === true, allow_send_files: next.allowSendFiles === true, allow_lan_download: next.allowLanDownload !== false };
     });
     configWrite = run.catch(() => {
     });
@@ -2593,6 +2778,188 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     if (groupId) throw fault2("INVALID_USAGE_QUERY", "\u6309\u7FA4\u7B5B\u9009\u65F6\u8BF7\u540C\u65F6\u6307\u5B9A bot_id\u3002");
     return { period, bots: controller.config.bots.map((b) => usageLedger.ranking(b.id, { period, limit, groupLabels: groupLabelsForBot(b.id) })) };
   }
+  var LAN_FILE_ID_RE = /^[a-f0-9]{24}$/;
+  async function cleanupHandoffRefs(args) {
+    const files = Array.isArray(args?.cindy_handoff_files) ? args.cindy_handoff_files : [];
+    const refs = files.map((f) => f?.ref).filter((ref) => typeof ref === "string");
+    if (!refs.length) return;
+    try {
+      await cindy.node.request({ method: "qq/cleanup-handoff", params: { refs }, timeoutMs: 3e4 });
+    } catch {
+    }
+  }
+  async function assertPrivateAdminActive(scope) {
+    const bot = controller.config.bots.find((b) => b.id === scope.botId);
+    const identity = controller.taskIdentity(scope.taskId);
+    if (!bot || !bot.enabled || !identity || identity.appId !== bot.appId || !!identity.sandbox !== !!bot.sandbox || !privateAdmin(bot.privateChat, scope.senderId)) {
+      throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\u6216\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u53D8\u66F4\uFF0C\u672A\u6267\u884C\u3002");
+    }
+  }
+  async function publishLanFileTool(args, sessionId, callId) {
+    let catalog;
+    try {
+      let botId, groupId, requestId = "", uploadedBy = "";
+      if (args.request_id !== void 0) {
+        if (typeof args.request_id !== "string" || !args.request_id.trim()) throw fault2("INVALID_LAN_TARGET", "request_id \u65E0\u6548\u3002");
+        const ownerBot = controller.owner(args.request_id);
+        const job = await ownerBot.forCaller(args.request_id, sessionId);
+        if (ownerBot.chatType(job) !== "group") throw fault2("INVALID_LAN_TARGET", "\u79C1\u804A\u4EFB\u52A1\u53D1\u5E03\u7FA4\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\u65F6\u8BF7\u4F20 bot_id \u4E0E group_openid \u6307\u5B9A\u76EE\u6807\u7FA4\uFF0C\u52FF\u4F20\u79C1\u804A request_id\u3002");
+        botId = ownerBot.host.botId || "bot1";
+        groupId = job.groupId;
+        if (args.bot_id !== void 0 && args.bot_id !== botId || args.group_openid !== void 0 && args.group_openid !== groupId) {
+          throw fault2("QUESTION_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u53EA\u80FD\u5C06\u6587\u4EF6\u53D1\u5E03\u5230\u539F\u95EE\u9898\u6240\u5728\u7684\u7FA4\uFF0C\u7981\u6B62\u8DE8\u7FA4\u53D1\u5E03\u3002");
+        }
+        requestId = job.id;
+        uploadedBy = job.senderId || "";
+      } else {
+        const scope = await callerScope(sessionId);
+        if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u53D1\u5E03\u5185\u7F51\u6587\u4EF6\u5FC5\u987B\u4F20\u5165\u539F\u95EE\u9898 request_id\uFF0C\u4E14\u4EC5\u9650\u53D1\u5E03\u5230\u539F\u7FA4\u3002");
+        botId = args.bot_id;
+        groupId = args.group_openid;
+        if (!BOT_IDS.includes(botId) || typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId)) throw fault2("INVALID_LAN_TARGET", "\u8BF7\u6307\u5B9A\u6709\u6548\u7684 bot_id \u4E0E group_openid\u3002");
+        if (scope.kind === "private-admin") {
+          await assertPrivateAdminActive(scope);
+          if (botId !== scope.botId || !controller.configuredGroup(scope.botId, groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u5411\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u53D1\u5E03\u5185\u7F51\u6587\u4EF6\u3002");
+          uploadedBy = scope.senderId || "";
+        } else {
+          if (!controller.knowsGroup(botId, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\uFF0C\u672A\u53D1\u5E03\u6587\u4EF6\u3002");
+          uploadedBy = "owner";
+        }
+      }
+      if (args.note !== void 0 && (typeof args.note !== "string" || args.note.length > 120)) throw fault2("INVALID_MEDIA", "\u6587\u4EF6\u5907\u6CE8\u4E0D\u80FD\u8D85\u8FC7 120 \u5B57\u3002");
+      if (args.retention_days !== void 0 && (!Number.isInteger(args.retention_days) || args.retention_days < 1 || args.retention_days > 30)) throw fault2("INVALID_MEDIA", "retention_days \u987B\u4E3A 1 \u5230 30 \u4E4B\u95F4\u7684\u6574\u6570\u3002");
+      catalog = outboundCatalog(args);
+      if (!catalog.count) throw fault2("INVALID_MEDIA", "\u8BF7\u901A\u8FC7 ghost_call \u9876\u5C42 attachments \u4EA4\u63A5\u81F3\u5C11\u4E00\u4E2A\u8981\u53D1\u5E03\u7684\u6587\u4EF6\uFF08\u6700\u591A 4 \u9879\uFF0C\u5355\u4E2A\u6700\u5927 64 MiB\uFF09\u3002");
+      if (controller.config.lanDownload?.enabled === false) throw fault2("LAN_DOWNLOAD_DISABLED", mediaErrorMessage("LAN_DOWNLOAD_DISABLED"));
+      if (!isGroupLanEnabled(botId, groupId)) throw fault2("GROUP_LAN_DOWNLOAD_DISABLED", mediaErrorMessage("GROUP_LAN_DOWNLOAD_DISABLED"));
+      if (lanNeedsSync || !lanStatus?.running) await syncLanConfig();
+      const botCfg = controller.config.bots.find((b) => b.id === botId);
+      const groupCfg = botCfg?.groups?.find((g) => g.groupOpenid === groupId);
+      const res = await cindy.node.request({
+        method: "lan/publish",
+        callId,
+        params: {
+          botId,
+          groupId,
+          groupLabel: groupCfg?.label || "",
+          attachments: catalog.media,
+          cindy_handoff_files: catalog.handoffs,
+          note: typeof args.note === "string" ? args.note.trim() : "",
+          ...args.retention_days !== void 0 ? { retentionDays: args.retention_days } : {},
+          requestId,
+          uploadedBy
+        },
+        timeoutMs: 12e4,
+        maxTotalMs: 3e5
+      });
+      if (!res?.ok) {
+        const code = mediaErrorCode(res?.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : res?.message);
+        if (code === "LAN_SERVER_UNAVAILABLE") {
+          lanNeedsSync = true;
+          lanStatus = null;
+        }
+        throw fault2(code, mediaErrorMessage(code));
+      }
+      void refreshLanStatus();
+      channel.postMessage({ type: "lan-updated", botId, groupId });
+      return {
+        ...res.result,
+        qq_reply_tip: "\u6587\u4EF6\u5DF2\u53D1\u5E03\u5230\u672C\u7FA4\u4E13\u5C5E\u9694\u79BB\u7684\u5185\u7F51\u4E0B\u8F7D\u533A\u3002\u8BF7\u4F7F\u7528 reply_to_qq\uFF08\u6216 send_group_message\uFF09\u544A\u77E5\u73A9\u5BB6\u6587\u4EF6\u540D\u30018 \u4F4D\u63D0\u53D6\u7801\uFF0C\u5E76\u63D0\u793A\u5176\u5728\u516C\u53F8\u5185\u7F51\u6253\u5F00\u672C\u7FA4\u4E0B\u8F7D\u9875\u6216\u63D0\u53D6\u7801\u9996\u9875\u4E0B\u8F7D\uFF08\u4E5F\u53EF\u5728\u7FA4\u5185\u53D1 /files \u968F\u65F6\u67E5\u770B\u672C\u7FA4\u5F85\u4E0B\u8F7D\u6587\u4EF6\uFF09\u3002\u6CE8\u610F\uFF1AQQ \u5B98\u65B9\u673A\u5668\u4EBA\u7FA4\u6D88\u606F\u53EF\u80FD\u62E6\u622A\u542B http:// \u6216 IP \u7684\u5916\u94FE\uFF08\u62A5\u9519 40054010\uFF09\uFF0C\u5982\u53D1\u94FE\u63A5\u88AB\u62D2\u8BF7\u6539\u53D1\u7EAF\u6587\u5B57\u8BF4\u660E + \u6587\u4EF6\u540D + \u63D0\u53D6\u7801\u3002"
+      };
+    } catch (error2) {
+      await cleanupHandoffRefs(args);
+      throw error2;
+    }
+  }
+  async function listLanFilesTool(args, sessionId) {
+    const limit = args.limit === void 0 ? 50 : args.limit;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw fault2("INVALID_LAN_QUERY", "limit \u987B\u4E3A 1 \u5230 200 \u4E4B\u95F4\u7684\u6574\u6570\u3002");
+    if (controller.config.lanDownload?.enabled !== false && (lanNeedsSync || !lanStatus?.running)) await syncLanConfig();
+    if (args.request_id !== void 0) {
+      if (typeof args.request_id !== "string" || !args.request_id.trim()) throw fault2("INVALID_LAN_QUERY", "request_id \u65E0\u6548\u3002");
+      const ownerBot = controller.owner(args.request_id);
+      const job = await ownerBot.forCaller(args.request_id, sessionId);
+      if (ownerBot.chatType(job) !== "group") throw fault2("INVALID_LAN_QUERY", "\u79C1\u804A\u4EFB\u52A1\u8BF7\u901A\u8FC7 bot_id \u4E0E group_openid \u67E5\u8BE2\u7FA4\u6587\u4EF6\u3002");
+      const botId = ownerBot.host.botId || "bot1", groupId2 = job.groupId;
+      if (args.bot_id !== void 0 && args.bot_id !== botId || args.group_openid !== void 0 && args.group_openid !== groupId2) {
+        throw fault2("QUESTION_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u4EC5\u53EF\u67E5\u770B\u539F\u95EE\u9898\u6240\u5728\u7FA4\u7684\u5185\u7F51\u6587\u4EF6\uFF0C\u7981\u6B62\u8DE8\u7FA4\u67E5\u770B\u3002");
+      }
+      const res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: groupId2, limit }, timeoutMs: 15e3 });
+      if (!res?.ok) {
+        const code = mediaErrorCode(res?.message);
+        throw fault2(code, mediaErrorMessage(code));
+      }
+      return res.result;
+    }
+    const scope = await callerScope(sessionId);
+    if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u67E5\u770B\u5185\u7F51\u6587\u4EF6\u5FC5\u987B\u4F20\u5165\u539F\u95EE\u9898 request_id\uFF0C\u4E14\u4EC5\u9650\u67E5\u770B\u672C\u7FA4\u3002");
+    const groupId = args.group_openid === void 0 ? "" : args.group_openid;
+    if (groupId && (typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId))) throw fault2("INVALID_LAN_QUERY", "\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+    if (scope.kind === "private-admin") {
+      await assertPrivateAdminActive(scope);
+      const botId = args.bot_id === void 0 ? scope.botId : args.bot_id;
+      if (botId !== scope.botId) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u67E5\u770B\u672C\u673A\u5668\u4EBA\u7684\u5185\u7F51\u6587\u4EF6\u3002");
+      if (groupId) {
+        if (!controller.configuredGroup(scope.botId, groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u67E5\u770B\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
+        const res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: groupId, limit }, timeoutMs: 15e3 });
+        if (!res?.ok) {
+          const code = mediaErrorCode(res?.message);
+          throw fault2(code, mediaErrorMessage(code));
+        }
+        return res.result;
+      }
+      const botCfg = controller.config.bots.find((b) => b.id === botId);
+      const groups = [];
+      for (const g of botCfg?.groups || []) {
+        const res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: g.groupOpenid, limit }, timeoutMs: 15e3 });
+        if (res?.ok && res.result) groups.push(res.result);
+      }
+      return { bot_id: botId, lan: scopedLanStatus(scope), groups };
+    }
+    if (args.bot_id !== void 0) {
+      if (!BOT_IDS.includes(args.bot_id)) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
+      if (groupId) {
+        if (!controller.knowsGroup(args.bot_id, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\u3002");
+        const res = await cindy.node.request({ method: "lan/list", params: { botId: args.bot_id, groupOpenid: groupId, limit }, timeoutMs: 15e3 });
+        if (!res?.ok) {
+          const code = mediaErrorCode(res?.message);
+          throw fault2(code, mediaErrorMessage(code));
+        }
+        return res.result;
+      }
+      const groups = [];
+      for (const g of knownGroupsForBot(args.bot_id)) {
+        const res = await cindy.node.request({ method: "lan/list", params: { botId: args.bot_id, groupOpenid: g.groupOpenid, limit }, timeoutMs: 15e3 });
+        if (res?.ok && res.result) groups.push(res.result);
+      }
+      return { bot_id: args.bot_id, lan: lanStatus, groups };
+    }
+    if (groupId) throw fault2("INVALID_LAN_QUERY", "\u6309\u7FA4\u7B5B\u9009\u65F6\u8BF7\u540C\u65F6\u6307\u5B9A bot_id\u3002");
+    await refreshLanStatus();
+    return { lan: lanStatus };
+  }
+  async function deleteLanFileTool(args, sessionId) {
+    const scope = await callerScope(sessionId);
+    if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u65E0\u6743\u5220\u9664\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\uFF1B\u4EC5\u4E3B\u4EBA\u6216\u79C1\u804A Admin \u53EF\u5220\u9664\u3002");
+    const botId = args.bot_id, groupId = args.group_openid, fileId = args.file_id;
+    if (!BOT_IDS.includes(botId) || typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId) || typeof fileId !== "string" || !LAN_FILE_ID_RE.test(fileId)) {
+      throw fault2("LAN_FILE_NOT_FOUND", "\u8BF7\u63D0\u4F9B\u6709\u6548\u7684 bot_id\u3001group_openid \u4E0E file_id\u3002");
+    }
+    if (scope.kind === "private-admin") {
+      await assertPrivateAdminActive(scope);
+      if (botId !== scope.botId || !controller.configuredGroup(scope.botId, groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u5220\u9664\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7FA4\u7684\u6587\u4EF6\u3002");
+    } else if (!controller.knowsGroup(botId, groupId)) {
+      throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\u3002");
+    }
+    const res = await cindy.node.request({ method: "lan/delete", params: { botId, groupOpenid: groupId, fileId }, timeoutMs: 15e3 });
+    if (!res?.ok) {
+      const code = mediaErrorCode(res?.message);
+      throw fault2(code, mediaErrorMessage(code));
+    }
+    await refreshLanStatus();
+    channel.postMessage({ type: "lan-updated", botId, groupId });
+    return res.result;
+  }
   var bootError = null;
   var checkedAt = null;
   var proactiveError = null;
@@ -2607,7 +2974,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     } catch {
     }
   }
-  var snapshot = () => ({ ...controller.snapshot(), bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError });
+  var snapshot = () => ({ ...controller.snapshot(), lanDownload: lanStatus, bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError });
   function failBoot(error2, message) {
     bootError = { code: error2.code || "BOOT_FAILED", message };
     checkedAt = Date.now();
@@ -2616,7 +2983,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
   }
   var ready = (async () => {
     if (typeof cindy.targets?.send !== "function") throw fault2("HOST_UNSUPPORTED", "\u5F53\u524D Cindy \u7F3A\u5C11\u9879\u76EE\u6295\u9012\u63A5\u53E3\u3002");
-    const raw = await (await fetch("/kv")).json(), config = fleetConfig(raw);
+    const raw = await (await fetch("/kv")).json(), config = fleetConfig(raw, { enforceSizeLimit: false });
     if (raw.schema !== 3) {
       if (await rawIO.read("config-legacy-1.5.1.json") === null) await rawIO.write("config-legacy-1.5.1.json", JSON.stringify(raw));
       const saved = await fetch("/kv", { method: "PUT", body: JSON.stringify(config) });
@@ -2656,7 +3023,8 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     } catch (error2) {
       usageError = { code: error2.code || "USAGE_STATE_INVALID", message: error2.message || "\u7528\u91CF\u7EDF\u8BA1\u6570\u636E\u65E0\u6CD5\u8BFB\u53D6\u3002" };
     }
-    await controller.configure(config);
+    await controller.configure(config, void 0, { enforceSizeLimit: false });
+    await syncLanConfig();
     checkedAt = Date.now();
     try {
       await proactive.init();
@@ -2677,6 +3045,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       }
       if (!bootError) {
         try {
+          if (lanNeedsSync || controller.config.lanDownload?.enabled !== false && !lanStatus) await syncLanConfig();
           await sweepHandoffs();
           if (!proactiveError) await proactive.prune();
         } catch {
@@ -2726,6 +3095,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
           await controller.status({ botId: cfg.id, state: ["PERMISSION_DENIED", "QQ_SECRET_REQUIRED"].includes(error2.code) ? "needs_config" : "error", code: error2.code || "NODE_REQUEST_FAILED", epoch: b.connectionEpoch });
         }
       }
+      await syncLanConfig();
       await sweepHandoffs(true);
       if (!proactiveError) {
         try {
@@ -2765,6 +3135,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
             if (bootError) throw fault2(bootError.code, bootError.message);
             if (msg.action === "reload") {
               await controller.configure(await (await fetch("/kv")).json(), msg.botId);
+              await syncLanConfig();
               data = snapshot();
             } else if (msg.action === "quiet-prepare") {
               const group = controller.config.bots.find((b) => b.id === msg.botId)?.groups.find((g) => g.groupOpenid === msg.groupId);
@@ -2802,7 +3173,43 @@ ${list}`.slice(0, MAX_QQ_TEXT);
               data = { ...await controller.endGroupSession(msg.botId, msg.groupId), snapshot: snapshot() };
             } else if (msg.action === "clear-bot") {
               await controller.clearBot(msg.botId);
+              await syncLanConfig();
               data = snapshot();
+            } else if (msg.action === "lan-list-files") {
+              if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== "string" || !CHAT_ID_RE2.test(msg.groupId)) throw fault2("INVALID_LAN_QUERY", "\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+              const res = await cindy.node.request({ method: "lan/list", params: { botId: msg.botId, groupOpenid: msg.groupId, limit: 200 }, timeoutMs: 15e3 });
+              if (!res?.ok) {
+                const code = mediaErrorCode(res?.message);
+                throw fault2(code, mediaErrorMessage(code));
+              }
+              data = res.result;
+            } else if (msg.action === "lan-delete-file") {
+              if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== "string" || !CHAT_ID_RE2.test(msg.groupId) || typeof msg.fileId !== "string" || !LAN_FILE_ID_RE.test(msg.fileId)) throw fault2("LAN_FILE_NOT_FOUND", "\u6587\u4EF6\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+              const res = await cindy.node.request({ method: "lan/delete", params: { botId: msg.botId, groupOpenid: msg.groupId, fileId: msg.fileId }, timeoutMs: 15e3 });
+              if (!res?.ok) {
+                const code = mediaErrorCode(res?.message);
+                throw fault2(code, mediaErrorMessage(code));
+              }
+              await refreshLanStatus();
+              data = { deleted: res.result, snapshot: snapshot() };
+            } else if (msg.action === "lan-clear-group") {
+              if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== "string" || !CHAT_ID_RE2.test(msg.groupId)) throw fault2("INVALID_LAN_QUERY", "\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+              const res = await cindy.node.request({ method: "lan/clear-group", params: { botId: msg.botId, groupOpenid: msg.groupId }, timeoutMs: 15e3 });
+              if (!res?.ok) {
+                const code = mediaErrorCode(res?.message);
+                throw fault2(code, mediaErrorMessage(code));
+              }
+              await refreshLanStatus();
+              data = { cleared: res.result, snapshot: snapshot() };
+            } else if (msg.action === "lan-rotate-token") {
+              if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== "string" || !CHAT_ID_RE2.test(msg.groupId)) throw fault2("INVALID_LAN_QUERY", "\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+              const res = await cindy.node.request({ method: "lan/rotate-token", params: { botId: msg.botId, groupOpenid: msg.groupId }, timeoutMs: 15e3 });
+              if (!res?.ok) {
+                const code = mediaErrorCode(res?.message);
+                throw fault2(code, mediaErrorMessage(code));
+              }
+              await refreshLanStatus();
+              data = { rotated: res.result, snapshot: snapshot() };
             } else if (msg.action === "usage-stats") {
               if (!BOT_IDS.includes(msg.botId)) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
               if (usageError) throw fault2(usageError.code, usageError.message);
@@ -2854,17 +3261,21 @@ ${list}`.slice(0, MAX_QQ_TEXT);
         else if (msg.method === "qq/tick") {
           controller.syncGateways(msg.params?.bots);
           await controller.tick();
+          if (lanNeedsSync || controller.config.lanDownload?.enabled !== false && !lanStatus) void syncLanConfig();
         }
       } catch (error2) {
         failBoot(error2, "\u6D88\u606F\u5904\u7406\u6216\u4FDD\u5B58\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u53D1\u9001\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u68C0\u67E5\uFF1B\u672A\u81EA\u52A8\u91CD\u53D1\u3002");
       }
     }
     if (msg.type === "event" && msg.name === "node-status" && ["stopped", "crashed"].includes(msg.state) && !bootError) {
+      lanNeedsSync = true;
+      lanStatus = null;
       await controller.stopped();
       setTimeout(async () => {
         if (!bootError) {
           try {
             await controller.recover();
+            await syncLanConfig();
           } catch {
           }
         }
@@ -2886,6 +3297,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
         if (isAdmin) {
           view.bots = [controller.adminView(scope.botId)];
           delete view.config;
+          view.lanDownload = scopedLanStatus(scope);
           view.proactiveMessages = (view.proactiveMessages || []).filter((r) => r.botId === scope.botId);
           view.proactiveError = null;
         } else if (!isOwner) {
@@ -2894,6 +3306,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
             return { ...b, jobs: scoped, groups: (b.groups || []).filter((g) => groups.has(g.id)), config: { appId: b.config?.appId, enabled: b.config?.enabled, sandbox: b.config?.sandbox }, conversationCount: void 0, gateway: void 0 };
           }).filter((b) => b.jobs.length);
           delete view.config;
+          delete view.lanDownload;
         }
         result = {
           ...view,
@@ -2915,6 +3328,9 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       } else if (msg.tool === "update_group_settings") result = await updateGroupSettings(args, args.session_context?.session_id);
       else if (msg.tool === "end_group_session") result = await endGroupSession(args, args.session_context?.session_id);
       else if (msg.tool === "get_usage_stats") result = await getUsageStatsTool(args, args.session_context?.session_id);
+      else if (msg.tool === "publish_lan_file") result = await publishLanFileTool(args, args.session_context?.session_id, msg.callId);
+      else if (msg.tool === "list_lan_files") result = await listLanFilesTool(args, args.session_context?.session_id);
+      else if (msg.tool === "delete_lan_file") result = await deleteLanFileTool(args, args.session_context?.session_id);
       else throw fault2("UNKNOWN_TOOL", "\u4E0D\u652F\u6301\u7684\u5DE5\u5177\u3002");
       await cindy.send({ type: "tool-result", callId: msg.callId, ok: true, result });
     } catch (error2) {

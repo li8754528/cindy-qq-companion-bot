@@ -3,11 +3,11 @@
   "minCindyVersion": "0.1.124",
   "id": "qq-companion-bot",
   "name": "QQ 群伙伴",
-  "description": "按群选择项目、模型与推理强度；群成员 @ 即独立续聊，达到设置的空闲时长（默认 120 分钟）后新建，也可用 /new 强制切换。插件本地统计群成员每日、每月与累计 Token 用量（不消耗 AI 流量）：群成员可发送 /usage 仅查本人 Token（不展示模型/供应商/harness），管理员可在私聊发送 /rank 或在插件设置面板查看排行。私聊默认关闭，开启后可单独配置项目与模型，默认所有私聊用户都是 Admin，也可用 user_openid 白名单收紧。",
-  "whenToUse": "主人要主动给 QQ 群发通知、文字、图片或文件，回复通过 QQ 群机器人转交的问题，查看连接状态、发送回执或群成员 Token 用量排行时使用。私聊 Admin 还可查看本机器人状态、群列表与成员 Token 排行、修改群备注/发送开关、结束指定群续聊。发送图片或文件前需在插件设置中为目标群单独开启对应开关。",
-  "version": "1.15.0",
+  "description": "按群选择项目、模型与推理强度；群成员 @ 即独立续聊，达到设置的空闲时长（默认 120 分钟）后新建，也可用 /new 强制切换。内置按群严格隔离的内网文件下载服务（默认开启），回复玩家后可将 Excel 等文件发布到本群专属内网下载区供自行下载，而不是直接发到群里。插件本地统计群成员每日、每月与累计 Token 用量（不消耗 AI 流量），支持私聊 Admin 管理。",
+  "whenToUse": "主人要主动给 QQ 群发通知、文字、图片或文件，回复通过 QQ 群机器人转交的问题，将生成的 Excel 或文档发布到目标群隔离的内网下载区供玩家自行下载，管理群内网下载文件，或查看连接状态、发送回执与群成员 Token 用量排行时使用。私聊 Admin 还可查看本机器人状态、群列表与成员 Token 排行、修改群备注/发送及内网下载开关、结束指定群续聊、管理本机器人已配置群的内网下载文件。直接发图片或文件到群需先开启对应开关；内网文件下载默认开启且按群严格隔离。",
+  "version": "1.16.0",
   "kind": "chip",
-  "releaseNotes": "新增纯插件侧群成员 Token 用量统计（订阅宿主 turn 事件本地记账，零 AI 流量查询）：群成员发送 /usage 仅可查看自己的今日、本月和累计 Token（仅展示 Token 数，不展示模型、供应商或 harness），发送 /name 可设置自己的展示名；群内排行查询被拒绝，仅管理员可通过私聊 /rank、插件设置页「成员 Token 用量统计」面板或 get_usage_stats 工具查看本机器人各群排行并维护成员备注名。",
+  "releaseNotes": "新增按群严格隔离的内网文件下载功能（默认开启，无需新增宿主权限）：内置本机内网 HTTP 文件下载服务，支持通过 publish_lan_file 将生成的 Excel 等文件发布到原问题所在群专属下载区（独立群下载页、单文件直链与 8 位提取码，免直发群聊且规避 QQ 外链拦截），支持群内零 AI 流量 /files 指令查看本群文件与提取码，支持 list_lan_files / delete_lan_file 工具与插件设置页端口/保留天数/单群开关/链接重置与文件管理。",
   "entry": "main.js",
   "icon": "assets/icon.png",
   "command": "QQ群伙伴",
@@ -104,7 +104,7 @@
     },
     {
       "name": "reply_to_qq",
-      "description": "向原 QQ 群或原私聊回复文字、图片、文件或组合，可只发图片/文件而省略文字。所有图片和文件都放在 ghost_call 顶层 attachments 交接（最多 4 项，不要改用 dir）；群消息仅在目标群已开启对应开关时才会发送（默认关闭），私聊默认允许。原任务可用同一 request_id 连续回复，每条成功后再发送下一条不同的内容。群回复首条引用原消息，后续引用上次回复，每条文字都 @ 发起人；私聊回复引用原消息，不 @。明确拒绝后仅对未发出的剩余项向原会话补发一次；失败或不确定即终止，不得换编号重试。",
+      "description": "向原 QQ 群或原私聊回复文字、图片、文件或组合，可只发图片/文件而省略文字。所有图片和文件都放在 ghost_call 顶层 attachments 交接（最多 4 项，不要改用 dir）；直接发图片/文件到群仅在目标群已开启对应开关时才会发送（默认关闭），私聊默认允许。若需把生成的 Excel 或文档提供给群内玩家自行下载而不直接发到群里，应先调用 publish_lan_file 发布到本群隔离的内网下载区（默认开启），再用本工具把文字答复、文件名与 8 位提取码回复给玩家。原任务可用同一 request_id 连续回复，每条成功后再发送下一条不同的内容。群回复首条引用原消息，后续引用上次回复，每条文字都 @ 发起人；私聊回复引用原消息，不 @。明确拒绝后仅对未发出的剩余项向原会话补发一次；失败或不确定即终止，不得换编号重试。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -178,7 +178,7 @@
     },
     {
       "name": "update_group_settings",
-      "description": "修改指定机器人已配置群的备注、图片发送开关或文件发送开关。主人或该机器人的私聊 Admin 可用；主人也可为已观察但未配置的群建立配置，私聊 Admin 只能修改本机器人已配置群，不能修改项目、模型或其它机器人。至少提供一个要修改的字段。",
+      "description": "修改指定机器人已配置群的备注、图片发送开关、文件发送开关或内网文件下载开关。主人或该机器人的私聊 Admin 可用；主人也可为已观察但未配置的群建立配置，私聊 Admin 只能修改本机器人已配置群，不能修改项目、模型或其它机器人。至少提供一个要修改的字段。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -211,6 +211,10 @@
           "allow_send_files": {
             "type": "boolean",
             "description": "是否允许向该群发送文件/文档。"
+          },
+          "allow_lan_download": {
+            "type": "boolean",
+            "description": "是否允许该群使用内网文件下载（按群严格隔离，默认开启）。"
           }
         },
         "required": [
@@ -288,6 +292,123 @@
             "description": "最多返回的成员数，默认 50。"
           }
         }
+      }
+    },
+    {
+      "name": "publish_lan_file",
+      "description": "将 Excel（.xlsx/.csv）或其他文件发布到目标 QQ 群专属隔离的内网下载区（默认开启），返回该群专属下载页链接、单文件直链与 8 位提取码，供回复玩家后让玩家自行下载，而不是直接把文件发到群里。所有待发布文件均放在 ghost_call 顶层 attachments 交接（最多 4 项，单个最大 64 MiB，不要改用 dir）；工具参数表声明了宿主保留的 cindy_handoff_files，调用方不要手动填写。群问答任务只需传 request_id（自动锁定且仅能发布到原问题所在群）；主人或私聊 Admin 可传 bot_id 与 group_openid 发布到指定群（私聊 Admin 仅限本机器人已在设置中配置的群）。发布后再调用 reply_to_qq 回复玩家文件名与提取码；注意 QQ 官方机器人群消息可能会拦截带 http:// 的外链（报错 40054010），如被拒可仅发送文件名、提取码与内网入口提示。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "description": "群问答任务必填：插件交给伙伴的原始请求编号；仅允许发布到原问题所在的群。"
+          },
+          "bot_id": {
+            "type": "string",
+            "enum": [
+              "bot1",
+              "bot2",
+              "bot3",
+              "bot4"
+            ],
+            "description": "主人或私聊 Admin 主动发布给指定群时的机器人编号（群问答任务勿跨群指定）。"
+          },
+          "group_openid": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "主人或私聊 Admin 主动发布时的目标群 OpenID（不是 QQ 数字群号）。"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "可选文件说明或备注（最多 120 字），将展示在本群内网下载页中。"
+          },
+          "retention_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "description": "可选：本次文件的保留天数（1–30 天，省略使用插件默认保留天数）。"
+          },
+          "cindy_handoff_files": {
+            "type": "array",
+            "description": "由 Cindy 宿主自动填充的对话非媒体文件交接引用，调用方不要手动填写；所有要发布的文件均放在 ghost_call 顶层 attachments 参数中交接。"
+          }
+        }
+      }
+    },
+    {
+      "name": "list_lan_files",
+      "description": "查看目标 QQ 群当前有效（未过期）的内网下载文件清单、提取码与本群下载页链接。群问答任务必须传 request_id 且仅能查看原问题所在群；私聊 Admin 仅能查看本机器人已在设置中配置的群；主人可按 bot_id / group_openid 查看或查看全局状态。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "description": "群问答任务必填：原问题请求编号，仅查看本群文件。"
+          },
+          "bot_id": {
+            "type": "string",
+            "enum": [
+              "bot1",
+              "bot2",
+              "bot3",
+              "bot4"
+            ],
+            "description": "主人或私聊 Admin 查询指定机器人时使用。"
+          },
+          "group_openid": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "可选：指定群 OpenID。"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "最多返回的文件数，默认 50。"
+          }
+        }
+      }
+    },
+    {
+      "name": "delete_lan_file",
+      "description": "删除指定 QQ 群中已发布的一个内网下载文件，删除后直链与提取码立即失效。仅主人或该机器人的私聊 Admin 可用（私聊 Admin 仅限本机器人已在设置中配置的群）；群问答任务禁止调用。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "bot_id": {
+            "type": "string",
+            "enum": [
+              "bot1",
+              "bot2",
+              "bot3",
+              "bot4"
+            ],
+            "description": "目标机器人编号。"
+          },
+          "group_openid": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "目标群 OpenID。"
+          },
+          "file_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{24}$",
+            "description": "由 publish_lan_file 或 list_lan_files 返回的文件 ID。"
+          }
+        },
+        "required": [
+          "bot_id",
+          "group_openid",
+          "file_id"
+        ]
       }
     }
   ],

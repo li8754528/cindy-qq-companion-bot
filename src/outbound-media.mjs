@@ -112,7 +112,34 @@ async function readHandoff(call, file, onChunk) {
   const buffer = await readChunks(call, "handoff", file.ref, MAX_FILE_BYTES, onChunk);
   const digest = sha256(buffer);
   if (file.sha256 && digest !== file.sha256) throw fault("INVALID_MEDIA", "交接文件内容校验失败，请重新发送。");
-  return { kind: "file", buffer, sha256: digest, fileName: sanitizeFileName(file.name) };
+  return { kind: "file", buffer, sha256: digest, fileName: sanitizeFileName(file.name), mimeType: file.mimeType || "" };
+}
+
+/**
+ * Read every catalog entry serially and pass each verified buffer to `visit`,
+ * releasing the buffer immediately after `visit` finishes so peak memory stays
+ * bounded to a single file.
+ */
+export async function readCatalogItems({ catalog, call, notify, visit }) {
+  const entries = [
+    ...catalog.media.map(hash => ({ type: "media", hash })),
+    ...catalog.handoffs.map(file => ({ type: "handoff", file })),
+  ];
+  const results = [];
+  for (const [index, entry] of entries.entries()) {
+    notify?.({ stage: "read", index, total: entries.length });
+    let chunks = 0;
+    const onChunk = () => { if (++chunks % 8 === 0) notify?.({ stage: "read", index, total: entries.length }); };
+    const source = entry.type === "media"
+      ? await readMedia(call, entry.hash, onChunk)
+      : await readHandoff(call, entry.file, onChunk);
+    try {
+      results.push(await visit(source, index, entries.length));
+    } finally {
+      source.buffer = null;
+    }
+  }
+  return results;
 }
 
 function uploadError(error) {

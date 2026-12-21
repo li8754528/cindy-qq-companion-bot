@@ -2260,10 +2260,10 @@ var require_websocket = __commonJS({
     "use strict";
     var EventEmitter = require("events");
     var https2 = require("https");
-    var http2 = require("http");
+    var http3 = require("http");
     var net = require("net");
     var tls = require("tls");
-    var { randomBytes, createHash: createHash5 } = require("crypto");
+    var { randomBytes: randomBytes2, createHash: createHash6 } = require("crypto");
     var { Duplex, Readable } = require("stream");
     var { URL: URL2 } = require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -2814,8 +2814,8 @@ var require_websocket = __commonJS({
         }
       }
       const defaultPort = isSecure ? 443 : 80;
-      const key = randomBytes(16).toString("base64");
-      const request2 = isSecure ? https2.request : http2.request;
+      const key = randomBytes2(16).toString("base64");
+      const request2 = isSecure ? https2.request : http3.request;
       const protocolSet = /* @__PURE__ */ new Set();
       let perMessageDeflate;
       opts.createConnection = opts.createConnection || (isSecure ? tlsConnect : netConnect);
@@ -2944,7 +2944,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest = createHash5("sha1").update(key + GUID).digest("base64");
+        const digest = createHash6("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -3311,9 +3311,9 @@ var require_websocket_server = __commonJS({
   "node_modules/ws/lib/websocket-server.js"(exports2, module2) {
     "use strict";
     var EventEmitter = require("events");
-    var http2 = require("http");
+    var http3 = require("http");
     var { Duplex } = require("stream");
-    var { createHash: createHash5 } = require("crypto");
+    var { createHash: createHash6 } = require("crypto");
     var extension3 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -3392,8 +3392,8 @@ var require_websocket_server = __commonJS({
           );
         }
         if (options.port != null) {
-          this._server = http2.createServer((req, res) => {
-            const body = http2.STATUS_CODES[426];
+          this._server = http3.createServer((req, res) => {
+            const body = http3.STATUS_CODES[426];
             res.writeHead(426, {
               "Content-Length": body.length,
               "Content-Type": "text/plain"
@@ -3620,7 +3620,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest = createHash5("sha1").update(key + GUID).digest("base64");
+        const digest = createHash6("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -3682,7 +3682,7 @@ var require_websocket_server = __commonJS({
       this.destroy();
     }
     function abortHandshake(socket, code, message, headers) {
-      message = message || http2.STATUS_CODES[code];
+      message = message || http3.STATUS_CODES[code];
       headers = {
         Connection: "close",
         "Content-Type": "text/html",
@@ -3691,7 +3691,7 @@ var require_websocket_server = __commonJS({
       };
       socket.once("finish", socket.destroy);
       socket.end(
-        `HTTP/1.1 ${code} ${http2.STATUS_CODES[code]}\r
+        `HTTP/1.1 ${code} ${http3.STATUS_CODES[code]}\r
 ` + Object.keys(headers).map((h) => `${h}: ${headers[h]}`).join("\r\n") + "\r\n\r\n" + message
       );
     }
@@ -3781,10 +3781,10 @@ var ApiError = class extends Error {
   bizCode;
   bizMessage;
   name = "ApiError";
-  constructor(message, httpStatus, path2, bizCode, bizMessage) {
+  constructor(message, httpStatus, path3, bizCode, bizMessage) {
     super(message);
     this.httpStatus = httpStatus;
-    this.path = path2;
+    this.path = path3;
     this.bizCode = bizCode;
     this.bizMessage = bizMessage;
   }
@@ -3872,14 +3872,14 @@ var ApiClient = class {
     const ua = config.userAgent ?? "qqbot-nodejs/unknown";
     this.resolveUserAgent = typeof ua === "function" ? ua : () => ua;
   }
-  async request(accessToken, method, path2, body, options) {
-    const url = `${this.baseUrl}${path2}`;
+  async request(accessToken, method, path3, body, options) {
+    const url = `${this.baseUrl}${path3}`;
     const headers = {
       Authorization: `QQBot ${accessToken}`,
       "Content-Type": "application/json",
       "User-Agent": this.resolveUserAgent()
     };
-    const isFileUpload = options?.uploadRequest === true || path2.includes("/files") || path2.includes("/upload_prepare") || path2.includes("/upload_part_finish");
+    const isFileUpload = options?.uploadRequest === true || path3.includes("/files") || path3.includes("/upload_prepare") || path3.includes("/upload_part_finish");
     const timeout = options?.timeoutMs ?? (isFileUpload ? this.fileUploadTimeoutMs : this.defaultTimeoutMs);
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeout);
@@ -3904,10 +3904,10 @@ var ApiClient = class {
       clearTimeout(timeoutId);
       if (err instanceof Error && err.name === "AbortError") {
         this.logger?.error?.(`[qqbot:api] <<< Timeout after ${timeout}ms`);
-        throw new ApiError(`Request timeout [${path2}]: exceeded ${timeout}ms`, 0, path2);
+        throw new ApiError(`Request timeout [${path3}]: exceeded ${timeout}ms`, 0, path3);
       }
       this.logger?.error?.(`[qqbot:api] <<< Network error: ${formatErrorMessage(err)}`);
-      throw new ApiError(`Network error [${path2}]: ${formatErrorMessage(err)}`, 0, path2);
+      throw new ApiError(`Network error [${path3}]: ${formatErrorMessage(err)}`, 0, path3);
     } finally {
       clearTimeout(timeoutId);
     }
@@ -3917,7 +3917,7 @@ var ApiClient = class {
     try {
       rawBody = await res.text();
     } catch (err) {
-      throw new ApiError(`Failed to read response [${path2}]: ${formatErrorMessage(err)}`, res.status, path2);
+      throw new ApiError(`Failed to read response [${path3}]: ${formatErrorMessage(err)}`, res.status, path3);
     }
     this.logger?.debug?.(`[qqbot:api] <<< Body: ${rawBody}`);
     const contentType = res.headers.get("content-type") ?? "";
@@ -3925,26 +3925,26 @@ var ApiClient = class {
     if (!res.ok) {
       if (isHtmlResponse) {
         const statusHint = res.status === 502 || res.status === 503 || res.status === 504 ? "\u8C03\u7528\u53D1\u751F\u5F02\u5E38\uFF0C\u8BF7\u7A0D\u5019\u91CD\u8BD5" : res.status === 429 ? "\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u5DF2\u88AB\u9650\u6D41" : `\u5F00\u653E\u5E73\u53F0\u8FD4\u56DE HTTP ${res.status}`;
-        throw new ApiError(`${statusHint}\uFF08${path2}\uFF09\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5`, res.status, path2);
+        throw new ApiError(`${statusHint}\uFF08${path3}\uFF09\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5`, res.status, path3);
       }
       try {
         const error = JSON.parse(rawBody);
         const bizCode = error.code ?? error.err_code;
-        throw new ApiError(`API Error [${path2}]: ${error.message ?? rawBody}`, res.status, path2, bizCode, error.message);
+        throw new ApiError(`API Error [${path3}]: ${error.message ?? rawBody}`, res.status, path3, bizCode, error.message);
       } catch (parseErr) {
         if (parseErr instanceof ApiError) {
           throw parseErr;
         }
-        throw new ApiError(`API Error [${path2}] HTTP ${res.status}: ${rawBody.slice(0, 200)}`, res.status, path2);
+        throw new ApiError(`API Error [${path3}] HTTP ${res.status}: ${rawBody.slice(0, 200)}`, res.status, path3);
       }
     }
     if (isHtmlResponse) {
-      throw new ApiError(`QQ \u670D\u52A1\u7AEF\u8FD4\u56DE\u4E86\u975E JSON \u54CD\u5E94\uFF08${path2}\uFF09\uFF0C\u53EF\u80FD\u662F\u4E34\u65F6\u6545\u969C\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5`, res.status, path2);
+      throw new ApiError(`QQ \u670D\u52A1\u7AEF\u8FD4\u56DE\u4E86\u975E JSON \u54CD\u5E94\uFF08${path3}\uFF09\uFF0C\u53EF\u80FD\u662F\u4E34\u65F6\u6545\u969C\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5`, res.status, path3);
     }
     try {
       return JSON.parse(rawBody);
     } catch {
-      throw new ApiError(`\u5F00\u653E\u5E73\u53F0\u54CD\u5E94\u683C\u5F0F\u5F02\u5E38\uFF08${path2}\uFF09\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5`, res.status, path2);
+      throw new ApiError(`\u5F00\u653E\u5E73\u53F0\u54CD\u5E94\u683C\u5F0F\u5F02\u5E38\uFF08${path3}\uFF09\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5`, res.status, path3);
     }
   }
 };
@@ -4167,9 +4167,9 @@ var ChunkedMediaApi = class {
   }
   async callUploadPrepare(opts, fileName, fileSize, hashes, pathLabel) {
     const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret);
-    const path2 = uploadPreparePath(opts.scope, opts.targetId);
+    const path3 = uploadPreparePath(opts.scope, opts.targetId);
     try {
-      return await this.client.request(token, "POST", path2, {
+      return await this.client.request(token, "POST", path3, {
         file_type: opts.fileType,
         file_name: fileName,
         file_size: fileSize,
@@ -4186,10 +4186,10 @@ var ChunkedMediaApi = class {
   }
   async callUploadPartFinish(opts, uploadId, partIndex, blockSize, md5, retryTimeoutMs) {
     const persistentPolicy = buildPartFinishPersistentPolicy(retryTimeoutMs);
-    const path2 = uploadPartFinishPath(opts.scope, opts.targetId);
+    const path3 = uploadPartFinishPath(opts.scope, opts.targetId);
     await withRetry(async () => {
       const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret);
-      return this.client.request(token, "POST", path2, {
+      return this.client.request(token, "POST", path3, {
         upload_id: uploadId,
         part_index: partIndex,
         block_size: blockSize,
@@ -4198,10 +4198,10 @@ var ChunkedMediaApi = class {
     }, PART_FINISH_RETRY_POLICY, persistentPolicy, this.logger);
   }
   async callCompleteUpload(opts, uploadId) {
-    const path2 = uploadCompletePath(opts.scope, opts.targetId);
+    const path3 = uploadCompletePath(opts.scope, opts.targetId);
     return withRetry(async () => {
       const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret);
-      return this.client.request(token, "POST", path2, { upload_id: uploadId }, { uploadRequest: true });
+      return this.client.request(token, "POST", path3, { upload_id: uploadId }, { uploadRequest: true });
     }, COMPLETE_UPLOAD_RETRY_POLICY, void 0, this.logger);
   }
 };
@@ -4426,8 +4426,8 @@ var MediaApi = class {
       body.file_name = this.sanitize(opts.fileName);
     }
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    const path2 = mediaUploadPath(scope, targetId);
-    const result = await withRetry(() => this.client.request(token, "POST", path2, body, {
+    const path3 = mediaUploadPath(scope, targetId);
+    const result = await withRetry(() => this.client.request(token, "POST", path3, body, {
       redactBodyKeys: ["file_data"],
       uploadRequest: true
     }), UPLOAD_RETRY_POLICY, void 0, this.logger);
@@ -4443,8 +4443,8 @@ var MediaApi = class {
   async sendMediaMessage(scope, targetId, fileInfo, creds, opts) {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
     const msgSeq = opts?.msgId ? getNextMsgSeq(opts.msgId) : 1;
-    const path2 = messagePath(scope, targetId);
-    return this.client.request(token, "POST", path2, {
+    const path3 = messagePath(scope, targetId);
+    return this.client.request(token, "POST", path3, {
       msg_type: 7,
       media: { file_info: fileInfo },
       msg_seq: msgSeq,
@@ -4483,8 +4483,8 @@ var MessageApi = class {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
     const msgSeq = opts?.msgId ? getNextMsgSeq(opts.msgId) : 1;
     const body = this.buildMessageBody(content, opts?.msgId, msgSeq, opts?.messageReference, opts?.inlineKeyboard);
-    const path2 = messagePath(scope, targetId);
-    return this.sendAndNotify(creds.appId, token, "POST", path2, body, { text: content });
+    const path3 = messagePath(scope, targetId);
+    return this.sendAndNotify(creds.appId, token, "POST", path3, body, { text: content });
   }
   async sendProactiveMessage(scope, targetId, content, creds) {
     if (!content?.trim()) {
@@ -4492,8 +4492,8 @@ var MessageApi = class {
     }
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
     const body = this.buildProactiveBody(content);
-    const path2 = messagePath(scope, targetId);
-    return this.sendAndNotify(creds.appId, token, "POST", path2, body, { text: content });
+    const path3 = messagePath(scope, targetId);
+    return this.sendAndNotify(creds.appId, token, "POST", path3, body, { text: content });
   }
   async sendChannelMessage(opts) {
     const token = await this.tokenManager.getAccessToken(opts.creds.appId, opts.creds.clientSecret);
@@ -4541,7 +4541,7 @@ var MessageApi = class {
    */
   async sendC2CStreamMessage(creds, openid, req) {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    const path2 = streamMessagePath(openid);
+    const path3 = streamMessagePath(openid);
     const body = {
       input_mode: req.input_mode,
       input_state: req.input_state,
@@ -4555,7 +4555,7 @@ var MessageApi = class {
     if (req.stream_msg_id) {
       body.stream_msg_id = req.stream_msg_id;
     }
-    return this.client.request(token, "POST", path2, body);
+    return this.client.request(token, "POST", path3, body);
   }
   /**
    * Raw message send — transparently forwards all fields to the QQ Open Platform API.
@@ -4569,7 +4569,7 @@ var MessageApi = class {
    */
   async sendRaw(scope, targetId, creds, body) {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    const path2 = messagePath(scope, targetId);
+    const path3 = messagePath(scope, targetId);
     if (body.msg_seq === void 0) {
       body.msg_seq = body.msg_id ? getNextMsgSeq(body.msg_id) : 1;
     }
@@ -4586,7 +4586,7 @@ var MessageApi = class {
         body.msg_type = 0;
     }
     const cleaned = Object.fromEntries(Object.entries(body).filter(([, v]) => v !== void 0));
-    return this.sendAndNotify(creds.appId, token, "POST", path2, cleaned, { text: cleaned.content ?? cleaned.markdown?.content });
+    return this.sendAndNotify(creds.appId, token, "POST", path3, cleaned, { text: cleaned.content ?? cleaned.markdown?.content });
   }
   /**
    * Send a message to a guild text channel.
@@ -4610,11 +4610,11 @@ var MessageApi = class {
    */
   async recallMessage(scope, targetId, messageId, creds) {
     const token = await this.tokenManager.getAccessToken(creds.appId, creds.clientSecret);
-    const path2 = `${messagePath(scope, targetId)}/${messageId}`;
-    await this.client.request(token, "DELETE", path2);
+    const path3 = `${messagePath(scope, targetId)}/${messageId}`;
+    await this.client.request(token, "DELETE", path3);
   }
-  async sendAndNotify(_appId, accessToken, method, path2, body, meta) {
-    const result = await this.client.request(accessToken, method, path2, body);
+  async sendAndNotify(_appId, accessToken, method, path3, body, meta) {
+    const result = await this.client.request(accessToken, method, path3, body);
     if (result.ext_info?.ref_idx && this.messageSentHook) {
       try {
         this.messageSentHook(result.ext_info.ref_idx, meta);
@@ -5665,10 +5665,10 @@ function signValidationResponse(params) {
 var http = __toESM(require("node:http"), 1);
 var NodeHttpWebhookServer = class {
   server = null;
-  async listen(port, path2, handler) {
+  async listen(port, path3, handler) {
     return new Promise((resolve, reject) => {
       const server = http.createServer(async (req, res) => {
-        if (req.method !== "POST" || req.url !== path2) {
+        if (req.method !== "POST" || req.url !== path3) {
           res.writeHead(404, { "Content-Type": "text/plain" });
           res.end("Not Found");
           return;
@@ -5730,11 +5730,11 @@ var WebhookTransport = class {
   }
   async start() {
     const port = this.opts.port ?? 8080;
-    const path2 = this.opts.path ?? "/";
-    this.log?.info?.(`[webhook] starting on port ${port}, path ${path2}`);
-    await this.server.listen(port, path2, (req) => this.handleRequest(req));
-    this.log?.info?.(`[webhook] listening on :${port}${path2}`);
-    this.callbacks.onReady?.({ transport: "webhook", port, path: path2 });
+    const path3 = this.opts.path ?? "/";
+    this.log?.info?.(`[webhook] starting on port ${port}, path ${path3}`);
+    await this.server.listen(port, path3, (req) => this.handleRequest(req));
+    this.log?.info?.(`[webhook] listening on :${port}${path3}`);
+    this.callbacks.onReady?.({ transport: "webhook", port, path: path3 });
     if (this.opts.abortSignal) {
       await new Promise((resolve) => {
         if (this.opts.abortSignal.aborted) {
@@ -6653,25 +6653,25 @@ var QQBot = class {
     if (this._apiGateway)
       return this._apiGateway;
     this._apiGateway = {
-      get: (path2, query) => this.apiRequest("GET", path2, void 0, query),
-      post: (path2, body) => this.apiRequest("POST", path2, body),
-      put: (path2, body) => this.apiRequest("PUT", path2, body),
-      patch: (path2, body) => this.apiRequest("PATCH", path2, body),
-      delete: (path2) => this.apiRequest("DELETE", path2),
+      get: (path3, query) => this.apiRequest("GET", path3, void 0, query),
+      post: (path3, body) => this.apiRequest("POST", path3, body),
+      put: (path3, body) => this.apiRequest("PUT", path3, body),
+      patch: (path3, body) => this.apiRequest("PATCH", path3, body),
+      delete: (path3) => this.apiRequest("DELETE", path3),
       getToken: () => this.tokenManager.getAccessToken(this.creds.appId, this.creds.clientSecret)
     };
     return this._apiGateway;
   }
-  async apiRequest(method, path2, body, query) {
+  async apiRequest(method, path3, body, query) {
     const token = await this.tokenManager.getAccessToken(this.creds.appId, this.creds.clientSecret);
-    let fullPath = path2;
+    let fullPath = path3;
     if (query && Object.keys(query).length > 0) {
       const params = new URLSearchParams();
       for (const [k, v] of Object.entries(query)) {
         if (v !== void 0 && v !== null)
           params.set(k, String(v));
       }
-      fullPath = `${path2}?${params.toString()}`;
+      fullPath = `${path3}?${params.toString()}`;
     }
     return this.apiClient.request(token, method, fullPath, body ?? void 0);
   }
@@ -7054,6 +7054,8 @@ function installGatewayWatchdog(GatewayConnectionClass, defaults = {}) {
 
 // src/config.mjs
 var BOT_IDS = ["bot1", "bot2", "bot3", "bot4"];
+var DEFAULT_LAN_PORT = 18765;
+var DEFAULT_LAN_RETENTION_DAYS = 7;
 var secretKey = (id) => id === "bot1" ? "qq_app_secret" : "qq_app_secret_" + id.slice(3);
 var connectMethod = (id) => id === "bot1" ? "qq/connect" : "qq/connect/" + id.slice(3);
 
@@ -7072,7 +7074,7 @@ function fault(code, message) {
 function sanitizeFileName2(value) {
   if (typeof value !== "string") return "file";
   const cleaned = value.replace(/[\u0000-\u001f\u007f/\\]/g, "").trim().slice(0, MAX_FILE_NAME_LENGTH);
-  return cleaned || "file";
+  return !cleaned || cleaned === "." || cleaned === ".." ? "file" : cleaned;
 }
 function outboundCatalog(raw = {}) {
   const attachments = raw?.attachments;
@@ -7489,8 +7491,8 @@ async function downloadImages(metadata, fetcher = globalThis.fetch) {
 
 // src/delivery-policy.mjs
 var rejectedCodes = /* @__PURE__ */ new Set([340069, 40034005, 40034006, 40034008, 40034009, 40034010, 40034011, 40034024, 40034025, 40034026, 40034027, 40034029, 40034100, 40034101, 40034105, 40034106, 40034127, 40034128, 40054002, 40054003]);
-function rejectedMessage(error, path2) {
-  return error?.name === "ApiError" && error.path === path2 && Number.isInteger(error.httpStatus) && error.httpStatus >= 400 && error.httpStatus < 500 && rejectedCodes.has(error.bizCode) ? { sent: false, outcome: "rejected", code: "QQ_API_" + error.bizCode } : { sent: false, outcome: "uncertain", code: "QQ_SEND_UNCERTAIN" };
+function rejectedMessage(error, path3) {
+  return error?.name === "ApiError" && error.path === path3 && Number.isInteger(error.httpStatus) && error.httpStatus >= 400 && error.httpStatus < 500 && rejectedCodes.has(error.bizCode) ? { sent: false, outcome: "rejected", code: "QQ_API_" + error.bizCode } : { sent: false, outcome: "uncertain", code: "QQ_SEND_UNCERTAIN" };
 }
 
 // src/outbound-media.mjs
@@ -7597,7 +7599,28 @@ async function readHandoff(call, file, onChunk) {
   const buffer = await readChunks(call, "handoff", file.ref, MAX_FILE_BYTES, onChunk);
   const digest = sha256(buffer);
   if (file.sha256 && digest !== file.sha256) throw fault2("INVALID_MEDIA", "\u4EA4\u63A5\u6587\u4EF6\u5185\u5BB9\u6821\u9A8C\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002");
-  return { kind: "file", buffer, sha256: digest, fileName: sanitizeFileName2(file.name) };
+  return { kind: "file", buffer, sha256: digest, fileName: sanitizeFileName2(file.name), mimeType: file.mimeType || "" };
+}
+async function readCatalogItems({ catalog, call, notify, visit }) {
+  const entries = [
+    ...catalog.media.map((hash) => ({ type: "media", hash })),
+    ...catalog.handoffs.map((file) => ({ type: "handoff", file }))
+  ];
+  const results = [];
+  for (const [index, entry] of entries.entries()) {
+    notify?.({ stage: "read", index, total: entries.length });
+    let chunks = 0;
+    const onChunk = () => {
+      if (++chunks % 8 === 0) notify?.({ stage: "read", index, total: entries.length });
+    };
+    const source = entry.type === "media" ? await readMedia(call, entry.hash, onChunk) : await readHandoff(call, entry.file, onChunk);
+    try {
+      results.push(await visit(source, index, entries.length));
+    } finally {
+      source.buffer = null;
+    }
+  }
+  return results;
 }
 function uploadError(error) {
   if (error?.name === "UploadDailyLimitExceededError") return fault2("QQ_UPLOAD_DAILY_LIMIT", "QQ \u4ECA\u65E5\u4E0A\u4F20\u989D\u5EA6\u5DF2\u7528\u5B8C\uFF0C\u8BF7\u660E\u5929\u518D\u8BD5\u3002");
@@ -8212,14 +8235,1351 @@ var QQClientBridge = class {
   }
 };
 
+// src/lan-server.mjs
+var import_node_http = __toESM(require("node:http"), 1);
+var import_node_fs = __toESM(require("node:fs"), 1);
+var import_node_path = __toESM(require("node:path"), 1);
+var import_node_os = __toESM(require("node:os"), 1);
+var import_node_crypto3 = require("node:crypto");
+var GROUP_ID_RE2 = /^[A-Za-z0-9_-]{1,160}$/;
+var FILE_ID_RE = /^[a-f0-9]{24}$/;
+var GROUP_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+var PICKUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+var PICKUP_RE = /^[A-Z0-9]{8}$/;
+var MAX_FILES_PER_GROUP = 200;
+var MAX_BYTES_PER_GROUP = 1024 * 1024 * 1024;
+var MAX_FILES_TOTAL = 1e3;
+var MAX_BYTES_TOTAL = 4 * 1024 * 1024 * 1024;
+var DAY_MS = 24 * 60 * 60 * 1e3;
+var RATE_WINDOW_MS = 60 * 1e3;
+var RATE_MAX_FAILURES = 30;
+var MAX_NOTE_LENGTH = 120;
+var BUSINESS_ERROR_CODES = /* @__PURE__ */ new Set([
+  "LAN_DOWNLOAD_DISABLED",
+  "GROUP_LAN_DOWNLOAD_DISABLED",
+  "LAN_SERVER_UNAVAILABLE",
+  "LAN_PORT_IN_USE",
+  "LAN_PORT_FORBIDDEN",
+  "LAN_FILE_NOT_FOUND",
+  "LAN_STORAGE_ERROR",
+  "STORAGE_UNSUPPORTED",
+  "MEDIA_UNAVAILABLE",
+  "HANDOFF_UNAVAILABLE",
+  "MEDIA_TOO_LARGE",
+  "INVALID_MEDIA",
+  "PERMISSION_DENIED"
+]);
+var VIRTUAL_IFACE_RE = /vethernet|wsl|docker|hyper-v|vmware|virtualbox|vbox|loopback|tailscale|zerotier|utun|npcap|bridge|virbr|br-|veth/i;
+var SAFE_MIME_BY_EXT = {
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+  ".csv": "text/csv; charset=utf-8",
+  ".tsv": "text/tab-separated-values; charset=utf-8",
+  ".pdf": "application/pdf",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".doc": "application/msword",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/plain; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif"
+};
+function safeDownloadMime(fileName) {
+  const ext = import_node_path.default.extname(String(fileName || "")).toLowerCase();
+  return SAFE_MIME_BY_EXT[ext] || "application/octet-stream";
+}
+function defaultLanStorageDir() {
+  const override = typeof process.env.QQ_COMPANION_LAN_DIR === "string" ? process.env.QQ_COMPANION_LAN_DIR.trim() : "";
+  if (override) return import_node_path.default.resolve(override);
+  if (process.platform === "win32" && typeof process.env.LOCALAPPDATA === "string" && process.env.LOCALAPPDATA.trim()) {
+    return import_node_path.default.join(process.env.LOCALAPPDATA.trim(), "qq-companion-bot", "lan-downloads");
+  }
+  return import_node_path.default.join(import_node_os.default.homedir(), ".qq-companion-bot", "lan-downloads");
+}
+function scopeKeyOf(botId, groupOpenid) {
+  return `${botId}:${groupOpenid}`;
+}
+function scopeHashOf(botId, groupOpenid) {
+  return (0, import_node_crypto3.createHash)("sha256").update(JSON.stringify([botId, groupOpenid])).digest("hex").slice(0, 32);
+}
+function formatPickupCode(code) {
+  const clean = normalizePickupCode(code);
+  return clean.length === 8 ? `${clean.slice(0, 4)}-${clean.slice(4)}` : clean;
+}
+function normalizePickupCode(raw) {
+  return String(raw || "").replace(/[\s-]+/g, "").toUpperCase();
+}
+function isPrivateRfc1918(ip) {
+  return /^10\./.test(ip) || /^192\.168\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
+}
+function detectLanAddresses(getInterfaces = () => import_node_os.default.networkInterfaces()) {
+  let raw;
+  try {
+    raw = getInterfaces() || {};
+  } catch {
+    raw = {};
+  }
+  const candidates = [];
+  for (const [name, list] of Object.entries(raw)) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || item.internal) continue;
+      const family = typeof item.family === "number" ? item.family === 4 ? "IPv4" : "" : item.family;
+      if (family !== "IPv4") continue;
+      if (typeof item.address !== "string" || !item.address || item.address.startsWith("127.") || item.address.startsWith("169.254.")) continue;
+      candidates.push({
+        name,
+        address: item.address,
+        virtual: VIRTUAL_IFACE_RE.test(name),
+        private: isPrivateRfc1918(item.address)
+      });
+    }
+  }
+  candidates.sort((a, b) => {
+    if (a.virtual !== b.virtual) return a.virtual ? 1 : -1;
+    if (a.private !== b.private) return a.private ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  return {
+    preferredIp: candidates[0]?.address || "127.0.0.1",
+    lanIpUnavailable: candidates.length === 0,
+    candidates: candidates.map(({ name, address, virtual }) => ({ name, address, virtual }))
+  };
+}
+function escapeHtml(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+function formatTime(ms) {
+  const d = new Date(ms);
+  const pad = (v) => String(v).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+function formatRemaining(expiresAt, now) {
+  const left = expiresAt - now;
+  if (left <= 0) return "\u5373\u5C06\u8FC7\u671F";
+  const hours = Math.ceil(left / (60 * 60 * 1e3));
+  if (hours < 24) return `\u5269\u4F59 ${hours} \u5C0F\u65F6`;
+  return `\u5269\u4F59 ${Math.ceil(left / DAY_MS)} \u5929`;
+}
+function fileBadge(fileName) {
+  const ext = import_node_path.default.extname(String(fileName || "")).toLowerCase().replace(/^\./, "");
+  if (["xlsx", "xls", "xlsm", "csv", "tsv"].includes(ext)) return { tag: ext.toUpperCase(), cls: "badge-excel" };
+  if (ext === "pdf") return { tag: "PDF", cls: "badge-pdf" };
+  if (["zip", "gz", "7z", "rar"].includes(ext)) return { tag: ext.toUpperCase(), cls: "badge-zip" };
+  if (["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) return { tag: ext.toUpperCase(), cls: "badge-img" };
+  return { tag: (ext || "FILE").slice(0, 5).toUpperCase(), cls: "badge-other" };
+}
+function contentDisposition(fileName) {
+  const clean = sanitizeFileName2(fileName);
+  const ext = import_node_path.default.extname(clean).replace(/[^A-Za-z0-9.]/g, "").slice(0, 16);
+  const stem = clean.slice(0, clean.length - import_node_path.default.extname(clean).length).replace(/[^A-Za-z0-9._-]/g, "_").replace(/_+/g, "_").slice(0, 60) || "download";
+  const fallback = `${stem}${ext}`;
+  const encoded = encodeURIComponent(clean).replace(/['()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+function safeNote(value) {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_NOTE_LENGTH);
+}
+function formatHostForUrl(host) {
+  if (host.includes(":") && !host.startsWith("[")) return `[${host}]`;
+  return host;
+}
+function safeTokenEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a, "utf8"), bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return (0, import_node_crypto3.timingSafeEqual)(bufA, bufB);
+}
+var COMMON_CSS = `
+*{box-sizing:border-box}
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--text:#1b1f23;--muted:#5c6570;--border:#e1e5ea;--accent:#1677ff;--accent-hover:#0958d9;--excel-bg:#e6f4ea;--excel-fg:#137333;--pdf-bg:#fce8e6;--pdf-fg:#c5221f;--other-bg:#eef2f6;--other-fg:#3c4043;--code-bg:#f0f4f8;--shadow:0 2px 10px rgba(0,0,0,.04)}
+@media(prefers-color-scheme:dark){:root{--bg:#121417;--card:#1c2026;--text:#e6edf3;--muted:#8b949e;--border:#30363d;--accent:#4493f8;--accent-hover:#6cb6ff;--excel-bg:#163522;--excel-fg:#7ee787;--pdf-bg:#3c191a;--pdf-fg:#ffa198;--other-bg:#262c36;--other-fg:#c9d1d9;--code-bg:#22272e;--shadow:none}}
+body{margin:0;padding:24px 16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);line-height:1.55}
+main{max-width:860px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px;box-shadow:var(--shadow)}
+h1{margin:0 0 6px;font-size:22px}
+.muted{color:var(--muted);font-size:13px;margin:0}
+.header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.toolbar{display:flex;gap:10px;align-items:center;margin:14px 0 18px;flex-wrap:wrap}
+input[type=text],input[type=search]{flex:1 1 220px;min-width:0;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg);color:var(--text);font:inherit}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 15px;border-radius:10px;border:1px solid var(--border);background:var(--card);color:var(--text);font:inherit;font-weight:600;text-decoration:none;cursor:pointer;white-space:nowrap}
+.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn-primary:hover{background:var(--accent-hover)}
+.file-list{display:grid;gap:10px}
+.file-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--card);flex-wrap:wrap}
+.file-main{display:flex;align-items:flex-start;gap:12px;min-width:0;flex:1 1 280px}
+.badge{flex:none;font-size:11px;font-weight:700;padding:4px 8px;border-radius:7px;letter-spacing:.3px;margin-top:2px}
+.badge-excel{background:var(--excel-bg);color:var(--excel-fg)}
+.badge-pdf{background:var(--pdf-bg);color:var(--pdf-fg)}
+.badge-zip,.badge-img,.badge-other{background:var(--other-bg);color:var(--other-fg)}
+.file-info{min-width:0;flex:1}
+.file-name{font-weight:650;font-size:15px;word-break:break-all}
+.file-meta{font-size:12px;color:var(--muted);margin-top:3px;display:flex;flex-wrap:wrap;gap:6px 12px}
+.file-note{font-size:13px;margin-top:4px;color:var(--text);word-break:break-word}
+.code-pill{display:inline-block;padding:1px 7px;border-radius:6px;background:var(--code-bg);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:.5px}
+.empty{text-align:center;padding:38px 16px;color:var(--muted)}
+footer{margin-top:18px;font-size:12px;color:var(--muted);text-align:center}
+.center-card{max-width:460px;margin:48px auto;text-align:center}
+.pickup-form{display:flex;gap:10px;margin-top:18px}
+.pickup-input{text-align:center;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:18px;letter-spacing:2px;text-transform:uppercase}
+@media(max-width:520px){.pickup-form{flex-direction:column}.file-row{flex-direction:column;align-items:stretch}.file-row .btn{width:100%}}
+`;
+function renderHomePage() {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>QQ \u7FA4\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D</title><style>${COMMON_CSS}</style></head>
+<body><main><section class="card center-card">
+<h1>\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D</h1>
+<p class="muted">\u8BF7\u8F93\u5165\u673A\u5668\u4EBA\u56DE\u590D\u7684 8 \u4F4D\u63D0\u53D6\u7801\u4E0B\u8F7D\u5355\u4E2A\u6587\u4EF6\uFF1B\u5982\u9700\u67E5\u770B\u672C\u7FA4\u6587\u4EF6\u5217\u8868\uFF0C\u8BF7\u6253\u5F00\u7BA1\u7406\u5458\u63D0\u4F9B\u7684\u672C\u7FA4\u4E13\u5C5E\u4E0B\u8F7D\u9875\u3002</p>
+<form id="pickup-form" class="pickup-form" method="GET" action="/c/">
+<input id="pickup-code" class="pickup-input" type="text" placeholder="\u4F8B\u5982 K7M9-P2X4" maxlength="16" autocomplete="off" spellcheck="false" required aria-label="\u63D0\u53D6\u7801">
+<button type="submit" class="btn btn-primary">\u4E0B\u8F7D\u6587\u4EF6</button>
+</form>
+<p id="pickup-error" class="muted" style="margin-top:12px;color:#d93025" hidden></p>
+<footer>\u5404 QQ \u7FA4\u6587\u4EF6\u5F7C\u6B64\u4E25\u683C\u9694\u79BB\uFF0C\u9996\u9875\u4E0D\u5217\u51FA\u4EFB\u4F55\u7FA4\u6216\u6587\u4EF6\u4FE1\u606F\u3002</footer>
+</section></main>
+<script>
+document.getElementById('pickup-form').addEventListener('submit',function(e){
+  e.preventDefault();
+  var raw=(document.getElementById('pickup-code').value||'').replace(/[\\s-]+/g,'').toUpperCase();
+  var err=document.getElementById('pickup-error');
+  if(!/^[A-Z0-9]{8}$/.test(raw)){err.textContent='\u8BF7\u8F93\u5165\u6709\u6548\u7684 8 \u4F4D\u5B57\u6BCD\u6570\u5B57\u63D0\u53D6\u7801\u3002';err.hidden=false;return;}
+  err.hidden=true;
+  window.location.href='/c/'+encodeURIComponent(raw);
+});
+</script></body></html>`;
+}
+function renderNotFoundPage(title, detail) {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>${COMMON_CSS}</style></head>
+<body><main><section class="card center-card">
+<h1>${escapeHtml(title)}</h1>
+<p class="muted" style="margin-top:8px">${escapeHtml(detail)}</p>
+<div style="margin-top:18px"><a class="btn" href="/">\u8FD4\u56DE\u63D0\u53D6\u7801\u9996\u9875</a></div>
+</section></main></body></html>`;
+}
+function renderGroupPortalPage({ groupTitle, token, files, now }) {
+  const rowsHtml = files.length ? files.map((f) => {
+    const badge = fileBadge(f.fileName);
+    const dlUrl = `/g/${encodeURIComponent(token)}/f/${encodeURIComponent(f.id)}/${encodeURIComponent(f.fileName)}`;
+    const searchText = escapeHtml(`${f.fileName} ${f.note || ""} ${formatPickupCode(f.pickupCode)}`.toLowerCase());
+    return `<article class="file-row" data-search="${searchText}">
+<div class="file-main">
+<span class="badge ${badge.cls}">${escapeHtml(badge.tag)}</span>
+<div class="file-info">
+<div class="file-name">${escapeHtml(f.fileName)}</div>
+${f.note ? `<div class="file-note">${escapeHtml(f.note)}</div>` : ""}
+<div class="file-meta">
+<span>${escapeHtml(formatBytes(f.bytes))}</span>
+<span>\u63D0\u53D6\u7801 <span class="code-pill">${escapeHtml(formatPickupCode(f.pickupCode))}</span></span>
+<span>\u53D1\u5E03\u4E8E ${escapeHtml(formatTime(f.createdAt))}</span>
+<span>${escapeHtml(formatRemaining(f.expiresAt, now))}</span>
+</div>
+</div>
+</div>
+<a class="btn btn-primary" href="${dlUrl}" download="${escapeHtml(f.fileName)}">\u4E0B\u8F7D</a>
+</article>`;
+  }).join("\n") : `<div class="empty">\u672C\u7FA4\u6682\u65E0\u53EF\u4E0B\u8F7D\u7684\u5185\u7F51\u6587\u4EF6\u3002<br>\u5F53\u673A\u5668\u4EBA\u5728\u7FA4\u5185\u751F\u6210 Excel \u6216\u6587\u6863\u540E\uFF0C\u5237\u65B0\u672C\u9875\u5373\u53EF\u4E0B\u8F7D\u3002</div>`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(groupTitle)} \xB7 \u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D</title><style>${COMMON_CSS}</style></head>
+<body><main><section class="card">
+<div class="header">
+<div>
+<h1>${escapeHtml(groupTitle)} \xB7 \u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D</h1>
+<p class="muted">\u5F53\u524D\u5171 ${files.length} \u4E2A\u6709\u6548\u6587\u4EF6 \xB7 \u4EC5\u5C55\u793A\u672C\u7FA4\u6587\u4EF6\uFF0C\u4E0E\u5176\u4ED6\u7FA4\u5B8C\u5168\u9694\u79BB</p>
+</div>
+<button type="button" class="btn" onclick="location.reload()">\u5237\u65B0\u5217\u8868</button>
+</div>
+<div class="toolbar">
+<input id="filter" type="search" placeholder="\u6309\u6587\u4EF6\u540D\u3001\u5907\u6CE8\u6216\u63D0\u53D6\u7801\u7B5B\u9009..." aria-label="\u7B5B\u9009\u6587\u4EF6">
+</div>
+<div id="list" class="file-list">${rowsHtml}</div>
+<footer>\u672C\u9875\u9762\u4EC5\u9650\u5F53\u524D QQ \u7FA4\u6210\u5458\u5728\u516C\u53F8\u5185\u7F51\u4F7F\u7528\uFF0C\u8BF7\u52FF\u5916\u4F20\u7FA4\u4E13\u5C5E\u94FE\u63A5\u3002\u8FC7\u671F\u6587\u4EF6\u5C06\u81EA\u52A8\u6E05\u7406\u3002</footer>
+</section></main>
+<script>
+var input=document.getElementById('filter');
+if(input){input.addEventListener('input',function(){
+  var q=(input.value||'').trim().toLowerCase();
+  document.querySelectorAll('.file-row').forEach(function(row){
+    var text=row.getAttribute('data-search')||'';
+    row.style.display=!q||text.indexOf(q)>=0?'':'none';
+  });
+});}
+</script></body></html>`;
+}
+var LanFileServer = class {
+  constructor(options = {}) {
+    this.storageDir = options.storageDir ? import_node_path.default.resolve(options.storageDir) : defaultLanStorageDir();
+    this.now = typeof options.now === "function" ? options.now : () => Date.now();
+    this.getInterfaces = typeof options.networkInterfaces === "function" ? options.networkInterfaces : () => import_node_os.default.networkInterfaces();
+    this.allowEphemeralPort = options.allowEphemeralPort === true;
+    this.config = { enabled: true, port: DEFAULT_LAN_PORT, publicHost: "", retentionDays: DEFAULT_LAN_RETENTION_DAYS };
+    this.allowedGroups = /* @__PURE__ */ new Map();
+    this.index = { schema: 1, groups: {}, files: [] };
+    this.indexLoaded = false;
+    this.server = null;
+    this.listeningPort = null;
+    this.state = "disabled";
+    this.errorCode = "";
+    this.lifecycleChain = Promise.resolve();
+    this.writeSeq = 0;
+    this.saveTimer = null;
+    this.failRates = /* @__PURE__ */ new Map();
+    this.inFlightDiskKeys = /* @__PURE__ */ new Set();
+    this.inFlightPickupCodes = /* @__PURE__ */ new Set();
+  }
+  ensureLoaded() {
+    if (this.indexLoaded) return;
+    this.indexLoaded = true;
+    import_node_fs.default.mkdirSync(import_node_path.default.join(this.storageDir, "groups"), { recursive: true });
+    const indexPath = import_node_path.default.join(this.storageDir, "index.json");
+    if (!import_node_fs.default.existsSync(indexPath)) {
+      this.index = { schema: 1, groups: {}, files: [] };
+      return;
+    }
+    try {
+      const parsed = JSON.parse(import_node_fs.default.readFileSync(indexPath, "utf8"));
+      if (parsed?.schema !== 1 || typeof parsed.groups !== "object" || !parsed.groups || !Array.isArray(parsed.files)) {
+        throw new Error("Invalid index schema");
+      }
+      const groups = {};
+      for (const [k, g] of Object.entries(parsed.groups)) {
+        if (!g || !BOT_IDS.includes(g.botId) || typeof g.groupOpenid !== "string" || !GROUP_ID_RE2.test(g.groupOpenid) || typeof g.token !== "string" || !GROUP_TOKEN_RE.test(g.token)) continue;
+        const expectedKey = scopeKeyOf(g.botId, g.groupOpenid);
+        if (k !== expectedKey) continue;
+        groups[expectedKey] = {
+          botId: g.botId,
+          groupOpenid: g.groupOpenid,
+          scopeHash: scopeHashOf(g.botId, g.groupOpenid),
+          token: g.token,
+          label: typeof g.label === "string" ? g.label.slice(0, 60) : "",
+          createdAt: Number.isSafeInteger(g.createdAt) ? g.createdAt : this.now(),
+          rotatedAt: Number.isSafeInteger(g.rotatedAt) ? g.rotatedAt : this.now()
+        };
+      }
+      const files = [];
+      const seenIds = /* @__PURE__ */ new Set();
+      for (const f of parsed.files) {
+        if (!f || typeof f.id !== "string" || !FILE_ID_RE.test(f.id) || seenIds.has(f.id) || !BOT_IDS.includes(f.botId) || typeof f.groupOpenid !== "string" || !GROUP_ID_RE2.test(f.groupOpenid) || typeof f.pickupCode !== "string" || !PICKUP_RE.test(f.pickupCode) || typeof f.fileName !== "string" || !f.fileName || !Number.isSafeInteger(f.bytes) || f.bytes < 1 || f.bytes > MAX_FILE_BYTES || !Number.isSafeInteger(f.createdAt) || !Number.isSafeInteger(f.expiresAt)) continue;
+        seenIds.add(f.id);
+        files.push({
+          id: f.id,
+          pickupCode: f.pickupCode,
+          botId: f.botId,
+          groupOpenid: f.groupOpenid,
+          scopeHash: scopeHashOf(f.botId, f.groupOpenid),
+          fileName: sanitizeFileName2(f.fileName),
+          mimeType: typeof f.mimeType === "string" ? f.mimeType.slice(0, 255) : "",
+          bytes: f.bytes,
+          sha256: typeof f.sha256 === "string" && /^[a-f0-9]{64}$/.test(f.sha256) ? f.sha256 : "",
+          note: safeNote(f.note),
+          requestId: typeof f.requestId === "string" ? f.requestId.slice(0, 160) : "",
+          uploadedBy: typeof f.uploadedBy === "string" ? f.uploadedBy.slice(0, 160) : "",
+          createdAt: f.createdAt,
+          expiresAt: f.expiresAt,
+          downloadCount: Number.isSafeInteger(f.downloadCount) && f.downloadCount >= 0 ? f.downloadCount : 0
+        });
+      }
+      this.index = { schema: 1, groups, files };
+    } catch {
+      try {
+        const backup = import_node_path.default.join(this.storageDir, `index.corrupt.${Date.now()}.json`);
+        import_node_fs.default.renameSync(indexPath, backup);
+      } catch {
+      }
+      this.index = { schema: 1, groups: {}, files: [] };
+    }
+  }
+  saveIndex() {
+    this.ensureLoaded();
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    import_node_fs.default.mkdirSync(import_node_path.default.join(this.storageDir, "groups"), { recursive: true });
+    const indexPath = import_node_path.default.join(this.storageDir, "index.json");
+    const tmpPath = import_node_path.default.join(this.storageDir, `index.${process.pid}.${++this.writeSeq}.tmp`);
+    const payload = JSON.stringify(this.index);
+    try {
+      import_node_fs.default.writeFileSync(tmpPath, payload, "utf8");
+      try {
+        import_node_fs.default.renameSync(tmpPath, indexPath);
+      } catch {
+        import_node_fs.default.copyFileSync(tmpPath, indexPath);
+        try {
+          import_node_fs.default.unlinkSync(tmpPath);
+        } catch {
+        }
+      }
+    } catch {
+      try {
+        import_node_fs.default.unlinkSync(tmpPath);
+      } catch {
+      }
+      throw fault2("LAN_STORAGE_ERROR", "\u5185\u7F51\u4E0B\u8F7D\u7D22\u5F15\u4FDD\u5B58\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u672C\u673A\u78C1\u76D8\u7A7A\u95F4\u4E0E\u6743\u9650\u3002");
+    }
+  }
+  scheduleSave() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      try {
+        this.saveIndex();
+      } catch {
+      }
+    }, 500);
+    this.saveTimer.unref?.();
+  }
+  ensureGroupRecord(botId, groupOpenid, label = "") {
+    this.ensureLoaded();
+    if (!BOT_IDS.includes(botId) || typeof groupOpenid !== "string" || !GROUP_ID_RE2.test(groupOpenid)) {
+      throw fault2("INVALID_MEDIA", "\u76EE\u6807\u673A\u5668\u4EBA\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+    }
+    const key = scopeKeyOf(botId, groupOpenid);
+    let record = this.index.groups[key];
+    let dirty = false;
+    if (!record) {
+      const now = this.now();
+      record = {
+        botId,
+        groupOpenid,
+        scopeHash: scopeHashOf(botId, groupOpenid),
+        token: (0, import_node_crypto3.randomBytes)(24).toString("base64url"),
+        label: typeof label === "string" ? label.slice(0, 60) : "",
+        createdAt: now,
+        rotatedAt: now
+      };
+      this.index.groups[key] = record;
+      dirty = true;
+    } else if (typeof label === "string" && label !== record.label) {
+      record.label = label.slice(0, 60);
+      dirty = true;
+    }
+    if (dirty) this.saveIndex();
+    return record;
+  }
+  fileDiskPath(scopeHash, fileId) {
+    if (!/^[a-f0-9]{32}$/.test(scopeHash) || !FILE_ID_RE.test(fileId)) {
+      throw fault2("LAN_FILE_NOT_FOUND", "\u6587\u4EF6\u6807\u8BC6\u65E0\u6548\u3002");
+    }
+    const groupDir = import_node_path.default.resolve(this.storageDir, "groups", scopeHash);
+    const resolved = import_node_path.default.resolve(groupDir, `${fileId}.bin`);
+    if (import_node_path.default.dirname(resolved) !== groupDir) throw fault2("LAN_FILE_NOT_FOUND", "\u6587\u4EF6\u8DEF\u5F84\u65E0\u6548\u3002");
+    return resolved;
+  }
+  unlinkFileSafe(scopeHash, fileId) {
+    try {
+      const target = this.fileDiskPath(scopeHash, fileId);
+      if (import_node_fs.default.existsSync(target)) import_node_fs.default.unlinkSync(target);
+    } catch {
+    }
+  }
+  isGroupAccessible(botId, groupOpenid) {
+    if (!this.config.enabled || this.state !== "running") return false;
+    const policy = this.allowedGroups.get(scopeKeyOf(botId, groupOpenid));
+    return !!policy && policy.allowed === true;
+  }
+  baseUrlInfo() {
+    const detected = detectLanAddresses(this.getInterfaces);
+    const host = this.config.publicHost || detected.preferredIp;
+    const port = this.listeningPort ?? this.config.port;
+    const baseUrl = `http://${formatHostForUrl(host)}:${port}`;
+    const displayHost = `${formatHostForUrl(host)}:${port}`;
+    return { ...detected, host, port, baseUrl, displayHost };
+  }
+  portalUrlFor(token) {
+    return `${this.baseUrlInfo().baseUrl}/g/${encodeURIComponent(token)}/`;
+  }
+  downloadUrlFor(token, file) {
+    return `${this.baseUrlInfo().baseUrl}/g/${encodeURIComponent(token)}/f/${encodeURIComponent(file.id)}/${encodeURIComponent(file.fileName)}`;
+  }
+  configure(params = {}) {
+    const run = this.lifecycleChain.then(() => this._applyConfig(params));
+    this.lifecycleChain = run.catch(() => {
+    });
+    return run;
+  }
+  async _applyConfig(params = {}) {
+    this.ensureLoaded();
+    const enabled = params.enabled !== false;
+    const port = Number.isInteger(params.port) && (params.port >= 1024 && params.port <= 65535 || this.allowEphemeralPort && params.port === 0) ? params.port : DEFAULT_LAN_PORT;
+    const publicHost = typeof params.publicHost === "string" ? params.publicHost.trim().slice(0, 253) : "";
+    const retentionDays = Number.isInteger(params.retentionDays) && params.retentionDays >= 1 && params.retentionDays <= 30 ? params.retentionDays : DEFAULT_LAN_RETENTION_DAYS;
+    const nextGroups = /* @__PURE__ */ new Map();
+    let indexDirty = false;
+    for (const g of Array.isArray(params.groups) ? params.groups : []) {
+      if (!g || !BOT_IDS.includes(g.botId) || typeof g.groupOpenid !== "string" || !GROUP_ID_RE2.test(g.groupOpenid)) continue;
+      const key = scopeKeyOf(g.botId, g.groupOpenid);
+      const label = typeof g.label === "string" ? g.label.slice(0, 60) : "";
+      nextGroups.set(key, { botId: g.botId, groupOpenid: g.groupOpenid, label, allowed: g.allowed !== false });
+      const existing = this.index.groups[key];
+      if (!existing) {
+        const now = this.now();
+        this.index.groups[key] = {
+          botId: g.botId,
+          groupOpenid: g.groupOpenid,
+          scopeHash: scopeHashOf(g.botId, g.groupOpenid),
+          token: (0, import_node_crypto3.randomBytes)(24).toString("base64url"),
+          label,
+          createdAt: now,
+          rotatedAt: now
+        };
+        indexDirty = true;
+      } else if (existing.label !== label) {
+        existing.label = label;
+        indexDirty = true;
+      }
+    }
+    this.allowedGroups = nextGroups;
+    const portChanged = this.listeningPort !== port && !(this.allowEphemeralPort && port === 0 && this.server);
+    this.config = { enabled, port, publicHost, retentionDays };
+    if (indexDirty) this.saveIndex();
+    this.pruneExpired();
+    if (!enabled) {
+      await this._stopServer();
+      this.state = "disabled";
+      this.errorCode = "";
+      return this.statusSnapshot();
+    }
+    if (this.server && this.state === "running" && !portChanged) {
+      return this.statusSnapshot();
+    }
+    await this._stopServer();
+    await this._startServer(port);
+    return this.statusSnapshot();
+  }
+  async _startServer(port) {
+    const server = import_node_http.default.createServer((req, res) => {
+      try {
+        this._handleHttp(req, res);
+      } catch {
+        try {
+          if (!res.headersSent) {
+            this._setSecurityHeaders(res, false);
+            res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          }
+          if (!res.writableEnded) res.end("Internal Server Error");
+        } catch {
+        }
+      }
+    });
+    server.requestTimeout = 3e4;
+    server.headersTimeout = 15e3;
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (err) => {
+          server.off("listening", onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off("error", onError);
+          resolve();
+        };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(port, "0.0.0.0");
+      });
+      server.on("error", () => {
+      });
+      const addr = server.address();
+      this.server = server;
+      this.listeningPort = typeof addr === "object" && addr ? addr.port : port;
+      this.state = "running";
+      this.errorCode = "";
+    } catch (err) {
+      try {
+        server.close();
+      } catch {
+      }
+      this.server = null;
+      this.listeningPort = null;
+      this.state = "error";
+      this.errorCode = err?.code === "EADDRINUSE" ? "LAN_PORT_IN_USE" : err?.code === "EACCES" ? "LAN_PORT_FORBIDDEN" : "LAN_SERVER_UNAVAILABLE";
+    }
+  }
+  async _stopServer() {
+    const old = this.server;
+    this.server = null;
+    this.listeningPort = null;
+    if (!old) return;
+    await new Promise((resolve) => {
+      try {
+        old.closeAllConnections?.();
+      } catch {
+      }
+      old.close(() => resolve());
+    });
+  }
+  async close() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+      try {
+        this.saveIndex();
+      } catch {
+      }
+    }
+    const run = this.lifecycleChain.then(() => this._stopServer());
+    this.lifecycleChain = run.catch(() => {
+    });
+    await run;
+    this.state = "disabled";
+  }
+  _clientIp(req) {
+    return req.socket?.remoteAddress || "unknown";
+  }
+  _isRateLimited(ip) {
+    const now = this.now();
+    const list = (this.failRates.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
+    if (list.length) this.failRates.set(ip, list);
+    else this.failRates.delete(ip);
+    return list.length >= RATE_MAX_FAILURES;
+  }
+  _recordFailure(ip) {
+    const now = this.now();
+    const list = (this.failRates.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
+    list.push(now);
+    this.failRates.set(ip, list);
+    if (this.failRates.size > 512) this.failRates.delete(this.failRates.keys().next().value);
+  }
+  _findGroupByToken(token) {
+    if (typeof token !== "string" || !GROUP_TOKEN_RE.test(token)) return null;
+    let matched = null;
+    for (const g of Object.values(this.index.groups)) {
+      if (safeTokenEqual(g.token, token)) matched = g;
+    }
+    return matched;
+  }
+  _setSecurityHeaders(res, isHtml = false) {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Cache-Control", "no-store");
+    if (isHtml) {
+      res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    }
+  }
+  _sendHtml(res, status, html, headOnly = false) {
+    const body = Buffer.from(html, "utf8");
+    this._setSecurityHeaders(res, true);
+    res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Content-Length": body.length });
+    res.end(headOnly ? void 0 : body);
+  }
+  _sendJson(res, status, data, headOnly = false) {
+    const body = Buffer.from(JSON.stringify(data), "utf8");
+    this._setSecurityHeaders(res, false);
+    res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": body.length });
+    res.end(headOnly ? void 0 : body);
+  }
+  _streamFile(req, res, file, headOnly) {
+    let diskPath;
+    try {
+      diskPath = this.fileDiskPath(file.scopeHash, file.id);
+    } catch {
+      this._sendHtml(res, 404, renderNotFoundPage("\u6587\u4EF6\u4E0D\u53EF\u7528", "\u672A\u627E\u5230\u8BE5\u6587\u4EF6\uFF0C\u53EF\u80FD\u5DF2\u8FC7\u671F\u6216\u5DF2\u88AB\u6E05\u7406\u3002"), headOnly);
+      return;
+    }
+    let stat;
+    try {
+      stat = import_node_fs.default.lstatSync(diskPath);
+    } catch {
+      this._sendHtml(res, 404, renderNotFoundPage("\u6587\u4EF6\u4E0D\u53EF\u7528", "\u6587\u4EF6\u5DF2\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u6E05\u7406\u3002"), headOnly);
+      return;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      this._sendHtml(res, 404, renderNotFoundPage("\u6587\u4EF6\u4E0D\u53EF\u7528", "\u6587\u4EF6\u5DF2\u4E0D\u53EF\u8BFB\u53D6\u3002"), headOnly);
+      return;
+    }
+    this._setSecurityHeaders(res, false);
+    res.writeHead(200, {
+      "Content-Type": safeDownloadMime(file.fileName),
+      "Content-Length": stat.size,
+      "Content-Disposition": contentDisposition(file.fileName)
+    });
+    if (headOnly) {
+      res.end();
+      return;
+    }
+    file.downloadCount = (file.downloadCount || 0) + 1;
+    this.scheduleSave();
+    const stream = import_node_fs.default.createReadStream(diskPath);
+    stream.on("error", () => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
+  }
+  _handleHttp(req, res) {
+    const method = (req.method || "").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      this._setSecurityHeaders(res, false);
+      res.writeHead(405, { Allow: "GET, HEAD", "Content-Type": "text/plain; charset=utf-8" });
+      res.end(method === "HEAD" ? void 0 : "Method Not Allowed");
+      return;
+    }
+    const headOnly = method === "HEAD";
+    let pathname;
+    try {
+      const url = new URL(req.url || "/", "http://localhost");
+      pathname = url.pathname;
+    } catch {
+      this._sendHtml(res, 400, renderNotFoundPage("\u8BF7\u6C42\u65E0\u6548", "\u8BF7\u6C42\u8DEF\u5F84\u683C\u5F0F\u4E0D\u6B63\u786E\u3002"), headOnly);
+      return;
+    }
+    if (pathname === "/health") {
+      this._sendJson(res, 200, { ok: true }, headOnly);
+      return;
+    }
+    if (pathname === "/" || pathname === "") {
+      this._sendHtml(res, 200, renderHomePage(), headOnly);
+      return;
+    }
+    const ip = this._clientIp(req);
+    const wantsJson = String(req.headers.accept || "").includes("application/json");
+    const respond404 = (title, detail) => {
+      this._recordFailure(ip);
+      if (wantsJson) this._sendJson(res, 404, { ok: false, error: "NOT_FOUND" }, headOnly);
+      else this._sendHtml(res, 404, renderNotFoundPage(title, detail), headOnly);
+    };
+    if (this._isRateLimited(ip)) {
+      if (wantsJson) this._sendJson(res, 429, { ok: false, error: "RATE_LIMITED" }, headOnly);
+      else this._sendHtml(res, 429, renderNotFoundPage("\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41", "\u77ED\u65F6\u95F4\u5185\u5931\u8D25\u6B21\u6570\u8FC7\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002"), headOnly);
+      return;
+    }
+    this.pruneExpired({ ignoreSaveError: true });
+    const now = this.now();
+    const pickupMatch = /^\/c\/([^/]+)\/?$/.exec(pathname);
+    if (pickupMatch) {
+      let decoded;
+      try {
+        decoded = decodeURIComponent(pickupMatch[1]);
+      } catch {
+        respond404("\u63D0\u53D6\u7801\u65E0\u6548", "\u63D0\u53D6\u7801\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+        return;
+      }
+      const code = normalizePickupCode(decoded);
+      if (!PICKUP_RE.test(code)) {
+        respond404("\u63D0\u53D6\u7801\u65E0\u6548", "\u8BF7\u68C0\u67E5 8 \u4F4D\u63D0\u53D6\u7801\u662F\u5426\u8F93\u5165\u5B8C\u6574\u3002");
+        return;
+      }
+      const file = this.index.files.find((f) => f.pickupCode === code && f.expiresAt > now);
+      if (!file || !this.isGroupAccessible(file.botId, file.groupOpenid)) {
+        respond404("\u6587\u4EF6\u4E0D\u5B58\u5728\u6216\u5DF2\u8FC7\u671F", "\u63D0\u53D6\u7801\u65E0\u6548\u3001\u6587\u4EF6\u5DF2\u8FC7\u671F\uFF0C\u6216\u6240\u5728\u7FA4\u5DF2\u5173\u95ED\u5185\u7F51\u4E0B\u8F7D\u3002");
+        return;
+      }
+      this._streamFile(req, res, file, headOnly);
+      return;
+    }
+    const portalMatch = /^\/g\/([^/]+)\/?$/.exec(pathname);
+    if (portalMatch) {
+      let token;
+      try {
+        token = decodeURIComponent(portalMatch[1]);
+      } catch {
+        respond404("\u94FE\u63A5\u65E0\u6548", "\u7FA4\u4E0B\u8F7D\u94FE\u63A5\u65E0\u6548\u3002");
+        return;
+      }
+      const group = this._findGroupByToken(token);
+      if (!group || !this.isGroupAccessible(group.botId, group.groupOpenid)) {
+        respond404("\u9875\u9762\u4E0D\u53EF\u7528", "\u7FA4\u4E0B\u8F7D\u94FE\u63A5\u65E0\u6548\u3001\u5DF2\u91CD\u7F6E\uFF0C\u6216\u8BE5\u7FA4\u672A\u5F00\u542F\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u3002");
+        return;
+      }
+      const files = this.index.files.filter((f) => f.botId === group.botId && f.groupOpenid === group.groupOpenid && f.expiresAt > now).sort((a, b) => b.createdAt - a.createdAt);
+      const policy = this.allowedGroups.get(scopeKeyOf(group.botId, group.groupOpenid));
+      const label = (policy?.label || group.label || "").trim();
+      const groupTitle = label || `QQ \u7FA4 \u2026${group.groupOpenid.slice(-6)}`;
+      this._sendHtml(res, 200, renderGroupPortalPage({ groupTitle, token: group.token, files, now }), headOnly);
+      return;
+    }
+    const apiMatch = /^\/g\/([^/]+)\/api\/files\/?$/.exec(pathname);
+    if (apiMatch) {
+      let token;
+      try {
+        token = decodeURIComponent(apiMatch[1]);
+      } catch {
+        this._recordFailure(ip);
+        this._sendJson(res, 404, { ok: false, error: "NOT_FOUND" }, headOnly);
+        return;
+      }
+      const group = this._findGroupByToken(token);
+      if (!group || !this.isGroupAccessible(group.botId, group.groupOpenid)) {
+        this._recordFailure(ip);
+        this._sendJson(res, 404, { ok: false, error: "NOT_FOUND" }, headOnly);
+        return;
+      }
+      const files = this.index.files.filter((f) => f.botId === group.botId && f.groupOpenid === group.groupOpenid && f.expiresAt > now).sort((a, b) => b.createdAt - a.createdAt).map((f) => ({
+        id: f.id,
+        fileName: f.fileName,
+        bytes: f.bytes,
+        note: f.note || "",
+        pickupCode: formatPickupCode(f.pickupCode),
+        createdAt: f.createdAt,
+        expiresAt: f.expiresAt,
+        downloadCount: f.downloadCount || 0,
+        downloadPath: `/g/${encodeURIComponent(group.token)}/f/${encodeURIComponent(f.id)}/${encodeURIComponent(f.fileName)}`
+      }));
+      this._sendJson(res, 200, { ok: true, files }, headOnly);
+      return;
+    }
+    const fileMatch = /^\/g\/([^/]+)\/f\/([^/]+)(?:\/[^/]*)?$/.exec(pathname);
+    if (fileMatch) {
+      let token, fileId;
+      try {
+        token = decodeURIComponent(fileMatch[1]);
+        fileId = decodeURIComponent(fileMatch[2]);
+      } catch {
+        respond404("\u94FE\u63A5\u65E0\u6548", "\u4E0B\u8F7D\u94FE\u63A5\u683C\u5F0F\u65E0\u6548\u3002");
+        return;
+      }
+      const group = this._findGroupByToken(token);
+      if (!group || !this.isGroupAccessible(group.botId, group.groupOpenid) || !FILE_ID_RE.test(fileId)) {
+        respond404("\u6587\u4EF6\u4E0D\u53EF\u7528", "\u4E0B\u8F7D\u94FE\u63A5\u65E0\u6548\u3001\u5DF2\u8FC7\u671F\uFF0C\u6216\u6240\u5728\u7FA4\u5DF2\u5173\u95ED\u5185\u7F51\u4E0B\u8F7D\u3002");
+        return;
+      }
+      const file = this.index.files.find(
+        (f) => f.id === fileId && f.botId === group.botId && f.groupOpenid === group.groupOpenid && f.expiresAt > now
+      );
+      if (!file) {
+        respond404("\u6587\u4EF6\u4E0D\u53EF\u7528", "\u672A\u627E\u5230\u8BE5\u6587\u4EF6\uFF0C\u53EF\u80FD\u5DF2\u8FC7\u671F\u6216\u5DF2\u88AB\u5220\u9664\u3002");
+        return;
+      }
+      this._streamFile(req, res, file, headOnly);
+      return;
+    }
+    respond404("\u9875\u9762\u4E0D\u5B58\u5728", "\u8BF7\u68C0\u67E5\u5185\u7F51\u4E0B\u8F7D\u94FE\u63A5\u662F\u5426\u6B63\u786E\u3002");
+  }
+  _generatePickupCode(extraActive = null) {
+    const active = new Set(this.index.files.map((f) => f.pickupCode));
+    for (const code of this.inFlightPickupCodes) active.add(code);
+    if (extraActive) for (const code of extraActive) active.add(code);
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const bytes = (0, import_node_crypto3.randomBytes)(8);
+      let code = "";
+      for (let i = 0; i < 8; i++) code += PICKUP_ALPHABET[bytes[i] & 31];
+      if (!active.has(code)) return code;
+    }
+    throw fault2("LAN_STORAGE_ERROR", "\u65E0\u6CD5\u751F\u6210\u552F\u4E00\u63D0\u53D6\u7801\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002");
+  }
+  _enforceQuotas(botId, groupOpenid) {
+    let changed = false;
+    const evictFrom = (filterFn, maxCount, maxBytes) => {
+      const matching = this.index.files.filter(filterFn).sort((a, b) => a.createdAt - b.createdAt);
+      let count = matching.length;
+      let totalBytes = matching.reduce((sum, f) => sum + f.bytes, 0);
+      const dropIds = /* @__PURE__ */ new Set();
+      for (const f of matching) {
+        if (count <= maxCount && totalBytes <= maxBytes) break;
+        dropIds.add(f.id);
+        count--;
+        totalBytes -= f.bytes;
+        this.unlinkFileSafe(f.scopeHash, f.id);
+      }
+      if (dropIds.size) {
+        this.index.files = this.index.files.filter((f) => !dropIds.has(f.id));
+        changed = true;
+      }
+    };
+    evictFrom((f) => f.botId === botId && f.groupOpenid === groupOpenid, MAX_FILES_PER_GROUP, MAX_BYTES_PER_GROUP);
+    evictFrom(() => true, MAX_FILES_TOTAL, MAX_BYTES_TOTAL);
+    return changed;
+  }
+  pruneExpired({ ignoreSaveError = false } = {}) {
+    this.ensureLoaded();
+    const now = this.now();
+    const kept = [];
+    let removed = 0;
+    for (const f of this.index.files) {
+      if (f.expiresAt <= now) {
+        this.unlinkFileSafe(f.scopeHash, f.id);
+        removed++;
+      } else {
+        kept.push(f);
+      }
+    }
+    if (removed > 0) {
+      this.index.files = kept;
+      if (ignoreSaveError) {
+        try {
+          this.saveIndex();
+        } catch {
+          this.scheduleSave();
+        }
+      } else {
+        this.saveIndex();
+      }
+    }
+    return removed;
+  }
+  sweep() {
+    this.ensureLoaded();
+    const expired = this.pruneExpired({ ignoreSaveError: true });
+    const validKeys = new Set(this.index.files.map((f) => `${f.scopeHash}/${f.id}.bin`));
+    for (const key of this.inFlightDiskKeys) validKeys.add(key);
+    let orphans = 0;
+    const groupsRoot = import_node_path.default.join(this.storageDir, "groups");
+    try {
+      for (const dirEntry of import_node_fs.default.readdirSync(groupsRoot, { withFileTypes: true })) {
+        if (!dirEntry.isDirectory() || !/^[a-f0-9]{32}$/.test(dirEntry.name)) continue;
+        const dirPath = import_node_path.default.join(groupsRoot, dirEntry.name);
+        for (const fileEntry of import_node_fs.default.readdirSync(dirPath, { withFileTypes: true })) {
+          if (!fileEntry.isFile()) continue;
+          const rel = `${dirEntry.name}/${fileEntry.name}`;
+          if (!validKeys.has(rel)) {
+            try {
+              import_node_fs.default.unlinkSync(import_node_path.default.join(dirPath, fileEntry.name));
+              orphans++;
+            } catch {
+            }
+          }
+        }
+      }
+    } catch {
+    }
+    return { expired, orphans };
+  }
+  publishBuffers({ botId, groupOpenid, groupLabel = "", items = [], note = "", retentionDays, requestId = "", uploadedBy = "" }) {
+    this.ensureLoaded();
+    if (!this.config.enabled) throw fault2("LAN_DOWNLOAD_DISABLED", "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u5DF2\u5173\u95ED\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u542F\u7528\u3002");
+    if (this.state !== "running") throw fault2(this.errorCode || "LAN_SERVER_UNAVAILABLE", "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u672A\u5728\u8FD0\u884C\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u7684\u7AEF\u53E3\u4E0E\u670D\u52A1\u72B6\u6001\u3002");
+    if (!BOT_IDS.includes(botId) || typeof groupOpenid !== "string" || !GROUP_ID_RE2.test(groupOpenid)) {
+      throw fault2("INVALID_MEDIA", "\u76EE\u6807\u673A\u5668\u4EBA\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+    }
+    const policy = this.allowedGroups.get(scopeKeyOf(botId, groupOpenid));
+    if (policy && policy.allowed === false) {
+      throw fault2("GROUP_LAN_DOWNLOAD_DISABLED", "\u76EE\u6807\u7FA4\u5DF2\u5173\u95ED\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u3002");
+    }
+    if (!Array.isArray(items) || items.length === 0) throw fault2("INVALID_MEDIA", "\u6CA1\u6709\u53EF\u53D1\u5E03\u7684\u6587\u4EF6\u3002");
+    if (!policy) {
+      this.allowedGroups.set(scopeKeyOf(botId, groupOpenid), { botId, groupOpenid, label: groupLabel, allowed: true });
+    }
+    const group = this.ensureGroupRecord(botId, groupOpenid, groupLabel || policy?.label || "");
+    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 30 ? Math.min(retentionDays, 30) : this.config.retentionDays;
+    const now = this.now();
+    const expiresAt = now + effectiveDays * DAY_MS;
+    const cleanNote = safeNote(note);
+    const groupDir = import_node_path.default.join(this.storageDir, "groups", group.scopeHash);
+    const created = [];
+    const writtenDiskPaths = [];
+    const trackedDiskKeys = [];
+    const trackedCodes = [];
+    try {
+      import_node_fs.default.mkdirSync(groupDir, { recursive: true });
+      for (const item of items) {
+        if (!item || !Buffer.isBuffer(item.buffer) || item.buffer.length < 1 || item.buffer.length > MAX_FILE_BYTES) {
+          throw fault2("INVALID_MEDIA", "\u6587\u4EF6\u5185\u5BB9\u4E3A\u7A7A\u6216\u8D85\u8FC7 64 MiB \u4E0A\u9650\u3002");
+        }
+        const fileId = (0, import_node_crypto3.randomBytes)(12).toString("hex");
+        const pickupCode = this._generatePickupCode();
+        this.inFlightPickupCodes.add(pickupCode);
+        trackedCodes.push(pickupCode);
+        const fileName = sanitizeFileName2(item.fileName);
+        const sha2562 = typeof item.sha256 === "string" && /^[a-f0-9]{64}$/.test(item.sha256) ? item.sha256 : (0, import_node_crypto3.createHash)("sha256").update(item.buffer).digest("hex");
+        const diskPath = this.fileDiskPath(group.scopeHash, fileId);
+        const diskKey = `${group.scopeHash}/${fileId}.bin`;
+        const tmpName = `${fileId}.bin.${process.pid}.${++this.writeSeq}.tmp`;
+        const tmpKey = `${group.scopeHash}/${tmpName}`;
+        const tmpPath = import_node_path.default.join(groupDir, tmpName);
+        this.inFlightDiskKeys.add(diskKey);
+        this.inFlightDiskKeys.add(tmpKey);
+        trackedDiskKeys.push(diskKey, tmpKey);
+        import_node_fs.default.writeFileSync(tmpPath, item.buffer);
+        try {
+          import_node_fs.default.renameSync(tmpPath, diskPath);
+        } catch {
+          import_node_fs.default.copyFileSync(tmpPath, diskPath);
+          try {
+            import_node_fs.default.unlinkSync(tmpPath);
+          } catch {
+          }
+        }
+        writtenDiskPaths.push(diskPath);
+        const record = {
+          id: fileId,
+          pickupCode,
+          botId,
+          groupOpenid,
+          scopeHash: group.scopeHash,
+          fileName,
+          mimeType: typeof item.mimeType === "string" ? item.mimeType.slice(0, 255) : safeDownloadMime(fileName),
+          bytes: item.buffer.length,
+          sha256: sha2562,
+          note: cleanNote,
+          requestId: typeof requestId === "string" ? requestId.slice(0, 160) : "",
+          uploadedBy: typeof uploadedBy === "string" ? uploadedBy.slice(0, 160) : "",
+          createdAt: now,
+          expiresAt,
+          downloadCount: 0
+        };
+        this.index.files.push(record);
+        created.push(record);
+      }
+      this.pruneExpired();
+      this._enforceQuotas(botId, groupOpenid);
+      this.saveIndex();
+    } catch (err) {
+      const createdIds = new Set(created.map((r) => r.id));
+      this.index.files = this.index.files.filter((f) => !createdIds.has(f.id));
+      for (const p of writtenDiskPaths) {
+        try {
+          import_node_fs.default.unlinkSync(p);
+        } catch {
+        }
+      }
+      if (BUSINESS_ERROR_CODES.has(err?.code)) throw err;
+      throw fault2("LAN_STORAGE_ERROR", "\u4FDD\u5B58\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u672C\u673A\u78C1\u76D8\u7A7A\u95F4\u4E0E\u6743\u9650\u3002");
+    } finally {
+      for (const k of trackedDiskKeys) this.inFlightDiskKeys.delete(k);
+      for (const c of trackedCodes) this.inFlightPickupCodes.delete(c);
+    }
+    return this._commitPublished(botId, groupOpenid, group, effectiveDays, created);
+  }
+  /**
+   * Stream each catalog item from Cindy storage directly to disk one at a time,
+   * dropping each buffer immediately after writing so peak memory stays at one
+   * file. Any error rolls back all newly written files atomically.
+   */
+  async publishFromCatalog({ botId, groupOpenid, groupLabel = "", catalog, call, notify, note = "", retentionDays, requestId = "", uploadedBy = "" }) {
+    this.ensureLoaded();
+    if (!this.config.enabled) throw fault2("LAN_DOWNLOAD_DISABLED", "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u5DF2\u5173\u95ED\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u542F\u7528\u3002");
+    if (this.state !== "running") throw fault2(this.errorCode || "LAN_SERVER_UNAVAILABLE", "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u672A\u5728\u8FD0\u884C\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u7684\u7AEF\u53E3\u4E0E\u670D\u52A1\u72B6\u6001\u3002");
+    if (!BOT_IDS.includes(botId) || typeof groupOpenid !== "string" || !GROUP_ID_RE2.test(groupOpenid)) {
+      throw fault2("INVALID_MEDIA", "\u76EE\u6807\u673A\u5668\u4EBA\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+    }
+    const policy = this.allowedGroups.get(scopeKeyOf(botId, groupOpenid));
+    if (policy && policy.allowed === false) {
+      throw fault2("GROUP_LAN_DOWNLOAD_DISABLED", "\u76EE\u6807\u7FA4\u5DF2\u5173\u95ED\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u3002");
+    }
+    if (!catalog || !catalog.count) throw fault2("INVALID_MEDIA", "\u6CA1\u6709\u53EF\u53D1\u5E03\u7684\u6587\u4EF6\u3002");
+    if (!policy) {
+      this.allowedGroups.set(scopeKeyOf(botId, groupOpenid), { botId, groupOpenid, label: groupLabel, allowed: true });
+    }
+    const group = this.ensureGroupRecord(botId, groupOpenid, groupLabel || policy?.label || "");
+    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 30 ? Math.min(retentionDays, 30) : this.config.retentionDays;
+    const now = this.now();
+    const expiresAt = now + effectiveDays * DAY_MS;
+    const cleanNote = safeNote(note);
+    const groupDir = import_node_path.default.join(this.storageDir, "groups", group.scopeHash);
+    const created = [];
+    const writtenDiskPaths = [];
+    const trackedDiskKeys = [];
+    const trackedCodes = [];
+    try {
+      import_node_fs.default.mkdirSync(groupDir, { recursive: true });
+      await readCatalogItems({
+        catalog,
+        call,
+        notify,
+        visit: async (source) => {
+          if (!Buffer.isBuffer(source.buffer) || source.buffer.length < 1 || source.buffer.length > MAX_FILE_BYTES) {
+            throw fault2("INVALID_MEDIA", "\u6587\u4EF6\u5185\u5BB9\u4E3A\u7A7A\u6216\u8D85\u8FC7 64 MiB \u4E0A\u9650\u3002");
+          }
+          const fileId = (0, import_node_crypto3.randomBytes)(12).toString("hex");
+          const pickupCode = this._generatePickupCode();
+          this.inFlightPickupCodes.add(pickupCode);
+          trackedCodes.push(pickupCode);
+          const fileName = sanitizeFileName2(source.fileName);
+          const diskPath = this.fileDiskPath(group.scopeHash, fileId);
+          const diskKey = `${group.scopeHash}/${fileId}.bin`;
+          const tmpName = `${fileId}.bin.${process.pid}.${++this.writeSeq}.tmp`;
+          const tmpKey = `${group.scopeHash}/${tmpName}`;
+          const tmpPath = import_node_path.default.join(groupDir, tmpName);
+          this.inFlightDiskKeys.add(diskKey);
+          this.inFlightDiskKeys.add(tmpKey);
+          trackedDiskKeys.push(diskKey, tmpKey);
+          import_node_fs.default.writeFileSync(tmpPath, source.buffer);
+          try {
+            import_node_fs.default.renameSync(tmpPath, diskPath);
+          } catch {
+            import_node_fs.default.copyFileSync(tmpPath, diskPath);
+            try {
+              import_node_fs.default.unlinkSync(tmpPath);
+            } catch {
+            }
+          }
+          writtenDiskPaths.push(diskPath);
+          created.push({
+            id: fileId,
+            pickupCode,
+            botId,
+            groupOpenid,
+            scopeHash: group.scopeHash,
+            fileName,
+            mimeType: typeof source.mimeType === "string" && source.mimeType ? source.mimeType.slice(0, 255) : safeDownloadMime(fileName),
+            bytes: source.buffer.length,
+            sha256: source.sha256,
+            note: cleanNote,
+            requestId: typeof requestId === "string" ? requestId.slice(0, 160) : "",
+            uploadedBy: typeof uploadedBy === "string" ? uploadedBy.slice(0, 160) : "",
+            createdAt: now,
+            expiresAt,
+            downloadCount: 0
+          });
+        }
+      });
+      for (const rec of created) this.index.files.push(rec);
+      this.pruneExpired();
+      this._enforceQuotas(botId, groupOpenid);
+      this.saveIndex();
+    } catch (err) {
+      const createdIds = new Set(created.map((r) => r.id));
+      this.index.files = this.index.files.filter((f) => !createdIds.has(f.id));
+      for (const p of writtenDiskPaths) {
+        try {
+          import_node_fs.default.unlinkSync(p);
+        } catch {
+        }
+      }
+      if (BUSINESS_ERROR_CODES.has(err?.code)) throw err;
+      throw fault2("LAN_STORAGE_ERROR", "\u4FDD\u5B58\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u672C\u673A\u78C1\u76D8\u7A7A\u95F4\u4E0E\u6743\u9650\u3002");
+    } finally {
+      for (const k of trackedDiskKeys) this.inFlightDiskKeys.delete(k);
+      for (const c of trackedCodes) this.inFlightPickupCodes.delete(c);
+    }
+    return this._commitPublished(botId, groupOpenid, group, effectiveDays, created);
+  }
+  _commitPublished(botId, groupOpenid, group, effectiveDays, created) {
+    const net = this.baseUrlInfo();
+    const groupPortalUrl = this.portalUrlFor(group.token);
+    return {
+      ok: true,
+      bot_id: botId,
+      group_openid: groupOpenid,
+      group_label: group.label || "",
+      server_home_url: `${net.baseUrl}/`,
+      group_portal_url: groupPortalUrl,
+      display_host: net.displayHost,
+      retention_days: effectiveDays,
+      files: created.map((f) => ({
+        file_id: f.id,
+        file_name: f.fileName,
+        bytes: f.bytes,
+        sha256: f.sha256,
+        pickup_code: formatPickupCode(f.pickupCode),
+        download_url: this.downloadUrlFor(group.token, f),
+        note: f.note || "",
+        created_at: f.createdAt,
+        expires_at: f.expiresAt
+      }))
+    };
+  }
+  listGroupFiles({ botId, groupOpenid, limit = 50 }) {
+    this.ensureLoaded();
+    this.pruneExpired();
+    if (!BOT_IDS.includes(botId) || typeof groupOpenid !== "string" || !GROUP_ID_RE2.test(groupOpenid)) {
+      throw fault2("INVALID_MEDIA", "\u76EE\u6807\u673A\u5668\u4EBA\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+    }
+    const now = this.now();
+    const policy = this.allowedGroups.get(scopeKeyOf(botId, groupOpenid));
+    const allowed = policy ? policy.allowed === true : true;
+    const group = this.ensureGroupRecord(botId, groupOpenid, policy?.label || "");
+    const capped = Number.isInteger(limit) && limit >= 1 && limit <= 200 ? limit : 50;
+    const all = this.index.files.filter((f) => f.botId === botId && f.groupOpenid === groupOpenid && f.expiresAt > now).sort((a, b) => b.createdAt - a.createdAt);
+    const net = this.baseUrlInfo();
+    const groupPortalUrl = this.state === "running" && allowed ? this.portalUrlFor(group.token) : "";
+    return {
+      bot_id: botId,
+      group_openid: groupOpenid,
+      group_label: group.label || "",
+      lan_enabled: this.config.enabled,
+      server_running: this.state === "running",
+      allow_lan_download: allowed,
+      server_home_url: this.state === "running" ? `${net.baseUrl}/` : "",
+      group_portal_url: groupPortalUrl,
+      display_host: this.state === "running" ? net.displayHost : "",
+      total_count: all.length,
+      total_bytes: all.reduce((sum, f) => sum + f.bytes, 0),
+      files: all.slice(0, capped).map((f) => ({
+        file_id: f.id,
+        file_name: f.fileName,
+        bytes: f.bytes,
+        sha256: f.sha256,
+        pickup_code: formatPickupCode(f.pickupCode),
+        download_url: groupPortalUrl ? this.downloadUrlFor(group.token, f) : "",
+        note: f.note || "",
+        created_at: f.createdAt,
+        expires_at: f.expiresAt,
+        download_count: f.downloadCount || 0
+      }))
+    };
+  }
+  deleteFile({ botId, groupOpenid, fileId }) {
+    this.ensureLoaded();
+    if (!BOT_IDS.includes(botId) || typeof groupOpenid !== "string" || !GROUP_ID_RE2.test(groupOpenid) || typeof fileId !== "string" || !FILE_ID_RE.test(fileId)) {
+      throw fault2("LAN_FILE_NOT_FOUND", "\u6587\u4EF6\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+    }
+    const idx = this.index.files.findIndex((f) => f.id === fileId && f.botId === botId && f.groupOpenid === groupOpenid);
+    if (idx < 0) throw fault2("LAN_FILE_NOT_FOUND", "\u672A\u627E\u5230\u8BE5\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\uFF0C\u53EF\u80FD\u5DF2\u8FC7\u671F\u3001\u5DF2\u5220\u9664\u6216\u4E0D\u5C5E\u4E8E\u76EE\u6807\u7FA4\u3002");
+    const [removed] = this.index.files.splice(idx, 1);
+    this.unlinkFileSafe(removed.scopeHash, removed.id);
+    this.saveIndex();
+    return { ok: true, bot_id: botId, group_openid: groupOpenid, file_id: removed.id, file_name: removed.fileName };
+  }
+  clearGroupFiles({ botId, groupOpenid }) {
+    this.ensureLoaded();
+    if (!BOT_IDS.includes(botId) || typeof groupOpenid !== "string" || !GROUP_ID_RE2.test(groupOpenid)) {
+      throw fault2("INVALID_MEDIA", "\u76EE\u6807\u673A\u5668\u4EBA\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+    }
+    const kept = [];
+    let deleted = 0;
+    for (const f of this.index.files) {
+      if (f.botId === botId && f.groupOpenid === groupOpenid) {
+        this.unlinkFileSafe(f.scopeHash, f.id);
+        deleted++;
+      } else {
+        kept.push(f);
+      }
+    }
+    if (deleted > 0) {
+      this.index.files = kept;
+      this.saveIndex();
+    }
+    return { ok: true, bot_id: botId, group_openid: groupOpenid, deleted };
+  }
+  rotateGroupToken({ botId, groupOpenid }) {
+    this.ensureLoaded();
+    if (!BOT_IDS.includes(botId) || typeof groupOpenid !== "string" || !GROUP_ID_RE2.test(groupOpenid)) {
+      throw fault2("INVALID_MEDIA", "\u76EE\u6807\u673A\u5668\u4EBA\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+    }
+    const policy = this.allowedGroups.get(scopeKeyOf(botId, groupOpenid));
+    const group = this.ensureGroupRecord(botId, groupOpenid, policy?.label || "");
+    group.token = (0, import_node_crypto3.randomBytes)(24).toString("base64url");
+    group.rotatedAt = this.now();
+    const used = new Set(this.index.files.map((f) => f.pickupCode));
+    let rotatedFiles = 0;
+    for (const f of this.index.files) {
+      if (f.botId === botId && f.groupOpenid === groupOpenid) {
+        const nextCode = this._generatePickupCode(used);
+        used.add(nextCode);
+        f.pickupCode = nextCode;
+        rotatedFiles++;
+      }
+    }
+    this.saveIndex();
+    const running = this.state === "running" && (policy ? policy.allowed === true : true);
+    return {
+      ok: true,
+      bot_id: botId,
+      group_openid: groupOpenid,
+      group_portal_url: running ? this.portalUrlFor(group.token) : "",
+      rotated_at: group.rotatedAt,
+      rotated_files: rotatedFiles
+    };
+  }
+  statusSnapshot(scopeFilter = null) {
+    this.ensureLoaded();
+    this.pruneExpired({ ignoreSaveError: true });
+    const now = this.now();
+    const net = this.baseUrlInfo();
+    const counts = /* @__PURE__ */ new Map();
+    let totalFiles = 0, totalBytes = 0;
+    for (const f of this.index.files) {
+      if (f.expiresAt <= now) continue;
+      const key = scopeKeyOf(f.botId, f.groupOpenid);
+      if (scopeFilter && !scopeFilter(f.botId, f.groupOpenid)) continue;
+      totalFiles++;
+      totalBytes += f.bytes;
+      const entry = counts.get(key) || { fileCount: 0, totalBytes: 0 };
+      entry.fileCount++;
+      entry.totalBytes += f.bytes;
+      counts.set(key, entry);
+    }
+    const groups = {};
+    for (const [key, policy] of this.allowedGroups.entries()) {
+      if (scopeFilter && !scopeFilter(policy.botId, policy.groupOpenid)) continue;
+      const rec = this.index.groups[key];
+      const stats = counts.get(key) || { fileCount: 0, totalBytes: 0 };
+      const portalUrl = this.state === "running" && policy.allowed && rec ? this.portalUrlFor(rec.token) : "";
+      groups[key] = {
+        botId: policy.botId,
+        groupOpenid: policy.groupOpenid,
+        label: policy.label || rec?.label || "",
+        allowed: policy.allowed === true,
+        portalUrl,
+        fileCount: stats.fileCount,
+        totalBytes: stats.totalBytes
+      };
+    }
+    return {
+      enabled: this.config.enabled,
+      running: this.state === "running",
+      state: this.state,
+      code: this.errorCode,
+      port: this.listeningPort ?? this.config.port,
+      configuredPort: this.config.port,
+      publicHost: this.config.publicHost,
+      detectedIp: net.preferredIp,
+      lanIpUnavailable: net.lanIpUnavailable,
+      detectedIps: net.candidates,
+      baseUrl: this.state === "running" ? net.baseUrl : "",
+      displayHost: this.state === "running" ? net.displayHost : "",
+      retentionDays: this.config.retentionDays,
+      totalFiles,
+      totalBytes,
+      groups
+    };
+  }
+};
+
 // src/qq-fleet.mjs
 var QQBotFleet = class {
-  constructor(makeBot, notify, loadImages, storage) {
+  constructor(makeBot, notify, loadImages, storage, lanOptions) {
+    this.notify = notify;
+    this.storage = storage;
     this.inFlightHandoffRefs = new HandoffInFlight();
+    this.lanServer = new LanFileServer(lanOptions);
     this.bridges = new Map(BOT_IDS.map((id) => [id, new QQClientBridge(makeBot, (method, params) => notify(method, { ...params, botId: id }), loadImages, storage, this.inFlightHandoffRefs)]));
+  }
+  storageCall() {
+    if (this.storage !== void 0) return typeof this.storage === "function" ? this.storage() : this.storage;
+    return hostStorage();
+  }
+  async publishLanFiles(params = {}) {
+    const handoffs = Array.isArray(params?.cindy_handoff_files) ? params.cindy_handoff_files : [];
+    const refs = handoffs.map((file) => file?.ref).filter((ref) => typeof ref === "string" && HANDOFF_REF_RE.test(ref));
+    for (const ref of refs) this.inFlightHandoffRefs.add(ref);
+    const storage = this.storageCall();
+    try {
+      if (!storage) throw fault2("STORAGE_UNSUPPORTED", "\u5F53\u524D Cindy \u5BBF\u4E3B\u4E0D\u652F\u6301\u5B58\u50A8\u8BFB\u53D6\uFF0C\u672A\u80FD\u53D1\u5E03\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\u3002");
+      const catalog = outboundCatalog({ attachments: params.attachments, cindy_handoff_files: handoffs });
+      if (!catalog.count) throw fault2("INVALID_MEDIA", "\u6CA1\u6709\u53EF\u53D1\u5E03\u7684\u6587\u4EF6\u3002");
+      const requestId = typeof params.requestId === "string" && params.requestId.length <= 160 ? params.requestId : "";
+      return await this.lanServer.publishFromCatalog({
+        botId: params.botId,
+        groupOpenid: params.groupId,
+        groupLabel: typeof params.groupLabel === "string" ? params.groupLabel : "",
+        catalog,
+        call: storage,
+        notify: (event) => this.notify?.("qq/progress", { requestId, ...event }),
+        note: params.note,
+        retentionDays: params.retentionDays,
+        requestId,
+        uploadedBy: params.uploadedBy
+      });
+    } finally {
+      await deleteHandoffCopies(storage, refs);
+      for (const ref of refs) this.inFlightHandoffRefs.delete(ref);
+    }
   }
   async request(method, params = {}, secrets = {}) {
     if (method === "qq/sweep-handoff") return this.sweepHandoff(params);
+    if (method === "lan/configure") return this.lanServer.configure(params);
+    if (method === "lan/status") return this.lanServer.statusSnapshot();
+    if (method === "lan/publish") return this.publishLanFiles(params);
+    if (method === "lan/list") return this.lanServer.listGroupFiles(params);
+    if (method === "lan/delete") return this.lanServer.deleteFile(params);
+    if (method === "lan/clear-group") return this.lanServer.clearGroupFiles(params);
+    if (method === "lan/rotate-token") return this.lanServer.rotateGroupToken(params);
     const connectId = BOT_IDS.find((id2) => connectMethod(id2) === method);
     const id = connectId || params.botId || "bot1", b = this.bridges.get(id);
     if (!b || connectId && params.botId && params.botId !== connectId) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
@@ -8252,11 +9612,17 @@ var QQBotFleet = class {
   }
   async sweepHandoff(params = {}) {
     for (const bridge3 of this.bridges.values()) bridge3.pruneInbound();
+    try {
+      this.lanServer.sweep();
+    } catch {
+    }
     const bridge2 = this.bridges.get("bot1");
     return bridge2 ? bridge2.sweepHandoff(params) : { swept: 0 };
   }
   disconnect() {
     for (const b of this.bridges.values()) b.disconnect();
+    void this.lanServer.close().catch(() => {
+    });
   }
 };
 
@@ -8282,7 +9648,7 @@ import_node_readline.default.createInterface({ input: process.stdin }).on("line"
       output({ jsonrpc: "2.0", id: request2.id, error: { code: -32601, message: "Method not found" } });
       return;
     }
-    const code = ["QQ_SECRET_REQUIRED", "QQ_NOT_CONNECTED", "PERMISSION_DENIED", "INVALID_REPLY", "REPLY_CONFLICT", "QQ_SEND_UNCERTAIN", "BOT_CONFIG_INVALID", "BOT_APP_DUPLICATE", "INVALID_GROUP_MESSAGE", "GROUP_MESSAGE_CONFLICT", "FINAL_STATE_REQUIRED", "FINAL_CONFLICT", "FINAL_INBOX_FULL", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED", "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE", "MEDIA_TOO_LARGE", "INVALID_MEDIA", "QQ_UPLOAD_FAILED", "QQ_UPLOAD_DAILY_LIMIT"].includes(error.code) || /^(IMAGE_[A-Z_]+|QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(error.code || "") ? error.code : "QQ_REQUEST_FAILED";
+    const code = ["QQ_SECRET_REQUIRED", "QQ_NOT_CONNECTED", "PERMISSION_DENIED", "INVALID_REPLY", "REPLY_CONFLICT", "QQ_SEND_UNCERTAIN", "BOT_CONFIG_INVALID", "BOT_APP_DUPLICATE", "INVALID_GROUP_MESSAGE", "GROUP_MESSAGE_CONFLICT", "FINAL_STATE_REQUIRED", "FINAL_CONFLICT", "FINAL_INBOX_FULL", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED", "LAN_DOWNLOAD_DISABLED", "GROUP_LAN_DOWNLOAD_DISABLED", "LAN_SERVER_UNAVAILABLE", "LAN_PORT_IN_USE", "LAN_PORT_FORBIDDEN", "LAN_FILE_NOT_FOUND", "LAN_STORAGE_ERROR", "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE", "MEDIA_TOO_LARGE", "INVALID_MEDIA", "QQ_UPLOAD_FAILED", "QQ_UPLOAD_DAILY_LIMIT"].includes(error.code) || /^(IMAGE_[A-Z_]+|QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(error.code || "") ? error.code : "QQ_REQUEST_FAILED";
     output({ jsonrpc: "2.0", id: request2.id, error: { code: -32e3, message: code } });
   }
 });

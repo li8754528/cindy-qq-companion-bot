@@ -25,7 +25,7 @@ export function sanitizeFileName(value) {
     .replace(/[\u0000-\u001f\u007f/\\]/g, "")
     .trim()
     .slice(0, MAX_FILE_NAME_LENGTH);
-  return cleaned || "file";
+  return !cleaned || cleaned === "." || cleaned === ".." ? "file" : cleaned;
 }
 
 /**
@@ -99,6 +99,11 @@ export function outboundPolicy(group) {
   return { allowImages: group?.allowSendImages === true, allowFiles: group?.allowSendFiles === true };
 }
 
+/** Per-group LAN file download defaults to enabled unless explicitly turned off. */
+export function lanDownloadAllowed(group) {
+  return group?.allowLanDownload !== false;
+}
+
 /** Private chat (admin) media switches default to open unless explicitly turned off. */
 export function privateOutboundPolicy(privateChat) {
   return { allowImages: privateChat?.allowSendImages !== false, allowFiles: privateChat?.allowSendFiles !== false };
@@ -107,6 +112,9 @@ export function privateOutboundPolicy(privateChat) {
 const MEDIA_CODES = new Set([
   "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED",
   "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED",
+  "LAN_DOWNLOAD_DISABLED", "GROUP_LAN_DOWNLOAD_DISABLED",
+  "LAN_SERVER_UNAVAILABLE", "LAN_PORT_IN_USE", "LAN_PORT_FORBIDDEN",
+  "LAN_FILE_NOT_FOUND", "LAN_STORAGE_ERROR",
   "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE",
   "MEDIA_TOO_LARGE", "INVALID_MEDIA", "QQ_UPLOAD_FAILED", "QQ_UPLOAD_DAILY_LIMIT",
   "PERMISSION_DENIED", "QQ_NOT_CONNECTED",
@@ -123,9 +131,16 @@ export function mediaErrorCode(value) {
 export function mediaErrorMessage(code) {
   switch (code) {
     case "GROUP_IMAGE_SEND_DISABLED": return "目标群未开启图片发送，请在插件设置中为该群勾选「允许发送图片」。";
-    case "GROUP_FILE_SEND_DISABLED": return "目标群未开启文件/文档发送，请在插件设置中为该群勾选「允许发送文件/文档」。";
+    case "GROUP_FILE_SEND_DISABLED": return "目标群未开启直接发送文件/文档到群；如需让玩家自行下载，请改用 publish_lan_file 发布到本群内网下载区，或在插件设置中为该群勾选「允许发送文件/文档」。";
     case "C2C_IMAGE_SEND_DISABLED": return "私聊未开启图片发送，请在插件设置中为私聊勾选「允许私聊发送图片」。";
     case "C2C_FILE_SEND_DISABLED": return "私聊未开启文件/文档发送，请在插件设置中为私聊勾选「允许私聊发送文件/文档」。";
+    case "LAN_DOWNLOAD_DISABLED": return "内网文件下载服务已关闭，请在插件设置中启用「内网文件下载服务」。";
+    case "GROUP_LAN_DOWNLOAD_DISABLED": return "目标群已关闭内网文件下载，请在插件设置中为该群勾选「允许内网文件下载（本群隔离）」。";
+    case "LAN_SERVER_UNAVAILABLE": return "内网文件下载服务暂不可用，请检查插件设置中的服务状态。";
+    case "LAN_PORT_IN_USE": return "内网文件下载端口已被占用，请在插件设置中更换端口。";
+    case "LAN_PORT_FORBIDDEN": return "无权监听该内网端口，请在插件设置中更换为 1024–65535 之间的端口。";
+    case "LAN_FILE_NOT_FOUND": return "未找到该内网下载文件，可能已过期、已删除或不属于目标群。";
+    case "LAN_STORAGE_ERROR": return "内网下载文件写入或读取失败，请检查本机磁盘空间与权限。";
     case "STORAGE_UNSUPPORTED": return "当前 Cindy 宿主不支持存储读取，图片或文件未发送。";
     case "MEDIA_UNAVAILABLE": return "交接的图片或文件已不可读取，请重新发送。";
     case "HANDOFF_UNAVAILABLE": return "交接的文件已过期或已清理，请重新发送。";
