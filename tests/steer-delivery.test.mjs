@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {runtime,configuration,route} from './runtime-fixture.mjs';
-import {routeMatchesTask,sanitizeErrorDetail} from '../src/host-task.mjs';
+import {routeMatchesTask} from '../src/host-task.mjs';
+import {sanitizeErrorDetail} from '../src/controller.mjs';
+import {StateStore} from '../src/state-store.mjs';
 
 const jobs=async h=>(await h.tool('get_status',{session_context:{session_id:'owner'}})).result.bots[0].jobs;
 
@@ -124,17 +126,20 @@ test('self-check recovers an uncertain task-target followup from exact accepted 
   h.failures.targetTaskSend=req=>{
     key=req.requestKey;
     // Receipt is not yet visible during the inline check, then appears as accepted before self-check.
-    throw Object.assign(new Error('lost'),{code:'DELIVERY_UNCERTAIN'});
+    throw Object.assign(new Error('HTTP 504 Gateway Timeout'),{code:'DELIVERY_UNCERTAIN',beforeSend:true});
   };
   await h.receive('recover-second','后续丢回执');
   const before=(await jobs(h)).find(j=>j.id===key);
   assert.equal(before.state,'uncertain');
+  assert.equal(before.errorDetail,'HTTP 504 Gateway Timeout');
+  assert.equal(h.results.some(x=>x.type==='notify'&&x.tone==='error'),false);
   h.failures.targetTaskSend=null;
   h.receipts.set(key,{accepted:true,taskId:first.taskId,delivery:'steer',target:{kind:'task',id:first.taskId},status:'accepted'});
   await h.ui('self-check');
   const recovered=(await jobs(h)).find(j=>j.id===key);
   assert.equal(recovered.state,'waiting');
   assert.equal(recovered.code,'HOST_RECEIPT_RECOVERED');
+  assert.equal(recovered.errorDetail,undefined);
   assert.equal(recovered.finalEligible,true);
   assert.equal(h.calls.filter(c=>c.kind==='target-task').length,1);
   assert.equal((await h.reply(recovered,'自检恢复回答')).ok,true);
@@ -148,6 +153,7 @@ test('routeMatchesTask handles resolvedConfig normalization, modelGroup, and rem
   assert.equal(routeMatchesTask({resolvedConfig:{...base,fastMode:true}},base),false);
   assert.equal(routeMatchesTask({resolvedConfig:{...base,agentDeviceId:'dev-2'}},base),false);
   assert.equal(routeMatchesTask({resolvedConfig:base},{...base,modelGroup:'smart-group'}),false);
+  assert.equal(routeMatchesTask({resolvedConfig:{...base,modelGroup:'smart-group'}},base),false);
   assert.equal(routeMatchesTask({taskId:'t1'},base),false);
   assert.equal(sanitizeErrorDetail('  API error:\n502\tupstream unreachable  '), 'API error: 502 upstream unreachable');
 });
@@ -220,9 +226,86 @@ test('before-send project resolve failure preserves real error code and notifies
   const failed=status.bots[0].jobs.find(j=>j.state==='failed');
   assert.ok(failed);
   assert.equal(failed.code,'TARGET_UNAVAILABLE');
-  assert.equal(failed.errorDetail,'fixture');
+  assert.equal(failed.errorDetail,undefined); // Arbitrary host text is not a diagnostic.
   const notices=h.results.filter(x=>x.type==='notify');
   assert.equal(notices.length,1);
   assert.equal(notices[0].tone,'error');
   assert.match(notices[0].text,/TARGET_UNAVAILABLE/);
+});
+
+test('rejected setModel IPC marks failure before submission, notifies once and preserves the conversation',async()=>{
+  const tasks=new Map();
+  let attempts=0;
+  const h=await runtime({tasks,taskEnvelope:req=>{
+    if(req.kind==='setModel'){
+      attempts++;
+      throw Object.freeze(new Error('IPC closed'));
+    }
+    return tasks.has(req.taskId)?{ok:true,data:tasks.get(req.taskId)}:{ok:false,error:{code:'TASK_NOT_FOUND'}};
+  }});
+  const first=await h.receive('ipc-1');
+  const task=tasks.get(first.taskId);
+  task.resolvedConfig={...route,model:'other'};
+  await h.receive('ipc-2');
+  const failed=(await jobs(h)).find(j=>j.id!==first.id);
+  assert.equal(attempts,1);
+  assert.equal(failed.state,'failed');
+  assert.equal(failed.code,'MODEL_SYNC_FAILED');
+  assert.equal(h.calls.filter(c=>['target-task','task'].includes(c.kind)).length,0);
+  assert.deepEqual(h.results.filter(x=>x.type==='notify').map(x=>x.tone),['error']);
+  task.resolvedConfig=route;
+  const next=await h.receive('ipc-3');
+  assert.equal(next.taskId,first.taskId);
+  assert.equal(next.state,'waiting');
+});
+
+test('host error echoes never reach storage, status, UI, console or notices',async()=>{
+  const h=await runtime();
+  const first=await h.receive('echo-1');
+  h.tasks.get(first.taskId).resolvedConfig={...route,model:'other'};
+  const question='SYNTHETIC_QUESTION';
+  h.failures.setModel=()=>{throw Object.assign(new Error(
+    'API error: 502 upstream unreachable\nAuthorization: Bearer SYNTHETIC_KEY\n'+question
+  ),{code:'UPSTREAM_FAILURE'});};
+  await h.receive('echo-2',question);
+  const failed=(await jobs(h)).find(j=>j.state==='failed');
+  assert.equal(failed.code,'UPSTREAM_FAILURE');
+  assert.equal(failed.errorDetail,'API error: 502 upstream unreachable');
+  assert.equal(h.results.filter(x=>x.type==='notify').length,1);
+  assert.ok(h.consoleErrors.length);
+  assert.doesNotMatch(JSON.stringify([[...h.disk.values()],h.results,h.consoleErrors]),/SYNTHETIC_KEY|SYNTHETIC_QUESTION/);
+  h.failures.setModel=()=>{throw Object.assign(new Error(question),{code:'bad code: SYNTHETIC_KEY'});};
+  await h.receive('echo-3',question);
+  assert.ok((await jobs(h)).some(j=>j.state==='failed'&&j.code==='DELIVERY_FAILED'&&!j.errorDetail));
+  assert.doesNotMatch(JSON.stringify([[...h.disk.values()],h.results,h.consoleErrors]),/SYNTHETIC_KEY|SYNTHETIC_QUESTION/);
+});
+
+test('a restart scrubs previously saved raw diagnostics from both state copies before exposing them',async()=>{
+  const disk=new Map();
+  const io={read:async p=>disk.get(p)??null,write:async(p,text)=>disk.set(p,text)};
+  const store=new StateStore(io,'member-state-bot1');
+  const job={id:'request',chatType:'group',appId:'12345',groupId:'group',senderId:'sender',messageId:'message',
+    createdAt:Date.now(),state:'failed',finalEligible:false,code:'MODEL_SYNC_FAILED',
+    errorDetail:'HTTP 503 Service Unavailable Authorization: Bearer SYNTHETIC_KEY'};
+  await store.write({schema:6,jobs:[job],groups:[],histories:[]});
+  const h=await runtime({disk});
+  assert.equal(h.first.result.bootError,null);
+  assert.equal((await jobs(h))[0].errorDetail,'HTTP 503 Service Unavailable');
+  assert.doesNotMatch(JSON.stringify([[...disk.values()],h.results]),/SYNTHETIC_KEY/);
+});
+
+test('an in-flight notification rejection does not strand the next failure notice',async()=>{
+  let rejectFirst;
+  const firstNotice=new Promise((_,reject)=>{rejectFirst=reject;});
+  let calls=0;
+  const h=await runtime({onNotify:()=>++calls===1?firstNotice:{ok:true}});
+  h.failures.resolve='TARGET_UNAVAILABLE';
+  await h.receive('notice-1');
+  h.failures.resolve='PROJECT_NOT_FOUND';
+  await h.receive('notice-2');
+  assert.equal(calls,1);
+  rejectFirst(new Error('IPC closed'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,2);
+  assert.match(h.results.filter(x=>x.type==='notify').at(-1).text,/PROJECT_NOT_FOUND/);
 });

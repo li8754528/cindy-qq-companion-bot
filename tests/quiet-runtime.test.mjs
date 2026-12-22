@@ -42,6 +42,21 @@ test('a task the owner has shown in the task list is not silently hidden or reus
   assert.equal(h.tasks.get(next.taskId).hidden,true);
 });
 
+test('quiet task read failure after creation is still before sending the question',async()=>{
+  const h=await runtime({config:quietConfig(),taskEnvelope:req=>({
+    ok:false,error:{code:req.taskId==='owner'?'TASK_NOT_FOUND':'TASK_READ_FAILURE',message:'untrusted details'}
+  })});
+  await h.receive('read-failed');
+  const {result}=await h.tool('get_status',{session_context:{session_id:'owner'}});
+  const job=result.bots[0].jobs[0];
+  assert.equal(job.state,'failed');
+  assert.equal(job.code,'TASK_READ_FAILURE');
+  assert.equal(job.errorDetail,undefined);
+  assert.equal(h.calls.filter(c=>c.kind==='create').length,1);
+  assert.equal(h.calls.filter(c=>['task','project','target-task'].includes(c.kind)).length,0);
+  assert.deepEqual(h.results.filter(x=>x.type==='notify').map(x=>x.tone),['error']);
+});
+
 test('unsupported host does not fall back to a visible task',async()=>{
   const h=await runtime({config:quietConfig(),capabilities:{hiddenTasks:false}});
   await h.receive('unsupported');

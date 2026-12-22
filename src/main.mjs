@@ -1,11 +1,11 @@
-import { fault } from "./controller.mjs";
+import { fault, sanitizeErrorDetail } from "./controller.mjs";
 import { lanDownloadAllowed, mediaErrorCode, mediaErrorMessage, outboundCatalog } from "./attachments.mjs";
 import { BridgeFleet } from "./fleet.mjs";
 import { BOT_IDS, fleetConfig, lanDownloadFrom, privateAdmin, secretKey } from "./config.mjs";
 import { collectImages } from "./image-transfer.mjs";
 import { ProactiveSender, sendErrorMessage } from "./proactive.mjs";
 import { StateStore } from './state-store.mjs';
-import { getHostTask, routeMatchesTask, sanitizeErrorDetail, setHostTaskModel } from './host-task.mjs';
+import { getHostTask, routeMatchesTask, setHostTaskModel } from './host-task.mjs';
 import { UsageLedger, sanitizeDisplayName } from './usage-ledger.mjs';
 const channel = new BroadcastChannel("qq-companion-bot-ui");
 async function readState(path) {
@@ -25,7 +25,6 @@ const defaultSupport = async () => {
   const caps = await cindy.tasks?.capabilities?.();
   if (!['get','send'].every(op=>caps?.operations?.includes(op)&&typeof cindy.tasks?.[op]==='function') || !['list','resolve','send','get'].every(op=>typeof cindy.targets?.[op]==='function')) throw fault('HOST_UNSUPPORTED','当前 Cindy 缺少项目投递或独立任务续聊能力。');
 };
-const beforeSendFault = (code, message) => Object.assign(fault(code, message), {beforeSend:true});
 const quietSubmittingTasks = new Set();
 let ownerNoticeTimer, ownerNoticeInFlight=false, pendingOwnerNotice=null;
 function sanitizeNotifyText(text) {
@@ -52,7 +51,7 @@ async function sendOwnerNotice(tone, rawText) {
       queuePendingNotice(tone, text);
     }
   } catch {
-    return;
+    // A failed notification must not strand a notice queued during this call.
   } finally {
     ownerNoticeInFlight = false;
   }
@@ -75,7 +74,7 @@ function notifyBeforeSendFailure(info) {
     ? '私聊'
     : ('群 ' + (info?.groupLabel || (typeof info?.groupId === 'string' ? info.groupId.slice(0, 8) : '未知')));
   const code = info?.code || 'DELIVERY_FAILED';
-  const detail = sanitizeErrorDetail(info?.detail, 120);
+  const detail = sanitizeErrorDetail(info?.detail);
   const text = `QQ 消息投递前失败（${botName} · ${target}）：${code}${detail ? ' — ' + detail : ''}`;
   return sendOwnerNotice('error', text);
 }
@@ -89,41 +88,54 @@ async function quietProject(projectId) {
   if (caps?.hiddenTasks !== true || caps?.imProjects !== true || caps?.imProjectOverrides !== true ||
       !['create','get','send'].every(op=>caps.operations?.includes(op) && typeof cindy.tasks?.[op] === 'function') ||
       typeof cindy.tasks.imProjects !== 'function')
-    throw beforeSendFault('QUIET_UNAVAILABLE','当前 Cindy 不支持静默后台任务，请更新宿主或关闭静默运行。');
+    throw fault('QUIET_UNAVAILABLE','当前 Cindy 不支持静默后台任务，请更新宿主或关闭静默运行。');
   const normalize = path => /^[a-z]:[\\/]|^\\\\/i.test(path) ? path.replaceAll('\\','/').replace(/\/+$/,'').toLowerCase() : path.replace(/\/+$/,'');
   const projects = await cindy.tasks.imProjects({});
   const project = projects?.projects?.find(p=>typeof p.directory==='string' && normalize(p.directory)===normalize(projectId));
-  if (!project?.id) throw beforeSendFault('QUIET_PROJECT_UNAVAILABLE','项目不在 Cindy 的 IM 项目列表中，请先登记项目。');
+  if (!project?.id) throw fault('QUIET_PROJECT_UNAVAILABLE','项目不在 Cindy 的 IM 项目列表中，请先登记项目。');
   return project.id;
 }
-// Omit creation permission so the Host applies the owner's task preference.
 async function sendQuestion(params, assertCurrent) {
+  // Creating/configuring a task cannot submit the question. Once either send
+  // starts, a lost response must keep the original request eligible for lookup.
+  let submitted=false;
+  const submit=(api,request)=>{
+    submitted=true;
+    return api.send(request);
+  };
+  try {
+    return await dispatchQuestion(params,assertCurrent,submit);
+  } catch(error) {
+    throw Object.assign(fault(error?.code,error?.message),{beforeSend:!submitted});
+  }
+}
+async function dispatchQuestion(params, assertCurrent, submit) {
   assertCurrent();await defaultSupport();assertCurrent();
   let task;
   if(params.taskId)try {
     task=await getHostTask(params.taskId);assertCurrent();
     if(task.status!=='active'||(params.quiet && task.hidden!==true))task=null;
-  } catch(error) {if(error.code==='TASK_NOT_FOUND')task=null;else {error.beforeSend=true;throw error;}}
+  } catch(error) {if(error?.code==='TASK_NOT_FOUND')task=null;else throw error;}
   if(task) {
     if(!routeMatchesTask(task, params.route)) {
       const caps=await cindy.tasks.capabilities();
-      if(!caps.operations?.includes('setModel')||typeof cindy.tasks.setModel!=='function')throw beforeSendFault('HOST_UNSUPPORTED','宿主缺少群模型同步能力。');
+      if(!caps.operations?.includes('setModel')||typeof cindy.tasks.setModel!=='function')throw fault('HOST_UNSUPPORTED','宿主缺少群模型同步能力。');
       const selected=await setHostTaskModel({taskId:task.taskId,expectedRevision:task.revision,route:params.route});
       task=selected?.task;
       assertCurrent();
     }
-    if(!task||task.taskId!==params.taskId)throw beforeSendFault('TASK_SOURCE_CONFLICT','任务回执不匹配。');
-    if(params.quiet && task.hidden!==true)throw beforeSendFault('TARGET_NOT_HIDDEN','任务已显示到列表，请重新发送群消息。');
+    if(!task||task.taskId!==params.taskId)throw fault('TASK_SOURCE_CONFLICT','任务回执不匹配。');
+    if(params.quiet && task.hidden!==true)throw fault('TARGET_NOT_HIDDEN','任务已显示到列表，请重新发送群消息。');
     if(params.chatType==='group')void usageLedger.bindSession(task.taskId,{botId:params.botId,groupId:params.groupId,senderId:params.senderId},true);
     const sendTaskQueue=async targetTask=>{
       if(params.quiet)quietSubmittingTasks.add(targetTask.taskId);
-      let run;try {run=await cindy.tasks.send({taskId:targetTask.taskId,expectedRevision:targetTask.revision,requestKey:params.requestKey,text:params.text,...(params.attachments?{attachments:params.attachments}:{})});}finally{if(params.quiet)quietSubmittingTasks.delete(targetTask.taskId);}
+      let run;try {run=await submit(cindy.tasks,{taskId:targetTask.taskId,expectedRevision:targetTask.revision,requestKey:params.requestKey,text:params.text,...(params.attachments?{attachments:params.attachments}:{})});}finally{if(params.quiet)quietSubmittingTasks.delete(targetTask.taskId);}
       if(!run?.runId)throw fault('DELIVERY_UNCERTAIN','任务受理结果不确定，未重发。');
       return {accepted:true,taskId:targetTask.taskId,runId:run.runId};
     };
     if(params.quiet || task.hidden===true) return sendTaskQueue(task);
     try {
-      const receipt=await cindy.targets.send({target:{kind:'task',id:task.taskId},requestKey:params.requestKey,text:params.text,delivery:'steer',...(params.attachments?{attachments:params.attachments}:{})});
+      const receipt=await submit(cindy.targets,{target:{kind:'task',id:task.taskId},requestKey:params.requestKey,text:params.text,delivery:'steer',...(params.attachments?{attachments:params.attachments}:{})});
       if(receipt?.accepted!==true||receipt.taskId!==task.taskId)throw fault('DELIVERY_UNCERTAIN','任务受理结果不确定，未重发。');
       return {accepted:true,taskId:task.taskId};
     } catch(error) {
@@ -144,21 +156,19 @@ async function sendQuestion(params, assertCurrent) {
   if(params.quiet) {
     const imProject=await quietProject(params.projectId);assertCurrent();
     const imOverride={route:params.route,...(params.quietPermission&&params.quietPermission!=='follow'?{permissionMode:params.quietPermission,...(params.quietGrant?{permissionGrant:params.quietGrant}:{})}:{})};
-    let created;
-    try {created=await cindy.tasks.create({requestKey:params.requestKey+'-task',title:'QQ 成员连续会话',hidden:true,imProject,imOverride});}
-    catch(error) {error.beforeSend=true;throw error;}
+    const created=await cindy.tasks.create({requestKey:params.requestKey+'-task',title:'QQ 成员连续会话',hidden:true,imProject,imOverride});
     assertCurrent();
-    if(!created?.taskId||created.hidden!==true||!Number.isInteger(created.revision))throw beforeSendFault('TARGET_NOT_HIDDEN','未取得后台任务，群消息尚未投递。');
+    if(!created?.taskId||created.hidden!==true||!Number.isInteger(created.revision))throw fault('TARGET_NOT_HIDDEN','未取得后台任务，群消息尚未投递。');
     await recordSource(created.taskId);assertCurrent();
     if(params.chatType==='group')void usageLedger.bindSession(created.taskId,{botId:params.botId,groupId:params.groupId,senderId:params.senderId},true);
     const current=await getHostTask(created.taskId);assertCurrent();
-    if(current.hidden!==true||current.status!=='active'||current.revision!==created.revision)throw beforeSendFault('TARGET_NOT_HIDDEN','后台任务已改变，群消息尚未投递。');
+    if(current.hidden!==true||current.status!=='active'||current.revision!==created.revision)throw fault('TARGET_NOT_HIDDEN','后台任务已改变，群消息尚未投递。');
     quietSubmittingTasks.add(created.taskId);
-    let run;try {run=await cindy.tasks.send({taskId:created.taskId,expectedRevision:created.revision,requestKey:params.requestKey,text:params.text,...(params.attachments?{attachments:params.attachments}:{})});}finally{quietSubmittingTasks.delete(created.taskId);}
+    let run;try {run=await submit(cindy.tasks,{taskId:created.taskId,expectedRevision:created.revision,requestKey:params.requestKey,text:params.text,...(params.attachments?{attachments:params.attachments}:{})});}finally{quietSubmittingTasks.delete(created.taskId);}
     if(!run?.runId||run.taskId!==created.taskId)throw fault('DELIVERY_UNCERTAIN','后台任务受理结果不确定，未重发。');
     return {accepted:true,taskId:created.taskId,runId:run.runId};
   }
-  const receipt=await cindy.targets.send({target:{kind:'project',id:params.projectId},requestKey:params.requestKey,text:params.text,title:'QQ 成员连续会话',route:params.route,delivery:'queue',...(params.attachments?{attachments:params.attachments}:{})});
+  const receipt=await submit(cindy.targets,{target:{kind:'project',id:params.projectId},requestKey:params.requestKey,text:params.text,title:'QQ 成员连续会话',route:params.route,delivery:'queue',...(params.attachments?{attachments:params.attachments}:{})});
   if(!receipt?.accepted||!receipt.taskId)throw fault('DELIVERY_UNCERTAIN','项目投递结果不确定，未重发。');
   await recordSource(receipt.taskId);assertCurrent();
   if(params.chatType==='group')void usageLedger.bindSession(receipt.taskId,{botId:params.botId,groupId:params.groupId,senderId:params.senderId},true);
@@ -698,7 +708,7 @@ async function selfCheck() {
         const matchesProject=receipt.target?.kind==='project'&&receipt.target.id===j.projectId;
         const matchesTask=receipt.target?.kind==='task'&&typeof knownTaskId==='string'&&receipt.target.id===knownTaskId&&receipt.taskId===knownTaskId;
         if(receipt.found===true&&receipt.status==='accepted'&&(matchesProject||matchesTask)&&typeof receipt.taskId==='string'&&receipt.taskId&&receipt.taskId.length<=160){
-          await recordSource(receipt.taskId);j.taskId=receipt.taskId;j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;j.nativeSubmissionUnknown=false;j.code='HOST_RECEIPT_RECOVERED';
+          await recordSource(receipt.taskId);j.taskId=receipt.taskId;j.state='waiting';j.finalEligible=true;j.slotReleased=true;j.blockMember=false;j.nativeSubmissionUnknown=false;j.code='HOST_RECEIPT_RECOVERED';delete j.errorDetail;
           if(j.chatType!=='c2c'&&j.groupId&&j.senderId)void usageLedger.bindSession(receipt.taskId,{botId:b.host.botId||'bot1',groupId:j.groupId,senderId:j.senderId},true);
           if(h)h.taskId=receipt.taskId;await b.save();
         }

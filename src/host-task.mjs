@@ -1,12 +1,5 @@
 import { fault } from './controller.mjs';
 
-export function sanitizeErrorDetail(value, maxLen = 240) {
-  if (typeof value !== 'string') return '';
-  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!cleaned) return '';
-  return cleaned.length > maxLen ? cleaned.slice(0, maxLen - 1) + '…' : cleaned;
-}
-
 export function routeMatchesTask(task, desiredRoute) {
   if (!task || !desiredRoute || typeof desiredRoute !== 'object') return false;
   // Smart route (modelGroup) bindings are not exposed on task.resolvedConfig;
@@ -15,7 +8,7 @@ export function routeMatchesTask(task, desiredRoute) {
   const current = task.resolvedConfig && typeof task.resolvedConfig === 'object'
     ? task.resolvedConfig
     : (task.route && typeof task.route === 'object' ? task.route : null);
-  if (!current) return false;
+  if (!current || current.modelGroup) return false;
   const normKind = k => (k === 'claude-code' ? 'cc' : k);
   const normEffort = v => (typeof v === 'string' ? v : '');
   const normFast = v => (v === 'ultrafast' ? 'ultrafast' : v === true);
@@ -39,12 +32,14 @@ export async function getHostTask(taskId) {
 }
 
 export async function setHostTaskModel({ taskId, expectedRevision, route }) {
-  const result = await cindy.send({ type: 'tasks-request', kind: 'setModel', taskId, expectedRevision, route });
+  let result;
+  try {
+    result = await cindy.send({ type: 'tasks-request', kind: 'setModel', taskId, expectedRevision, route });
+  } catch (error) {
+    throw fault(error?.code || 'MODEL_SYNC_FAILED', error?.message);
+  }
   if (result?.ok === true) return result.data;
   const code = result?.ok === false && typeof result.error?.code === 'string' && result.error.code.trim()
     ? result.error.code.trim() : 'MODEL_SYNC_FAILED';
-  throw Object.assign(
-    fault(code, result?.error?.message || '群模型同步失败，消息尚未投递。'),
-    { beforeSend: true },
-  );
+  throw fault(code, result?.error?.message || '群模型同步失败，消息尚未投递。');
 }

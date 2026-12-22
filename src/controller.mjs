@@ -1,7 +1,6 @@
 import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom,privateChatFrom,privateAdmin} from './config.mjs';
 import {lanDownloadAllowed,mediaErrorMessage,outboundCatalog,outboundPolicy,privateOutboundPolicy,preparedItems} from './attachments.mjs';
 import {bumpMap,MAX_RECENT_EVENTS,mergeGatewaySnapshots,sanitizeEventType,sanitizeReason} from './gateway-diagnostics.mjs';
-import {sanitizeErrorDetail} from './host-task.mjs';
 export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.16.2',TALK_IDLE_MS=2*60*60*1000;
 const PERIOD_ALIASES={day:'day',today:'day','日':'day','今日':'day',month:'month','月':'month','本月':'month',total:'total',all:'total','累计':'total','总':'total','总计':'total'};
 export function parseGroupLocalCommand(commandText){
@@ -52,6 +51,19 @@ function validateCurrentState(d){
   for(const h of d.histories)if(!identifier(h.id)||typeof h.key!=='string'||h.key.length>16000||!Number.isSafeInteger(h.updatedAt)||h.updatedAt<0||h.taskId!==undefined&&!identifier(h.taskId)||h.chatType!==undefined&&!['group','c2c'].includes(h.chatType)||h.chatType==='c2c'&&!identifier(h.senderId)||h.chatType!=='c2c'&&h.groupId!==undefined&&!identifier(h.groupId))throw fault('STATE_INVALID','成员会话映射损坏。');
 }
 export function fault(code,message) {return Object.assign(new Error(message),{code});}
+// Host messages may echo headers, request bodies or private paths. Keep only a
+// recognized status and reason, never the free-form remainder of a response.
+export function sanitizeErrorDetail(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.slice(0, 512).replace(/\s+/g, ' ').trim();
+  const status = /^(API error: |HTTP )([45]\d\d)\b(?: (upstream unreachable|Bad Gateway|Gateway Timeout|Service Unavailable|Internal Server Error|Too Many Requests|Unauthorized|Forbidden|Not Found|Bad Request|Request Timeout)\b)?/i.exec(text);
+  if (status) return status[0];
+  return /^(?:TypeError: )?(?:fetch failed|network error|connection refused|request timed out|IPC closed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND)\b/i.exec(text)?.[0] || '';
+}
+function deliveryCode(code, unknown) {
+  const value=typeof code==='string'?code.trim():'';
+  return /^[A-Z][A-Z0-9_]{0,79}$/.test(value)?value:(unknown?'DELIVERY_UNCERTAIN':'DELIVERY_FAILED');
+}
 export function configFrom(raw={}) {return {idleMinutes:idleMinutesFrom(raw.idleMinutes),waitAttentionMinutes:waitAttentionMinutesFrom(raw.waitAttentionMinutes),appId:typeof raw.appId==='string'?raw.appId.trim():'',enabled:raw.enabled===true,sandbox:raw.sandbox===true,groupMode:'all',groups:groupsFrom(raw.groups),privateChat:privateChatFrom(raw.privateChat)};}
 async function digest(value) {const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(value)));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');}
 export class BridgeController {
@@ -63,7 +75,7 @@ export class BridgeController {
     const entry={at:this.now(),type:'delivery_failed',chatType:this.chatType(j),code:j.code||'DELIVERY_FAILED',beforeSend:!j.nativeSubmissionUnknown,...(j.errorDetail?{detail:j.errorDetail}:{})};
     this.localGateway.recentEvents.push(entry);
     if(this.localGateway.recentEvents.length>MAX_RECENT_EVENTS)this.localGateway.recentEvents=this.localGateway.recentEvents.slice(-MAX_RECENT_EVENTS);
-    this.host.logError?.({botId:this.host.botId||'bot1',requestId:j.id,chatType:this.chatType(j),...(this.chatType(j)==='group'?{groupId:j.groupId}:{}),senderId:j.senderId,state:j.state,code:j.code,beforeSend:!j.nativeSubmissionUnknown,...(j.errorDetail?{detail:j.errorDetail}:{})});
+    this.host.logError?.({botId:this.host.botId||'bot1',requestId:j.id,state:j.state,...entry});
   }
   snapshot(){return {version:PLUGIN_VERSION,connection:this.connection,connectionCode:this.connectionCode,config:this.cfg,groups:this.groups,conversationCount:this.histories.filter(h=>this.now()-h.updatedAt<this.cfg.idleMinutes*60000).length,gateway:mergeGatewaySnapshots(this.workerGateway,this.localGateway),jobs:this.jobs.filter(j=>j.finalEligible||j.state==='queued').concat(this.jobs.filter(j=>!j.finalEligible&&j.state!=='queued').slice(-24)).reverse().map(({id,chatType,groupId,senderId,imageCount,state,createdAt,code,errorDetail,slotReleased,finalEligible,taskId,runId,delivery})=>{const type=chatType==='c2c'?'c2c':'group';return {id,chatType:type,groupId:type==='group'?groupId:undefined,userId:type==='c2c'?senderId:undefined,targetId:type==='c2c'?senderId:groupId,senderId,imageCount,state,createdAt,code,...(errorDetail?{errorDetail}:{}),slotReleased,finalEligible,taskId,runId,delivery,mode:'member'};})};}
   changed(){this.host.changed?.(this.snapshot());}
@@ -84,6 +96,11 @@ export class BridgeController {
       validateCurrentState(d);
       this.histories=d.histories;
       for(const j of this.jobs) {
+        if(j.errorDetail!==undefined){
+          const detail=sanitizeErrorDetail(j.errorDetail);
+          if(detail)j.errorDetail=detail;else delete j.errorDetail;
+          if(j.code)j.code=deliveryCode(j.code,j.nativeSubmissionUnknown);
+        }
         if(SEND_STATES.has(j.state)) {j.state='uncertain';j.code='QQ_SEND_UNCERTAIN';j.finalEligible=false;delete j.finalText;delete j.finalMediaCount;delete j.finalCatalogKey;}
         else if(j.state==='sending') {j.state='uncertain';j.code='DELIVERY_UNCERTAIN';j.finalEligible=false;j.nativeSubmissionUnknown=true;j.blockMember=true;delete j.finalMediaCount;delete j.finalCatalogKey;}
         else if(j.state==='reply_rejected') {j.state='failed';j.code='HOST_RESTARTED_BEFORE_FALLBACK';j.finalEligible=false;delete j.finalText;delete j.finalMediaCount;delete j.finalCatalogKey;}
@@ -302,8 +319,7 @@ export class BridgeController {
         j.nativeSubmissionUnknown=unknown;
         j.state=unknown?'uncertain':'failed';
         j.blockMember=!!unknown;
-        const rawCode=typeof e?.code==='string'&&e.code.trim()?e.code.trim():'';
-        j.code=rawCode||(unknown?'DELIVERY_UNCERTAIN':'DELIVERY_FAILED');
+        j.code=deliveryCode(e?.code,unknown);
         const detail=sanitizeErrorDetail(e?.message);
         if(detail)j.errorDetail=detail;else delete j.errorDetail;
         j.finalEligible=false;delete j.text;await this.save();
