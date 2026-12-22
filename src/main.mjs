@@ -224,14 +224,24 @@ async function handleGroupCommand(botId,cmd,ctx){
     if(!data.server_running)return '内网文件下载服务暂未就绪，请联系管理员检查插件设置。';
     const files=Array.isArray(data.files)?data.files:[];
     if(!files.length)return '本群暂无可下载的内网文件。';
-    const lines=['本群内网可下载文件（共 '+data.total_count+' 个，仅展示最新 '+files.length+' 个）：'];
+    const items=[],fallbackItems=[];
+    let used=64,fbUsed=64,itemsFull=false,fbFull=false;
     for(const [idx,f] of files.entries()){
-      const item=(idx+1)+'. '+f.file_name+'（'+formatFileSize(f.bytes)+'）| 提取码：'+f.pickup_code+' | '+formatRemainingDays(f.expires_at);
-      if((lines.join('\n')+'\n'+item).length>1680)break;
-      lines.push(item);
+      if(!itemsFull){
+        const header=(idx+1)+'、'+f.file_name+'（'+formatFileSize(f.bytes)+' | '+formatRemainingDays(f.expires_at)+'）';
+        const item=f.download_url?header+'\n'+f.download_url:header+' | 提取码：'+f.pickup_code;
+        if(items.length>0&&used+item.length+1>1680)itemsFull=true;
+        else {items.push(item);used+=item.length+1;}
+      }
+      if(!fbFull){
+        const fbItem=(idx+1)+'、'+f.file_name+'（'+formatFileSize(f.bytes)+'）| 提取码：'+f.pickup_code+' | '+formatRemainingDays(f.expires_at);
+        if(fallbackItems.length>0&&fbUsed+fbItem.length+1>1680)fbFull=true;
+        else {fallbackItems.push(fbItem);fbUsed+=fbItem.length+1;}
+      }
     }
-    lines.push('请在公司内网打开本群专属下载页或提取码页面下载（入口见群公告或向管理员获取）。');
-    return lines.join('\n').slice(0,1800);
+    const text=['本群内网可下载文件（共 '+data.total_count+' 个，展示最新 '+items.length+' 个）：',...items,'点击或复制上方完整链接到浏览器即可直接下载（仅限公司内网，按群隔离，请勿转发给其他群）。'].join('\n').slice(0,1800);
+    const fallbackText=['本群内网可下载文件（共 '+data.total_count+' 个，展示最新 '+fallbackItems.length+' 个）：',...fallbackItems,'当前通道受链接策略限制，已自动转为提取码清单；请在公司内网打开本群下载页或提取码页面下载。'].join('\n').slice(0,1800);
+    return {text,fallbackText};
   }
   if(cmd.kind==='set-self-name'){
     if(!cmd.rawName)return '用法：/name 你的昵称（最多 30 字），用于在统计中展示名称；发送 /name - 可清除。';
@@ -491,7 +501,7 @@ async function publishLanFileTool(args,sessionId,callId){
     channel.postMessage({type:'lan-updated',botId,groupId});
     return {
       ...res.result,
-      qq_reply_tip:'文件已发布到本群专属隔离的内网下载区。请使用 reply_to_qq（或 send_group_message）告知玩家文件名、8 位提取码，并提示其在公司内网打开本群下载页或提取码首页下载（也可在群内发 /files 随时查看本群待下载文件）。注意：QQ 官方机器人群消息可能拦截含 http:// 或 IP 的外链（报错 40054010），如发链接被拒请改发纯文字说明 + 文件名 + 提取码。',
+      qq_reply_tip:'文件已发布到本群专属隔离的内网下载区。请使用 reply_to_qq（或 send_group_message）直接把每个文件的完整单文件直链 files[].download_url（单独成行，含本群隔离 token，请提醒勿转发跨群）连同文件名、大小与有效期发给玩家，打开链接即可直接下载，不要只发提取码让玩家手动输入（多文件超 1800 字时按完整条目分段发送；也可提示群内发 /files 随时重查本群直链列表）。若群 Markdown 通道触发 QQ 外链拦截 40054010，插件会自动尝试纯文本通道（不带 @）降级一次；若仍返回 QQ_API_40054010，插件会直接终止且不主动补发，请立即停止发送不要用同 request_id 重试，并在 Cindy 说明失败原因（玩家可在群内发 /files 自动回退提取码清单）。',
     };
   }catch(error){
     await cleanupHandoffRefs(args);

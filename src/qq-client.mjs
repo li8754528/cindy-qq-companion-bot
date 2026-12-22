@@ -1,6 +1,6 @@
 import { fault } from "./controller.mjs";
 import { imageMetadata, downloadImages } from "./images.mjs";
-import { rejectedMessage } from './delivery-policy.mjs';
+import { isUrlRejected, rejectedMessage } from './delivery-policy.mjs';
 import { HANDOFF_REF_RE, outboundCatalog } from './attachments.mjs';
 import { deleteHandoffCopies, HandoffInFlight, hostStorage, prepareOutboundMedia, sweepHandoffCopies } from './outbound-media.mjs';
 import { createHash } from 'node:crypto';
@@ -331,25 +331,58 @@ export class QQClientBridge {
     const targetId = c2c ? params.senderId : params.groupId;
     const { appId, sandbox, epoch, messageId, msgIdx, senderId } = params;
     const text = typeof params.text === 'string' ? params.text.trim() : '';
+    const fallbackText = typeof params.fallbackText === 'string' ? params.fallbackText.trim() : '';
     if (!this.client || this.appId !== appId || this.connectionState !== 'connected' || epoch !== this.epoch || !!sandbox !== !!this.sandbox) {
       throw fault('QQ_NOT_CONNECTED', '原机器人连接已失效，未发送。');
     }
     if (![targetId, messageId, senderId].every(x => typeof x === 'string' && x.length > 0 && x.length <= 160)
-      || !text || text.length > 1800
+      || !text || text.length > 1800 || fallbackText.length > 1800
       || (msgIdx !== undefined && (typeof msgIdx !== 'string' || !msgIdx.trim() || msgIdx.length > 256))
       || (!c2c && !msgIdx && !/^[a-zA-Z0-9_-]+$/.test(senderId))) {
       throw fault('INVALID_REPLY', '指令回复参数无效。');
     }
-    const result = await this.client.send({
-      target: { scope: c2c ? 'c2c' : 'group', targetId, msgId: messageId },
-      ...(c2c
-        ? { msgType: 0, content: text, ...(msgIdx ? { messageReference: { message_id: msgIdx } } : {}) }
-        : msgIdx
-          ? { msgType: 0, content: text, messageReference: { message_id: msgIdx } }
-          : { msgType: 2, markdown: { content: `<qqbot-at-user id="${senderId}" /> ${text}` } }),
+    const bot = this.client, generation = this.generation;
+    const target = { scope: c2c ? 'c2c' : 'group', targetId, msgId: messageId };
+    const targetPath = c2c ? '/v2/users/' + targetId + '/messages' : '/v2/groups/' + targetId + '/messages';
+    const preferMarkdown = !c2c && !msgIdx;
+    const sendCmd = (body, useMarkdown) => bot.send({
+      target,
+      ...(useMarkdown
+        ? { msgType: 2, markdown: { content: `<qqbot-at-user id="${senderId}" /> ${body}` } }
+        : { msgType: 0, content: body, ...(msgIdx ? { messageReference: { message_id: msgIdx } } : {}) }),
       extra: { msg_seq: 1 },
     });
-    return { sent: typeof result?.id === 'string' && !!result.id.trim(), ...(typeof result?.id === 'string' && result.id.trim() ? { messageId: result.id } : {}) };
+    let result, usedFallback = false;
+    try {
+      try {
+        result = await sendCmd(text, preferMarkdown);
+      } catch (err1) {
+        if (preferMarkdown && this.client === bot && generation === this.generation && isUrlRejected(err1, targetPath)) {
+          result = await sendCmd(text, false);
+        } else {
+          throw err1;
+        }
+      }
+    } catch (err2) {
+      if (fallbackText && fallbackText !== text && this.client === bot && generation === this.generation && isUrlRejected(err2, targetPath)) {
+        try {
+          usedFallback = true;
+          result = await sendCmd(fallbackText, false);
+        } catch (err3) {
+          if (this.client !== bot || generation !== this.generation) return { sent: false, outcome: 'uncertain', code: 'QQ_SEND_UNCERTAIN' };
+          const out = rejectedMessage(err3, targetPath);
+          return out.outcome === 'rejected' ? { sent: false, outcome: 'rejected', code: out.code } : { sent: false, outcome: 'uncertain', code: 'QQ_SEND_UNCERTAIN' };
+        }
+      } else {
+        if (this.client !== bot || generation !== this.generation) return { sent: false, outcome: 'uncertain', code: 'QQ_SEND_UNCERTAIN' };
+        const out = rejectedMessage(err2, targetPath);
+        return out.outcome === 'rejected' ? { sent: false, outcome: 'rejected', code: out.code } : { sent: false, outcome: 'uncertain', code: 'QQ_SEND_UNCERTAIN' };
+      }
+    }
+    if (this.client !== bot || generation !== this.generation || typeof result?.id !== 'string' || !result.id.trim() || result.id.length > 512) {
+      return { sent: false, outcome: 'uncertain', code: 'QQ_SEND_UNCERTAIN' };
+    }
+    return { sent: true, messageId: result.id, ...(usedFallback ? { fallback: 'pickup_code' } : {}) };
   }
 
   reply(params) {return this.sendFinal(params,'reply');}
@@ -377,11 +410,11 @@ export class QQClientBridge {
       // Durable main-process intents remain the authority across cache eviction
       // and process restart. Only confirmed terminal records leave this cache;
       // in-flight/unknown or passive-only rejected records stay claimed.
-      if(this.finalRecords.size>=200)for(const [key,old]of this.finalRecords)if(old.reply?.sent||old.active?.sent||old.active?.outcome==='rejected'){this.finalRecords.delete(key);if(this.finalRecords.size<200)break;}
+      if(this.finalRecords.size>=200)for(const [key,old]of this.finalRecords)if(old.reply?.sent||old.reply?.terminal||old.active?.sent||old.active?.outcome==='rejected'){this.finalRecords.delete(key);if(this.finalRecords.size<200)break;}
       if(this.finalRecords.size>=200)throw fault('FINAL_INBOX_FULL','发送记录已满，未删除未知回执。');
       record={signature};this.finalRecords.set(recordKey,record);
     }
-    if(stage==='active'&&record.reply?.outcome!=='rejected')throw fault('FINAL_STATE_REQUIRED','被动结果未明确拒绝，未主动补发。');
+    if(stage==='active'&&(record.reply?.outcome!=='rejected'||record.reply?.terminal))throw fault('FINAL_STATE_REQUIRED','被动结果未明确拒绝或不可主动补发，未主动发送。');
     if(record[stage])return record[stage];
     record[stage]={sent:false,outcome:'uncertain',code:'QQ_SEND_UNCERTAIN'};
     const bot=this.client,generation=this.generation,startSeq=params.replySeq||1,sentItems=[];
@@ -392,7 +425,20 @@ export class QQClientBridge {
         const item=items[index],seq=startSeq+index;
         let result;
         if(item.kind==='text'){
-          result=await bot.send({target,...(c2c?{msgType:0,content:item.text}:params.senderId?{msgType:2,markdown:{content:'<qqbot-at-user id="'+params.senderId+'" /> '+item.text}}:{msgType:0,content:item.text}),...(params.msgIdx&&(c2c?stage==='reply':stage==='reply'||!params.senderId)?{messageReference:{message_id:params.msgIdx}}:{}),extra:{msg_seq:seq}});
+          const targetPath=c2c?'/v2/users/'+targetId+'/messages':'/v2/groups/'+params.groupId+'/messages';
+          const preferMarkdown=!c2c&&!!params.senderId;
+          const buildTextPayload=useMarkdown=>({target,...(useMarkdown?{msgType:2,markdown:{content:'<qqbot-at-user id="'+params.senderId+'" /> '+item.text}}:{msgType:0,content:item.text}),...(params.msgIdx&&(c2c?stage==='reply':stage==='reply'||!params.senderId)?{messageReference:{message_id:params.msgIdx}}:{}),extra:{msg_seq:seq}});
+          try {
+            result=await bot.send(buildTextPayload(preferMarkdown));
+          } catch(textError) {
+            if(preferMarkdown&&this.client===bot&&generation===this.generation&&isUrlRejected(textError,targetPath)){
+              // Markdown channel rejected URL (40054010); retry once as plain text (msg_type=0)
+              // on the same msg_seq because the 4xx markdown attempt was not delivered.
+              result=await bot.send(buildTextPayload(false));
+            } else {
+              throw textError;
+            }
+          }
         } else {
           // Rich media intentionally omits message_reference; QQ may reject it.
           result=await bot.send({target,msgType:7,media:{file_info:item.fileInfo},extra:{msg_seq:seq}});
@@ -407,8 +453,9 @@ export class QQClientBridge {
       if(this.client!==bot||generation!==this.generation)return settleUncertain();
       const outcome=rejectedMessage(error,c2c?'/v2/users/'+targetId+'/messages':'/v2/groups/'+params.groupId+'/messages');
       // A trusted rejection stops at the failed index; only items still
-      // unsent (remainingFrom) may be retried proactively by the caller.
-      if(outcome.outcome==='rejected'){record[stage]={sent:false,outcome:'rejected',code:outcome.code,sentItems,remainingFrom:fromIndex+sentItems.length};return record[stage];}
+      // unsent (remainingFrom) may be retried proactively by the caller unless
+      // the rejection itself is terminal (e.g. 40054010 URL block).
+      if(outcome.outcome==='rejected'){record[stage]={sent:false,outcome:'rejected',code:outcome.code,...(outcome.terminal?{terminal:true}:{}),sentItems,remainingFrom:fromIndex+sentItems.length};return record[stage];}
       return settleUncertain();
     }
   }

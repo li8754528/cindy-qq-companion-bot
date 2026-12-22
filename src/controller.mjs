@@ -1,7 +1,7 @@
 import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom,privateChatFrom,privateAdmin} from './config.mjs';
 import {lanDownloadAllowed,mediaErrorMessage,outboundCatalog,outboundPolicy,privateOutboundPolicy,preparedItems} from './attachments.mjs';
 import {bumpMap,MAX_RECENT_EVENTS,mergeGatewaySnapshots,sanitizeEventType,sanitizeReason} from './gateway-diagnostics.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.16.0',TALK_IDLE_MS=2*60*60*1000;
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.16.1',TALK_IDLE_MS=2*60*60*1000;
 const PERIOD_ALIASES={day:'day',today:'day','日':'day','今日':'day',month:'month','月':'month','本月':'month',total:'total',all:'total','累计':'total','总':'total','总计':'total'};
 export function parseGroupLocalCommand(commandText){
   const text=typeof commandText==='string'?commandText.trim():'';
@@ -182,12 +182,25 @@ export class BridgeController {
     const localCmd=cfg?.projectId&&cfg.route&&!m.hasAttachments&&!imageCount?parseGroupLocalCommand(commandText):null;
     if(localCmd&&typeof this.host.handleGroupCommand==='function'){
       const code=localCmd.kind==='usage-forbidden'?'USAGE_ADMIN_ONLY':localCmd.kind==='set-self-name'?'MEMBER_ALIAS_UPDATED':localCmd.kind==='lan-files'?'LAN_FILES_QUERY':'USAGE_QUERY';
-      const j={id,chatType:'group',appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount:0,state:'replied',code,delivery:'passive',finalEligible:false};
-      const replyText=await this.host.handleGroupCommand(localCmd,{groupId:m.groupId,groupLabel:cfg.label||'',senderId:m.senderId});
+      const replySpec=await this.host.handleGroupCommand(localCmd,{groupId:m.groupId,groupLabel:cfg.label||'',senderId:m.senderId});
+      const replyText=typeof replySpec==='string'?replySpec.trim():typeof replySpec?.text==='string'?replySpec.text.trim():'';
+      const fallbackText=typeof replySpec==='object'&&typeof replySpec?.fallbackText==='string'?replySpec.fallbackText.trim():'';
+      const j={id,chatType:'group',appId:m.appId,sandbox:this.cfg.sandbox,groupId:m.groupId,messageId:m.messageId,senderId:m.senderId,msgIdx:typeof m.msgIdx==='string'&&m.msgIdx.trim()&&m.msgIdx.length<=256?m.msgIdx:undefined,createdAt:messageAt,imageCount:0,state:'failed',code,delivery:'passive',finalEligible:false};
+      if(!replyText){this.jobs.push(j);await this.save();this.changed();return;}
+      if(this.connection!=='connected'||!this.matches(j)){j.code='QQ_NOT_CONNECTED';this.jobs.push(j);await this.save();this.changed();return;}
+      j.state='replying';j.finalText=replyText.slice(0,1800);j.finalFingerprint=await digest(j.finalText);
       this.jobs.push(j);await this.save();this.changed();
-      if(replyText&&this.connection==='connected'&&this.matches(j)){
-        try{await this.host.node('qq/command-reply',{appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,chatType:'group',groupId:j.groupId,senderId:j.senderId,messageId:j.messageId,msgIdx:j.msgIdx,text:replyText});}catch{}
+      try{
+        const res=await this.host.node('qq/command-reply',{appId:j.appId,sandbox:j.sandbox,epoch:this.connectionEpoch,chatType:'group',groupId:j.groupId,senderId:j.senderId,messageId:j.messageId,msgIdx:j.msgIdx,text:j.finalText,...(fallbackText?{fallbackText:fallbackText.slice(0,1800)}:{})});
+        if(res?.sent===true){j.state='replied';j.code=code;if(typeof res.messageId==='string'&&res.messageId)j.replyId=res.messageId;}
+        else if(res?.outcome==='rejected'){j.state='failed';j.code=res.code||'QQ_COMMAND_REJECTED';}
+        else{j.state='uncertain';j.code=res?.code||'QQ_SEND_UNCERTAIN';}
+      }catch(e){
+        j.state=['QQ_NOT_CONNECTED','INVALID_REPLY'].includes(e?.code)?'failed':'uncertain';
+        j.code=e?.code||'QQ_SEND_UNCERTAIN';
       }
+      delete j.finalText;delete j.finalFingerprint;
+      await this.save();this.changed();
       return;
     }
     const newSession=/^\/new(?:\s|$)/.test(commandText);
@@ -354,7 +367,7 @@ export class BridgeController {
       j.state='replied';j.delivery=stage==='reply'?'passive':'proactive';j.replyId=sentItems[0]?.messageId||result.messageId;j.replyRef=lastRef;j.replySeq=startSeq+count-1;j.sentAt=this.now();j.finalEligible=false;delete j.finalText;delete j.finalMediaCount;delete j.code;delete j.blockMember;delete j.priorSentItems;const h=this.talkFor(j);if(h)h.updatedAt=this.now();await this.save();
       return {sent:true,request_id:j.id,message_id:j.replyId,delivery:j.delivery,...(sentItems.length>1?{message_ids:sentItems.map(i=>i.messageId)}:{}),...(sentItems.length?{sent_items:sentItems.map(i=>({kind:i.kind,message_id:i.messageId}))}:{})};
     }
-    if(stage==='reply'&&result?.outcome==='rejected'){
+    if(stage==='reply'&&result?.outcome==='rejected'&&result?.terminal!==true){
       // Only the items the platform did not accept may be retried actively.
       const remainingFrom=Number.isSafeInteger(result.remainingFrom)&&result.remainingFrom>=0&&result.remainingFrom<count?result.remainingFrom:0;
       j.priorSentItems=Array.isArray(result.sentItems)?result.sentItems:[];

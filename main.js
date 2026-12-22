@@ -403,7 +403,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.16.0";
+  var PLUGIN_VERSION = "1.16.1";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
   function parseGroupLocalCommand(commandText) {
@@ -778,17 +778,50 @@
       const localCmd = cfg?.projectId && cfg.route && !m.hasAttachments && !imageCount ? parseGroupLocalCommand(commandText) : null;
       if (localCmd && typeof this.host.handleGroupCommand === "function") {
         const code = localCmd.kind === "usage-forbidden" ? "USAGE_ADMIN_ONLY" : localCmd.kind === "set-self-name" ? "MEMBER_ALIAS_UPDATED" : localCmd.kind === "lan-files" ? "LAN_FILES_QUERY" : "USAGE_QUERY";
-        const j2 = { id, chatType: "group", appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount: 0, state: "replied", code, delivery: "passive", finalEligible: false };
-        const replyText = await this.host.handleGroupCommand(localCmd, { groupId: m.groupId, groupLabel: cfg.label || "", senderId: m.senderId });
+        const replySpec = await this.host.handleGroupCommand(localCmd, { groupId: m.groupId, groupLabel: cfg.label || "", senderId: m.senderId });
+        const replyText = typeof replySpec === "string" ? replySpec.trim() : typeof replySpec?.text === "string" ? replySpec.text.trim() : "";
+        const fallbackText = typeof replySpec === "object" && typeof replySpec?.fallbackText === "string" ? replySpec.fallbackText.trim() : "";
+        const j2 = { id, chatType: "group", appId: m.appId, sandbox: this.cfg.sandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx: typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0, createdAt: messageAt, imageCount: 0, state: "failed", code, delivery: "passive", finalEligible: false };
+        if (!replyText) {
+          this.jobs.push(j2);
+          await this.save();
+          this.changed();
+          return;
+        }
+        if (this.connection !== "connected" || !this.matches(j2)) {
+          j2.code = "QQ_NOT_CONNECTED";
+          this.jobs.push(j2);
+          await this.save();
+          this.changed();
+          return;
+        }
+        j2.state = "replying";
+        j2.finalText = replyText.slice(0, 1800);
+        j2.finalFingerprint = await digest(j2.finalText);
         this.jobs.push(j2);
         await this.save();
         this.changed();
-        if (replyText && this.connection === "connected" && this.matches(j2)) {
-          try {
-            await this.host.node("qq/command-reply", { appId: j2.appId, sandbox: j2.sandbox, epoch: this.connectionEpoch, chatType: "group", groupId: j2.groupId, senderId: j2.senderId, messageId: j2.messageId, msgIdx: j2.msgIdx, text: replyText });
-          } catch {
+        try {
+          const res = await this.host.node("qq/command-reply", { appId: j2.appId, sandbox: j2.sandbox, epoch: this.connectionEpoch, chatType: "group", groupId: j2.groupId, senderId: j2.senderId, messageId: j2.messageId, msgIdx: j2.msgIdx, text: j2.finalText, ...fallbackText ? { fallbackText: fallbackText.slice(0, 1800) } : {} });
+          if (res?.sent === true) {
+            j2.state = "replied";
+            j2.code = code;
+            if (typeof res.messageId === "string" && res.messageId) j2.replyId = res.messageId;
+          } else if (res?.outcome === "rejected") {
+            j2.state = "failed";
+            j2.code = res.code || "QQ_COMMAND_REJECTED";
+          } else {
+            j2.state = "uncertain";
+            j2.code = res?.code || "QQ_SEND_UNCERTAIN";
           }
+        } catch (e) {
+          j2.state = ["QQ_NOT_CONNECTED", "INVALID_REPLY"].includes(e?.code) ? "failed" : "uncertain";
+          j2.code = e?.code || "QQ_SEND_UNCERTAIN";
         }
+        delete j2.finalText;
+        delete j2.finalFingerprint;
+        await this.save();
+        this.changed();
         return;
       }
       const newSession = /^\/new(?:\s|$)/.test(commandText);
@@ -1153,7 +1186,7 @@
         await this.save();
         return { sent: true, request_id: j.id, message_id: j.replyId, delivery: j.delivery, ...sentItems.length > 1 ? { message_ids: sentItems.map((i) => i.messageId) } : {}, ...sentItems.length ? { sent_items: sentItems.map((i) => ({ kind: i.kind, message_id: i.messageId })) } : {} };
       }
-      if (stage === "reply" && result?.outcome === "rejected") {
+      if (stage === "reply" && result?.outcome === "rejected" && result?.terminal !== true) {
         const remainingFrom = Number.isSafeInteger(result.remainingFrom) && result.remainingFrom >= 0 && result.remainingFrom < count ? result.remainingFrom : 0;
         j.priorSentItems = Array.isArray(result.sentItems) ? result.sentItems : [];
         j.state = "reply_rejected";
@@ -2534,14 +2567,30 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (!data.server_running) return "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u6682\u672A\u5C31\u7EEA\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458\u68C0\u67E5\u63D2\u4EF6\u8BBE\u7F6E\u3002";
       const files = Array.isArray(data.files) ? data.files : [];
       if (!files.length) return "\u672C\u7FA4\u6682\u65E0\u53EF\u4E0B\u8F7D\u7684\u5185\u7F51\u6587\u4EF6\u3002";
-      const lines = ["\u672C\u7FA4\u5185\u7F51\u53EF\u4E0B\u8F7D\u6587\u4EF6\uFF08\u5171 " + data.total_count + " \u4E2A\uFF0C\u4EC5\u5C55\u793A\u6700\u65B0 " + files.length + " \u4E2A\uFF09\uFF1A"];
+      const items = [], fallbackItems = [];
+      let used = 64, fbUsed = 64, itemsFull = false, fbFull = false;
       for (const [idx, f] of files.entries()) {
-        const item = idx + 1 + ". " + f.file_name + "\uFF08" + formatFileSize(f.bytes) + "\uFF09| \u63D0\u53D6\u7801\uFF1A" + f.pickup_code + " | " + formatRemainingDays(f.expires_at);
-        if ((lines.join("\n") + "\n" + item).length > 1680) break;
-        lines.push(item);
+        if (!itemsFull) {
+          const header = idx + 1 + "\u3001" + f.file_name + "\uFF08" + formatFileSize(f.bytes) + " | " + formatRemainingDays(f.expires_at) + "\uFF09";
+          const item = f.download_url ? header + "\n" + f.download_url : header + " | \u63D0\u53D6\u7801\uFF1A" + f.pickup_code;
+          if (items.length > 0 && used + item.length + 1 > 1680) itemsFull = true;
+          else {
+            items.push(item);
+            used += item.length + 1;
+          }
+        }
+        if (!fbFull) {
+          const fbItem = idx + 1 + "\u3001" + f.file_name + "\uFF08" + formatFileSize(f.bytes) + "\uFF09| \u63D0\u53D6\u7801\uFF1A" + f.pickup_code + " | " + formatRemainingDays(f.expires_at);
+          if (fallbackItems.length > 0 && fbUsed + fbItem.length + 1 > 1680) fbFull = true;
+          else {
+            fallbackItems.push(fbItem);
+            fbUsed += fbItem.length + 1;
+          }
+        }
       }
-      lines.push("\u8BF7\u5728\u516C\u53F8\u5185\u7F51\u6253\u5F00\u672C\u7FA4\u4E13\u5C5E\u4E0B\u8F7D\u9875\u6216\u63D0\u53D6\u7801\u9875\u9762\u4E0B\u8F7D\uFF08\u5165\u53E3\u89C1\u7FA4\u516C\u544A\u6216\u5411\u7BA1\u7406\u5458\u83B7\u53D6\uFF09\u3002");
-      return lines.join("\n").slice(0, 1800);
+      const text = ["\u672C\u7FA4\u5185\u7F51\u53EF\u4E0B\u8F7D\u6587\u4EF6\uFF08\u5171 " + data.total_count + " \u4E2A\uFF0C\u5C55\u793A\u6700\u65B0 " + items.length + " \u4E2A\uFF09\uFF1A", ...items, "\u70B9\u51FB\u6216\u590D\u5236\u4E0A\u65B9\u5B8C\u6574\u94FE\u63A5\u5230\u6D4F\u89C8\u5668\u5373\u53EF\u76F4\u63A5\u4E0B\u8F7D\uFF08\u4EC5\u9650\u516C\u53F8\u5185\u7F51\uFF0C\u6309\u7FA4\u9694\u79BB\uFF0C\u8BF7\u52FF\u8F6C\u53D1\u7ED9\u5176\u4ED6\u7FA4\uFF09\u3002"].join("\n").slice(0, 1800);
+      const fallbackText = ["\u672C\u7FA4\u5185\u7F51\u53EF\u4E0B\u8F7D\u6587\u4EF6\uFF08\u5171 " + data.total_count + " \u4E2A\uFF0C\u5C55\u793A\u6700\u65B0 " + fallbackItems.length + " \u4E2A\uFF09\uFF1A", ...fallbackItems, "\u5F53\u524D\u901A\u9053\u53D7\u94FE\u63A5\u7B56\u7565\u9650\u5236\uFF0C\u5DF2\u81EA\u52A8\u8F6C\u4E3A\u63D0\u53D6\u7801\u6E05\u5355\uFF1B\u8BF7\u5728\u516C\u53F8\u5185\u7F51\u6253\u5F00\u672C\u7FA4\u4E0B\u8F7D\u9875\u6216\u63D0\u53D6\u7801\u9875\u9762\u4E0B\u8F7D\u3002"].join("\n").slice(0, 1800);
+      return { text, fallbackText };
     }
     if (cmd.kind === "set-self-name") {
       if (!cmd.rawName) return "\u7528\u6CD5\uFF1A/name \u4F60\u7684\u6635\u79F0\uFF08\u6700\u591A 30 \u5B57\uFF09\uFF0C\u7528\u4E8E\u5728\u7EDF\u8BA1\u4E2D\u5C55\u793A\u540D\u79F0\uFF1B\u53D1\u9001 /name - \u53EF\u6E05\u9664\u3002";
@@ -2864,7 +2913,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       channel.postMessage({ type: "lan-updated", botId, groupId });
       return {
         ...res.result,
-        qq_reply_tip: "\u6587\u4EF6\u5DF2\u53D1\u5E03\u5230\u672C\u7FA4\u4E13\u5C5E\u9694\u79BB\u7684\u5185\u7F51\u4E0B\u8F7D\u533A\u3002\u8BF7\u4F7F\u7528 reply_to_qq\uFF08\u6216 send_group_message\uFF09\u544A\u77E5\u73A9\u5BB6\u6587\u4EF6\u540D\u30018 \u4F4D\u63D0\u53D6\u7801\uFF0C\u5E76\u63D0\u793A\u5176\u5728\u516C\u53F8\u5185\u7F51\u6253\u5F00\u672C\u7FA4\u4E0B\u8F7D\u9875\u6216\u63D0\u53D6\u7801\u9996\u9875\u4E0B\u8F7D\uFF08\u4E5F\u53EF\u5728\u7FA4\u5185\u53D1 /files \u968F\u65F6\u67E5\u770B\u672C\u7FA4\u5F85\u4E0B\u8F7D\u6587\u4EF6\uFF09\u3002\u6CE8\u610F\uFF1AQQ \u5B98\u65B9\u673A\u5668\u4EBA\u7FA4\u6D88\u606F\u53EF\u80FD\u62E6\u622A\u542B http:// \u6216 IP \u7684\u5916\u94FE\uFF08\u62A5\u9519 40054010\uFF09\uFF0C\u5982\u53D1\u94FE\u63A5\u88AB\u62D2\u8BF7\u6539\u53D1\u7EAF\u6587\u5B57\u8BF4\u660E + \u6587\u4EF6\u540D + \u63D0\u53D6\u7801\u3002"
+        qq_reply_tip: "\u6587\u4EF6\u5DF2\u53D1\u5E03\u5230\u672C\u7FA4\u4E13\u5C5E\u9694\u79BB\u7684\u5185\u7F51\u4E0B\u8F7D\u533A\u3002\u8BF7\u4F7F\u7528 reply_to_qq\uFF08\u6216 send_group_message\uFF09\u76F4\u63A5\u628A\u6BCF\u4E2A\u6587\u4EF6\u7684\u5B8C\u6574\u5355\u6587\u4EF6\u76F4\u94FE files[].download_url\uFF08\u5355\u72EC\u6210\u884C\uFF0C\u542B\u672C\u7FA4\u9694\u79BB token\uFF0C\u8BF7\u63D0\u9192\u52FF\u8F6C\u53D1\u8DE8\u7FA4\uFF09\u8FDE\u540C\u6587\u4EF6\u540D\u3001\u5927\u5C0F\u4E0E\u6709\u6548\u671F\u53D1\u7ED9\u73A9\u5BB6\uFF0C\u6253\u5F00\u94FE\u63A5\u5373\u53EF\u76F4\u63A5\u4E0B\u8F7D\uFF0C\u4E0D\u8981\u53EA\u53D1\u63D0\u53D6\u7801\u8BA9\u73A9\u5BB6\u624B\u52A8\u8F93\u5165\uFF08\u591A\u6587\u4EF6\u8D85 1800 \u5B57\u65F6\u6309\u5B8C\u6574\u6761\u76EE\u5206\u6BB5\u53D1\u9001\uFF1B\u4E5F\u53EF\u63D0\u793A\u7FA4\u5185\u53D1 /files \u968F\u65F6\u91CD\u67E5\u672C\u7FA4\u76F4\u94FE\u5217\u8868\uFF09\u3002\u82E5\u7FA4 Markdown \u901A\u9053\u89E6\u53D1 QQ \u5916\u94FE\u62E6\u622A 40054010\uFF0C\u63D2\u4EF6\u4F1A\u81EA\u52A8\u5C1D\u8BD5\u7EAF\u6587\u672C\u901A\u9053\uFF08\u4E0D\u5E26 @\uFF09\u964D\u7EA7\u4E00\u6B21\uFF1B\u82E5\u4ECD\u8FD4\u56DE QQ_API_40054010\uFF0C\u63D2\u4EF6\u4F1A\u76F4\u63A5\u7EC8\u6B62\u4E14\u4E0D\u4E3B\u52A8\u8865\u53D1\uFF0C\u8BF7\u7ACB\u5373\u505C\u6B62\u53D1\u9001\u4E0D\u8981\u7528\u540C request_id \u91CD\u8BD5\uFF0C\u5E76\u5728 Cindy \u8BF4\u660E\u5931\u8D25\u539F\u56E0\uFF08\u73A9\u5BB6\u53EF\u5728\u7FA4\u5185\u53D1 /files \u81EA\u52A8\u56DE\u9000\u63D0\u53D6\u7801\u6E05\u5355\uFF09\u3002"
       };
     } catch (error2) {
       await cleanupHandoffRefs(args);

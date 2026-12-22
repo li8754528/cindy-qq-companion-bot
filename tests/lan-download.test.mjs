@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { fleetConfig, lanDownloadFrom, DEFAULT_LAN_PORT, DEFAULT_LAN_RETENTION_DAYS } from "../src/config.mjs";
 import { LanFileServer, detectLanAddresses, safeDownloadMime } from "../src/lan-server.mjs";
 import { QQBotFleet } from "../src/qq-fleet.mjs";
+import { QQClientBridge } from "../src/qq-client.mjs";
 import { runtime, configuration } from "./runtime-fixture.mjs";
 
 const sha256 = buf => createHash("sha256").update(buf).digest("hex");
@@ -378,6 +379,7 @@ test("bundled runtime enforces per-group isolation for publish_lan_file, list_la
   assert.equal(pubA.result.group_openid, "group");
   assert.equal(pubA.result.files[0].file_name, "一服导出.xlsx");
   assert.match(pubA.result.files[0].pickup_code, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+  assert.ok(pubA.result.qq_reply_tip.includes("download_url"));
   assert.ok(pubA.result.qq_reply_tip.includes("40054010"));
 
   // Group B publishes to Group B
@@ -436,7 +438,7 @@ test("bundled runtime enforces per-group isolation for publish_lan_file, list_la
   assert.equal(groupStatus.ok, true);
   assert.equal(groupStatus.result.lanDownload, undefined);
 
-  // 6. Zero-AI group command /files replies only with Group A files, zero AI submission, zero URL/IP
+  // 6. Zero-AI group command /files replies only with Group A files and direct download URLs, zero AI submission
   const submissionsBefore = h.calls.filter(c => ["project", "target-task", "task", "create"].includes(c.kind)).length;
   await h.notify("qq/message", {
     botId: "bot1",
@@ -455,9 +457,9 @@ test("bundled runtime enforces per-group isolation for publish_lan_file, list_la
   const cmdReply = h.calls.filter(c => c.req?.method === "qq/command-reply").at(-1)?.req.params;
   assert.ok(cmdReply);
   assert.ok(cmdReply.text.includes("一服导出.xlsx"));
-  assert.ok(cmdReply.text.includes(pubA.result.files[0].pickup_code));
+  assert.ok(cmdReply.text.includes(pubA.result.files[0].download_url), "/files should include Group A direct download_url");
   assert.ok(!cmdReply.text.includes("二服导出.xlsx"), "/files must never leak other groups");
-  assert.ok(!/https?:\/\/|10\.0\.0\.8/i.test(cmdReply.text), "/files must not include URLs or IPs that trigger QQ 40054010");
+  assert.ok(!cmdReply.text.includes(pubB.result.files[0].download_url), "/files must never leak Group B download_url");
 
   // 7. Private Admin can manage bot1's configured groups, cannot touch bot2
   await h.notify("qq/message", {
@@ -729,4 +731,273 @@ test("Regression Minor-5: legacy near-64KB schema-3 config upgrades cleanly on s
   const h = await runtime({ config: legacyCfg });
   assert.equal(h.first.result.bootError, null);
   assert.equal(h.first.result.lanDownload.running, true);
+});
+
+test("QQClientBridge falls back from markdown (msg_type=2) to plain text (msg_type=0) on QQ 40054010 URL rejection", async () => {
+  const sentPayloads = [];
+  let rejectPlainText = false;
+  const api40054010 = path => Object.assign(new Error("url blocked"), {
+    name: "ApiError",
+    path,
+    httpStatus: 400,
+    bizCode: 40054010,
+  });
+  const handlers = new Map();
+  const fakeBot = {
+    on(evt, fn) { handlers.set(evt, fn); },
+    start() { handlers.get("ready")?.(); return Promise.resolve(); },
+    stop() {},
+    async send(payload) {
+      sentPayloads.push(payload);
+      const path = `/v2/groups/${payload.target.targetId}/messages`;
+      if (payload.msgType === 2) throw api40054010(path);
+      if (rejectPlainText) throw api40054010(path);
+      return { id: "msg-ok-" + sentPayloads.length, ext_info: { ref_idx: "ref-next" } };
+    },
+  };
+  const bridge = new QQClientBridge(() => fakeBot, () => {});
+  bridge.connect({ botId: "bot1", appId: "12345", epoch: "ep-1", sandbox: false }, "secret");
+  await Promise.resolve();
+
+  const urlText = "下载链接：\nhttp://10.198.50.26:18765/g/tok/f/000000000000000000000001/test.xlsx";
+  const replyRes = await bridge.reply({
+    appId: "12345",
+    sandbox: false,
+    epoch: "ep-1",
+    requestId: "qq:url-fallback-1",
+    chatType: "group",
+    groupId: "group-a",
+    messageId: "m-1",
+    senderId: "user-1",
+    msgIdx: "ref-orig",
+    replySeq: 2,
+    text: urlText,
+  });
+  assert.equal(replyRes.sent, true);
+  assert.equal(sentPayloads.length, 2);
+  assert.equal(sentPayloads[0].msgType, 2);
+  assert.equal(sentPayloads[1].msgType, 0);
+  assert.equal(sentPayloads[1].content, urlText);
+  assert.deepEqual(sentPayloads[1].messageReference, { message_id: "ref-orig" });
+  assert.equal(sentPayloads[1].extra.msg_seq, 2);
+
+  // commandReply without msgIdx also falls back from markdown to plain text on 40054010
+  const cmdRes = await bridge.commandReply({
+    appId: "12345",
+    sandbox: false,
+    epoch: "ep-1",
+    chatType: "group",
+    groupId: "group-a",
+    messageId: "m-2",
+    senderId: "user-1",
+    text: urlText,
+  });
+  assert.equal(cmdRes.sent, true);
+  assert.equal(sentPayloads.length, 4);
+  assert.equal(sentPayloads[2].msgType, 2);
+  assert.equal(sentPayloads[3].msgType, 0);
+  assert.equal(sentPayloads[3].content, urlText);
+
+  // If plain text also returns 40054010, outcome is explicitly rejected and terminal (no proactive retry)
+  rejectPlainText = true;
+  const rejectedRes = await bridge.reply({
+    appId: "12345",
+    sandbox: false,
+    epoch: "ep-1",
+    requestId: "qq:url-fallback-2",
+    chatType: "group",
+    groupId: "group-a",
+    messageId: "m-3",
+    senderId: "user-1",
+    replySeq: 2,
+    text: "http://blocked.example.com/file.xlsx",
+  });
+  assert.equal(rejectedRes.sent, false);
+  assert.equal(rejectedRes.outcome, "rejected");
+  assert.equal(rejectedRes.code, "QQ_API_40054010");
+  assert.equal(rejectedRes.terminal, true);
+  await assert.rejects(
+    () => bridge.finalActive({
+      appId: "12345",
+      sandbox: false,
+      epoch: "ep-1",
+      requestId: "qq:url-fallback-2",
+      chatType: "group",
+      groupId: "group-a",
+      messageId: "m-3",
+      senderId: "user-1",
+      replySeq: 2,
+      text: "http://blocked.example.com/file.xlsx",
+    }),
+    err => err.code === "FINAL_STATE_REQUIRED",
+  );
+
+  // Terminal 40054010 reply records must be evictable so finalRecords never fills to 200
+  for (let i = 0; i < 205; i++) {
+    const res = await bridge.reply({
+      appId: "12345",
+      sandbox: false,
+      epoch: "ep-1",
+      requestId: "qq:url-evict-" + i,
+      chatType: "group",
+      groupId: "group-a",
+      messageId: "me-" + i,
+      senderId: "user-1",
+      replySeq: 2,
+      text: "http://blocked.example.com/" + i,
+    });
+    assert.equal(res.code, "QQ_API_40054010");
+    assert.equal(res.terminal, true);
+  }
+});
+
+test("End-to-end bundled runtime + QQClientBridge: persistent 40054010 never triggers proactive retry, and /files falls back cleanly", async () => {
+  const sentPayloads = [];
+  let mode = "block_all_40054010";
+  const api40054010 = path => Object.assign(new Error("url blocked"), {
+    name: "ApiError",
+    path,
+    httpStatus: 400,
+    bizCode: 40054010,
+  });
+  const handlers = new Map();
+  const fakeBot = {
+    on(evt, fn) { handlers.set(evt, fn); },
+    start() { handlers.get("ready")?.(); return Promise.resolve(); },
+    stop() {},
+    async send(payload) {
+      sentPayloads.push(payload);
+      const path = payload.target.scope === "c2c"
+        ? `/v2/users/${payload.target.targetId}/messages`
+        : `/v2/groups/${payload.target.targetId}/messages`;
+      if (mode === "block_all_40054010") throw api40054010(path);
+      if (mode === "block_urls_only") {
+        const body = payload.msgType === 2 ? payload.markdown?.content || "" : payload.content || "";
+        if (/https?:\/\//i.test(body)) throw api40054010(path);
+        return { id: "ok-" + sentPayloads.length, ext_info: { ref_idx: "ref-ok" } };
+      }
+      if (mode === "timeout") throw new Error("ETIMEDOUT");
+      return { id: "ok-" + sentPayloads.length, ext_info: { ref_idx: "ref-ok" } };
+    },
+  };
+  const bridge = new QQClientBridge(() => fakeBot, () => {});
+  let epoch = "ep-e2e";
+  const cfg = structuredClone(configuration);
+  cfg.bots[0].privateChat = { enabled: true, projectId: "C:/project", route: cfg.bots[0].groups[0].route, adminOpenids: ["admin-1"] };
+
+  const h = await runtime({ config: cfg });
+  epoch = h.calls.findLast(c => c.kind === "node" && c.req.method.startsWith("qq/connect") && c.req.params.botId === "bot1").req.params.epoch;
+  bridge.connect({ botId: "bot1", appId: "12345", epoch, sandbox: false }, "secret");
+  await Promise.resolve();
+
+  h.failures.node = async req => {
+    if (req.method === "qq/reply") return { ok: true, result: await bridge.reply(req.params) };
+    if (req.method === "qq/final-active") return { ok: true, result: await bridge.finalActive(req.params) };
+    if (req.method === "qq/command-reply") return { ok: true, result: await bridge.commandReply(req.params) };
+    return { ok: true, result: { sent: true, messageId: "other" } };
+  };
+
+  // 1. Group reply_to_qq hitting persistent 40054010: ONLY passive 2 -> 0, ZERO proactive active calls
+  const jobG = await h.receive("e2e-g-1", "生成表格", { msgIdx: "ref-g-1" });
+  const r1 = await h.reply(jobG, "下载链接：\nhttp://10.0.0.8:18765/g/tok/f/1/a.xlsx");
+  assert.equal(r1.ok, false);
+  assert.equal(r1.errorCode, "QQ_API_40054010");
+  assert.equal(sentPayloads.length, 2, "must only try passive markdown(2) -> plain(0), zero proactive retries");
+  assert.equal(sentPayloads[0].msgType, 2);
+  assert.equal(sentPayloads[0].target.msgId, "e2e-g-1");
+  assert.equal(sentPayloads[1].msgType, 0);
+  assert.equal(sentPayloads[1].target.msgId, "e2e-g-1");
+  assert.equal(h.calls.filter(c => c.req?.method === "qq/final-active").length, 0);
+  const st1 = (await h.tool("get_status", { session_context: { session_id: "owner" } })).result.bots[0].jobs.find(j => j.id === jobG.id);
+  assert.equal(st1.state, "failed");
+  assert.equal(st1.code, "QQ_API_40054010");
+  // Retrying same request_id is rejected with QUESTION_NOT_WAITING and issues zero SDK calls
+  const retrySame = await h.reply(jobG, "提取码：ABCD-1234");
+  assert.equal(retrySame.ok, false);
+  assert.equal(retrySame.errorCode, "QUESTION_NOT_WAITING");
+  assert.equal(sentPayloads.length, 2);
+
+  // 2. C2C reply_to_qq hitting 40054010: ONLY 1 passive plain-text call, ZERO proactive retries
+  sentPayloads.length = 0;
+  await h.notify("qq/message", {
+    botId: "bot1", appId: "12345", kind: "c2c", rawEventType: "C2C_MESSAGE_CREATE",
+    messageId: "e2e-c2c-1", senderId: "admin-1", timestamp: new Date(h.clock.now).toISOString(), text: "发我链接",
+  });
+  const c2cJob = (await h.tool("get_status", { session_context: { session_id: "owner" } })).result.bots[0].jobs.find(j => j.chatType === "c2c");
+  const rC2c = await h.reply(c2cJob, "http://10.0.0.8:18765/g/tok/f/1/a.xlsx");
+  assert.equal(rC2c.ok, false);
+  assert.equal(rC2c.errorCode, "QQ_API_40054010");
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].msgType, 0);
+  assert.equal(h.calls.filter(c => c.req?.method === "qq/final-active").length, 0);
+
+  // Publish one file to group and one to group2 for /files tests
+  const pub1 = await h.tool("publish_lan_file", {
+    bot_id: "bot1", group_openid: "group",
+    cindy_handoff_files: [{ ref: "handoff:123e4567-e89b-42d3-a456-426614174031", name: "一服表.xlsx", size: 100, sha256: "a".repeat(64) }],
+    session_context: { session_id: "owner" },
+  });
+  assert.equal(pub1.ok, true);
+  const pub2 = await h.tool("publish_lan_file", {
+    bot_id: "bot1", group_openid: "group2",
+    cindy_handoff_files: [{ ref: "handoff:123e4567-e89b-42d3-a456-426614174032", name: "二服机密.xlsx", size: 100, sha256: "b".repeat(64) }],
+    session_context: { session_id: "owner" },
+  });
+  assert.equal(pub2.ok, true);
+
+  // 3. /files with msgIdx when URLs are blocked by 40054010 -> falls back to same-group pickup-code list and marks replied
+  sentPayloads.length = 0;
+  mode = "block_urls_only";
+  await h.notify("qq/message", {
+    botId: "bot1", appId: "12345", kind: "group", rawEventType: "GROUP_AT_MESSAGE_CREATE",
+    messageId: "cmd-f-1", groupId: "group", senderId: "u1", msgIdx: "ref-f-1",
+    timestamp: new Date(h.clock.now).toISOString(), text: "<@!12345> /files",
+  });
+  assert.equal(sentPayloads.length, 2, "with msgIdx: plain(URL)->40054010, then plain(pickup_code)->ok");
+  assert.equal(sentPayloads[0].msgType, 0);
+  assert.ok(sentPayloads[0].content.includes(pub1.result.files[0].download_url));
+  assert.equal(sentPayloads[1].msgType, 0);
+  assert.ok(sentPayloads[1].content.includes(pub1.result.files[0].pickup_code));
+  assert.ok(!/https?:\/\//i.test(sentPayloads[1].content));
+  assert.ok(!sentPayloads[1].content.includes("二服机密.xlsx"));
+  let fJob = (await h.tool("get_status", { session_context: { session_id: "owner" } })).result.bots[0].jobs.find(j => j.code === "LAN_FILES_QUERY");
+  assert.equal(fJob.state, "replied");
+
+  // 4. /files without msgIdx when URLs are blocked by 40054010 -> 2(URL)->0(URL)->0(pickup_code) and marks replied
+  sentPayloads.length = 0;
+  await h.notify("qq/message", {
+    botId: "bot1", appId: "12345", kind: "group", rawEventType: "GROUP_AT_MESSAGE_CREATE",
+    messageId: "cmd-f-2", groupId: "group", senderId: "u1",
+    timestamp: new Date(h.clock.now).toISOString(), text: "<@!12345> /files",
+  });
+  assert.equal(sentPayloads.length, 3, "without msgIdx: markdown(URL)->plain(URL)->plain(pickup_code)");
+  assert.equal(sentPayloads[0].msgType, 2);
+  assert.equal(sentPayloads[1].msgType, 0);
+  assert.equal(sentPayloads[2].msgType, 0);
+  assert.ok(sentPayloads[2].content.includes(pub1.result.files[0].pickup_code));
+
+  // 5. /files when even pickup-code fallback is rejected by 40054010 -> state MUST be failed, NOT replied
+  sentPayloads.length = 0;
+  mode = "block_all_40054010";
+  await h.notify("qq/message", {
+    botId: "bot1", appId: "12345", kind: "group", rawEventType: "GROUP_AT_MESSAGE_CREATE",
+    messageId: "cmd-f-3", groupId: "group", senderId: "u1", msgIdx: "ref-f-3",
+    timestamp: new Date(h.clock.now).toISOString(), text: "<@!12345> /files",
+  });
+  const jobsAfterFail = (await h.tool("get_status", { session_context: { session_id: "owner" } })).result.bots[0].jobs;
+  assert.equal(jobsAfterFail[0].state, "failed");
+  assert.equal(jobsAfterFail[0].code, "QQ_API_40054010");
+
+  // 6. /files on timeout/network fault -> MUST NOT send fallbackText and MUST record uncertain (not replied)
+  sentPayloads.length = 0;
+  mode = "timeout";
+  await h.notify("qq/message", {
+    botId: "bot1", appId: "12345", kind: "group", rawEventType: "GROUP_AT_MESSAGE_CREATE",
+    messageId: "cmd-f-4", groupId: "group", senderId: "u1", msgIdx: "ref-f-4",
+    timestamp: new Date(h.clock.now).toISOString(), text: "<@!12345> /files",
+  });
+  assert.equal(sentPayloads.length, 1, "timeout must not trigger pickup-code fallback");
+  const jobsAfterTimeout = (await h.tool("get_status", { session_context: { session_id: "owner" } })).result.bots[0].jobs;
+  assert.equal(jobsAfterTimeout[0].state, "uncertain");
+  assert.equal(jobsAfterTimeout[0].code, "QQ_SEND_UNCERTAIN");
 });
