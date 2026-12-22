@@ -402,8 +402,42 @@
     return base;
   }
 
+  // src/host-task.mjs
+  function sanitizeErrorDetail(value, maxLen = 240) {
+    if (typeof value !== "string") return "";
+    const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!cleaned) return "";
+    return cleaned.length > maxLen ? cleaned.slice(0, maxLen - 1) + "\u2026" : cleaned;
+  }
+  function routeMatchesTask(task, desiredRoute) {
+    if (!task || !desiredRoute || typeof desiredRoute !== "object") return false;
+    if (desiredRoute.modelGroup) return false;
+    const current = task.resolvedConfig && typeof task.resolvedConfig === "object" ? task.resolvedConfig : task.route && typeof task.route === "object" ? task.route : null;
+    if (!current) return false;
+    const normKind = (k) => k === "claude-code" ? "cc" : k;
+    const normEffort = (v) => typeof v === "string" ? v : "";
+    const normFast = (v) => v === "ultrafast" ? "ultrafast" : v === true;
+    const normDevice = (v) => typeof v === "string" && v && v !== "local" ? v : void 0;
+    return normKind(current.agentKind) === normKind(desiredRoute.agentKind) && (current.providerId || "") === (desiredRoute.providerId || "") && current.model === desiredRoute.model && normEffort(current.effort) === normEffort(desiredRoute.effort) && normFast(current.fastMode) === normFast(desiredRoute.fastMode) && normDevice(current.agentDeviceId) === normDevice(desiredRoute.agentDeviceId);
+  }
+  async function getHostTask(taskId) {
+    const result = await cindy.send({ type: "tasks-request", kind: "get", taskId });
+    if (result?.ok === true) return result.data;
+    const code = result?.ok === false && typeof result.error?.code === "string" && result.error.code.trim() ? result.error.code.trim() : "SOURCE_UNCERTAIN";
+    throw fault2(code, result?.error?.message || "\u5BBF\u4E3B\u4EFB\u52A1\u6765\u6E90\u67E5\u8BE2\u672A\u786E\u8BA4\u3002");
+  }
+  async function setHostTaskModel({ taskId, expectedRevision, route }) {
+    const result = await cindy.send({ type: "tasks-request", kind: "setModel", taskId, expectedRevision, route });
+    if (result?.ok === true) return result.data;
+    const code = result?.ok === false && typeof result.error?.code === "string" && result.error.code.trim() ? result.error.code.trim() : "MODEL_SYNC_FAILED";
+    throw Object.assign(
+      fault2(code, result?.error?.message || "\u7FA4\u6A21\u578B\u540C\u6B65\u5931\u8D25\uFF0C\u6D88\u606F\u5C1A\u672A\u6295\u9012\u3002"),
+      { beforeSend: true }
+    );
+  }
+
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.16.1";
+  var PLUGIN_VERSION = "1.16.2";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
   function parseGroupLocalCommand(commandText) {
@@ -445,7 +479,7 @@
   function validateCurrentState(d) {
     if (!Array.isArray(d.histories) || d.histories.length > 80 || new Set(d.jobs.map((j) => j?.id)).size !== d.jobs.length) throw fault2("STATE_INVALID", "\u4F1A\u8BDD\u6216\u8BF7\u6C42\u8EAB\u4EFD\u635F\u574F\u3002");
     for (const j of d.jobs) {
-      if (!j || !identifier(j.id) || !STATES.has(j.state) || !Number.isSafeInteger(j.createdAt) || j.createdAt < 0 || j.taskId !== void 0 && !identifier(j.taskId) || j.finalFingerprint !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalFingerprint) || j.finalCatalogKey !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalCatalogKey) || j.finalText !== void 0 && (typeof j.finalText !== "string" || !j.finalText.trim() || j.finalText.length > 1800) || j.finalMediaCount !== void 0 && (!Number.isSafeInteger(j.finalMediaCount) || j.finalMediaCount < 0 || j.finalMediaCount > 4)) throw fault2("STATE_INVALID", "\u53D1\u9001\u72B6\u6001\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
+      if (!j || !identifier(j.id) || !STATES.has(j.state) || !Number.isSafeInteger(j.createdAt) || j.createdAt < 0 || j.taskId !== void 0 && !identifier(j.taskId) || j.errorDetail !== void 0 && (typeof j.errorDetail !== "string" || j.errorDetail.length > 300) || j.finalFingerprint !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalFingerprint) || j.finalCatalogKey !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalCatalogKey) || j.finalText !== void 0 && (typeof j.finalText !== "string" || !j.finalText.trim() || j.finalText.length > 1800) || j.finalMediaCount !== void 0 && (!Number.isSafeInteger(j.finalMediaCount) || j.finalMediaCount < 0 || j.finalMediaCount > 4)) throw fault2("STATE_INVALID", "\u53D1\u9001\u72B6\u6001\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
       if (!j.legacy && (!identifier(j.appId) || !["group", "c2c"].includes(j.chatType) || !identifier(j.senderId) || !identifier(j.messageId) || j.chatType === "group" && !identifier(j.groupId) || j.chatType === "c2c" && j.groupId !== void 0 || typeof j.finalEligible !== "boolean" || j.finalEligible && (!identifier(j.taskId) || !identifier(j.talkId)))) throw fault2("STATE_INVALID", "\u539F\u8BF7\u6C42\u7ED1\u5B9A\u635F\u574F\u3002");
       if (SEND_STATES.has(j.state) && (!j.finalFingerprint || !sendContent(j))) throw fault2("STATE_INVALID", "\u53D1\u9001\u610F\u56FE\u4E0D\u5B8C\u6574\uFF0C\u672A\u91CD\u653E\u3002");
     }
@@ -493,10 +527,16 @@
       this.localGateway.recentEvents.push({ at: this.now(), type: "controller_filtered", rawEventType: type, reason: safeReason });
       if (this.localGateway.recentEvents.length > MAX_RECENT_EVENTS) this.localGateway.recentEvents = this.localGateway.recentEvents.slice(-MAX_RECENT_EVENTS);
     }
+    recordDeliveryFailure(j) {
+      const entry = { at: this.now(), type: "delivery_failed", chatType: this.chatType(j), code: j.code || "DELIVERY_FAILED", beforeSend: !j.nativeSubmissionUnknown, ...j.errorDetail ? { detail: j.errorDetail } : {} };
+      this.localGateway.recentEvents.push(entry);
+      if (this.localGateway.recentEvents.length > MAX_RECENT_EVENTS) this.localGateway.recentEvents = this.localGateway.recentEvents.slice(-MAX_RECENT_EVENTS);
+      this.host.logError?.({ botId: this.host.botId || "bot1", requestId: j.id, chatType: this.chatType(j), ...this.chatType(j) === "group" ? { groupId: j.groupId } : {}, senderId: j.senderId, state: j.state, code: j.code, beforeSend: !j.nativeSubmissionUnknown, ...j.errorDetail ? { detail: j.errorDetail } : {} });
+    }
     snapshot() {
-      return { version: PLUGIN_VERSION, connection: this.connection, connectionCode: this.connectionCode, config: this.cfg, groups: this.groups, conversationCount: this.histories.filter((h) => this.now() - h.updatedAt < this.cfg.idleMinutes * 6e4).length, gateway: mergeGatewaySnapshots(this.workerGateway, this.localGateway), jobs: this.jobs.filter((j) => j.finalEligible || j.state === "queued").concat(this.jobs.filter((j) => !j.finalEligible && j.state !== "queued").slice(-24)).reverse().map(({ id, chatType, groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery }) => {
+      return { version: PLUGIN_VERSION, connection: this.connection, connectionCode: this.connectionCode, config: this.cfg, groups: this.groups, conversationCount: this.histories.filter((h) => this.now() - h.updatedAt < this.cfg.idleMinutes * 6e4).length, gateway: mergeGatewaySnapshots(this.workerGateway, this.localGateway), jobs: this.jobs.filter((j) => j.finalEligible || j.state === "queued").concat(this.jobs.filter((j) => !j.finalEligible && j.state !== "queued").slice(-24)).reverse().map(({ id, chatType, groupId, senderId, imageCount, state, createdAt, code, errorDetail, slotReleased, finalEligible, taskId, runId, delivery }) => {
         const type = chatType === "c2c" ? "c2c" : "group";
-        return { id, chatType: type, groupId: type === "group" ? groupId : void 0, userId: type === "c2c" ? senderId : void 0, targetId: type === "c2c" ? senderId : groupId, senderId, imageCount, state, createdAt, code, slotReleased, finalEligible, taskId, runId, delivery, mode: "member" };
+        return { id, chatType: type, groupId: type === "group" ? groupId : void 0, userId: type === "c2c" ? senderId : void 0, targetId: type === "c2c" ? senderId : groupId, senderId, imageCount, state, createdAt, code, ...errorDetail ? { errorDetail } : {}, slotReleased, finalEligible, taskId, runId, delivery, mode: "member" };
       }) };
     }
     changed() {
@@ -1020,14 +1060,34 @@
       } catch (e) {
         if (j.code === "SESSION_RESET") throw e;
         if (j.state !== "cancelled" && j.state !== "failed") {
-          j.nativeSubmissionUnknown = j.state === "sending" && !e.beforeSend;
-          j.state = j.nativeSubmissionUnknown ? "uncertain" : "failed";
-          j.blockMember = !!j.nativeSubmissionUnknown;
-          j.code = e.code || "DELIVERY_UNCERTAIN";
+          const unknown = j.state === "sending" && !e?.beforeSend;
+          j.nativeSubmissionUnknown = unknown;
+          j.state = unknown ? "uncertain" : "failed";
+          j.blockMember = !!unknown;
+          const rawCode = typeof e?.code === "string" && e.code.trim() ? e.code.trim() : "";
+          j.code = rawCode || (unknown ? "DELIVERY_UNCERTAIN" : "DELIVERY_FAILED");
+          const detail = sanitizeErrorDetail(e?.message);
+          if (detail) j.errorDetail = detail;
+          else delete j.errorDetail;
           j.finalEligible = false;
           delete j.text;
           await this.save();
-          if (j.quiet) this.host.warnQuiet?.();
+          this.recordDeliveryFailure(j);
+          if (unknown) {
+            if (j.quiet) this.host.warnQuiet?.();
+          } else if (!["SESSION_RESET", "PRIVATE_ADMIN_REVOKED"].includes(j.code)) {
+            this.host.notifyBeforeSendFailure?.({
+              botId: this.host.botId || "bot1",
+              chatType: this.chatType(j),
+              groupId: j.groupId,
+              groupLabel: this.chatType(j) === "group" ? this.groupConfig(j.groupId)?.label || "" : "",
+              senderId: j.senderId,
+              requestId: j.id,
+              code: j.code,
+              detail: j.errorDetail || "",
+              quiet: j.quiet === true
+            });
+          }
         }
       } finally {
         this.targetFlight = null;
@@ -1049,7 +1109,7 @@
       const policy = this.outboundPolicyFor(j);
       const isGroup = this.chatType(j) === "group";
       const allowLan = isGroup ? lanDownloadAllowed(this.groupConfig(j.groupId)) : false;
-      const common = { request_id: j.id, chat_type: this.chatType(j), sender_id: j.senderId, state: j.state, code: j.code, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles, allow_lan_download: allowLan, ...isGroup && typeof this.host.lanEnabled === "function" ? { lan_download_enabled: allowLan && this.host.lanEnabled() } : {} };
+      const common = { request_id: j.id, chat_type: this.chatType(j), sender_id: j.senderId, state: j.state, code: j.code, ...j.errorDetail ? { error_detail: j.errorDetail } : {}, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles, allow_lan_download: allowLan, ...isGroup && typeof this.host.lanEnabled === "function" ? { lan_download_enabled: allowLan && this.host.lanEnabled() } : {} };
       return this.chatType(j) === "c2c" ? { ...common, user_openid: j.senderId } : { ...common, group_id: j.groupId };
     }
     outboundPolicyFor(j) {
@@ -1179,6 +1239,7 @@
         delete j.finalText;
         delete j.finalMediaCount;
         delete j.code;
+        delete j.errorDetail;
         delete j.blockMember;
         delete j.priorSentItems;
         const h = this.talkFor(j);
@@ -1809,14 +1870,6 @@
     }
   };
 
-  // src/host-task.mjs
-  async function getHostTask(taskId) {
-    const result = await cindy.send({ type: "tasks-request", kind: "get", taskId });
-    if (result?.ok === true) return result.data;
-    const code = result?.ok === false && typeof result.error?.code === "string" ? result.error.code : "SOURCE_UNCERTAIN";
-    throw fault2(code, result?.error?.message || "\u5BBF\u4E3B\u4EFB\u52A1\u6765\u6E90\u67E5\u8BE2\u672A\u786E\u8BA4\u3002");
-  }
-
   // src/usage-ledger.mjs
   var ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
   var MAX_OWNERS = 1e4;
@@ -2287,26 +2340,65 @@ ${list}`.slice(0, MAX_QQ_TEXT);
   };
   var beforeSendFault = (code, message) => Object.assign(fault2(code, message), { beforeSend: true });
   var quietSubmittingTasks = /* @__PURE__ */ new Set();
-  var quietNoticeTimer;
-  var quietNoticePending = false;
-  async function warnQuiet() {
-    if (quietNoticeTimer !== void 0) {
-      quietNoticePending = true;
+  var ownerNoticeTimer;
+  var ownerNoticeInFlight = false;
+  var pendingOwnerNotice = null;
+  function sanitizeNotifyText(text) {
+    if (typeof text !== "string") return "";
+    const cleaned = text.replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, " ").replace(/[ \t]+/g, " ").trim();
+    if (!cleaned) return "";
+    return cleaned.length > 200 ? cleaned.slice(0, 199) + "\u2026" : cleaned;
+  }
+  function queuePendingNotice(tone, text) {
+    if (pendingOwnerNotice?.tone === "error" && tone !== "error") return;
+    pendingOwnerNotice = { tone, text };
+  }
+  async function sendOwnerNotice(tone, rawText) {
+    const text = sanitizeNotifyText(rawText);
+    if (!text) return;
+    if (ownerNoticeInFlight || ownerNoticeTimer !== void 0) {
+      queuePendingNotice(tone, text);
       return;
     }
+    ownerNoticeInFlight = true;
     try {
-      const result = await cindy.send({ type: "notify", tone: "warning", text: "QQ \u7FA4\u6D88\u606F\u9700\u8981\u5904\u7406\uFF0C\u8BF7\u67E5\u770B QQ \u7FA4\u4F19\u4F34\u72B6\u6001\u6216\u63D2\u4EF6\u8BE6\u60C5\u7684\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u3002" });
-      if (result?.ok === false && typeof result.message === "string" && result.message.startsWith("\u63D0\u793A\u8FC7\u4E8E\u9891\u7E41")) quietNoticePending = true;
+      const result = await cindy.send({ type: "notify", tone, text });
+      if (result?.ok === false && typeof result.message === "string" && result.message.startsWith("\u63D0\u793A\u8FC7\u4E8E\u9891\u7E41")) {
+        queuePendingNotice(tone, text);
+      }
     } catch {
       return;
+    } finally {
+      ownerNoticeInFlight = false;
     }
-    quietNoticeTimer = setTimeout(() => {
-      quietNoticeTimer = void 0;
-      if (quietNoticePending) {
-        quietNoticePending = false;
-        void warnQuiet();
+    ownerNoticeTimer = setTimeout(() => {
+      ownerNoticeTimer = void 0;
+      if (pendingOwnerNotice) {
+        const next = pendingOwnerNotice;
+        pendingOwnerNotice = null;
+        void sendOwnerNotice(next.tone, next.text);
       }
     }, 5100);
+  }
+  function warnQuiet() {
+    return sendOwnerNotice("warning", "QQ \u7FA4\u6D88\u606F\u9700\u8981\u5904\u7406\uFF0C\u8BF7\u67E5\u770B QQ \u7FA4\u4F19\u4F34\u72B6\u6001\u6216\u63D2\u4EF6\u8BE6\u60C5\u7684\u300C\u540E\u53F0\u4EFB\u52A1\u300D\u3002");
+  }
+  function notifyBeforeSendFailure(info) {
+    const bot = controller.config.bots.find((b) => b.id === info?.botId);
+    const botName = bot?.name || info?.botId || "bot1";
+    const target = info?.chatType === "c2c" ? "\u79C1\u804A" : "\u7FA4 " + (info?.groupLabel || (typeof info?.groupId === "string" ? info.groupId.slice(0, 8) : "\u672A\u77E5"));
+    const code = info?.code || "DELIVERY_FAILED";
+    const detail = sanitizeErrorDetail(info?.detail, 120);
+    const text = `QQ \u6D88\u606F\u6295\u9012\u524D\u5931\u8D25\uFF08${botName} \xB7 ${target}\uFF09\uFF1A${code}${detail ? " \u2014 " + detail : ""}`;
+    return sendOwnerNotice("error", text);
+  }
+  function logDeliveryError(entry) {
+    if (typeof console !== "undefined" && typeof console.error === "function") {
+      try {
+        console.error("[qq-companion-bot] delivery failed", JSON.stringify(entry));
+      } catch {
+      }
+    }
   }
   async function quietProject(projectId) {
     const caps = await cindy.tasks.capabilities();
@@ -2335,17 +2427,14 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       }
     }
     if (task) {
-      const caps = await cindy.tasks.capabilities();
-      if (!caps.operations?.includes("setModel") || typeof cindy.tasks.setModel !== "function") throw Object.assign(fault2("HOST_UNSUPPORTED", "\u5BBF\u4E3B\u7F3A\u5C11\u7FA4\u6A21\u578B\u540C\u6B65\u80FD\u529B\u3002"), { beforeSend: true });
-      try {
-        const selected = await cindy.tasks.setModel({ taskId: task.taskId, expectedRevision: task.revision, route: params.route });
-        task = selected.task;
+      if (!routeMatchesTask(task, params.route)) {
+        const caps = await cindy.tasks.capabilities();
+        if (!caps.operations?.includes("setModel") || typeof cindy.tasks.setModel !== "function") throw beforeSendFault("HOST_UNSUPPORTED", "\u5BBF\u4E3B\u7F3A\u5C11\u7FA4\u6A21\u578B\u540C\u6B65\u80FD\u529B\u3002");
+        const selected = await setHostTaskModel({ taskId: task.taskId, expectedRevision: task.revision, route: params.route });
+        task = selected?.task;
         assertCurrent();
-      } catch (error2) {
-        error2.beforeSend = true;
-        throw error2;
       }
-      if (!task || task.taskId !== params.taskId) throw Object.assign(fault2("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u56DE\u6267\u4E0D\u5339\u914D\u3002"), { beforeSend: true });
+      if (!task || task.taskId !== params.taskId) throw beforeSendFault("TASK_SOURCE_CONFLICT", "\u4EFB\u52A1\u56DE\u6267\u4E0D\u5339\u914D\u3002");
       if (params.quiet && task.hidden !== true) throw beforeSendFault("TARGET_NOT_HIDDEN", "\u4EFB\u52A1\u5DF2\u663E\u793A\u5230\u5217\u8868\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u7FA4\u6D88\u606F\u3002");
       if (params.chatType === "group") void usageLedger.bindSession(task.taskId, { botId: params.botId, groupId: params.groupId, senderId: params.senderId }, true);
       const sendTaskQueue = async (targetTask) => {
@@ -2391,7 +2480,13 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       const imProject = await quietProject(params.projectId);
       assertCurrent();
       const imOverride = { route: params.route, ...params.quietPermission && params.quietPermission !== "follow" ? { permissionMode: params.quietPermission, ...params.quietGrant ? { permissionGrant: params.quietGrant } : {} } : {} };
-      const created = await cindy.tasks.create({ requestKey: params.requestKey + "-task", title: "QQ \u6210\u5458\u8FDE\u7EED\u4F1A\u8BDD", hidden: true, imProject, imOverride });
+      let created;
+      try {
+        created = await cindy.tasks.create({ requestKey: params.requestKey + "-task", title: "QQ \u6210\u5458\u8FDE\u7EED\u4F1A\u8BDD", hidden: true, imProject, imOverride });
+      } catch (error2) {
+        error2.beforeSend = true;
+        throw error2;
+      }
       assertCurrent();
       if (!created?.taskId || created.hidden !== true || !Number.isInteger(created.revision)) throw beforeSendFault("TARGET_NOT_HIDDEN", "\u672A\u53D6\u5F97\u540E\u53F0\u4EFB\u52A1\uFF0C\u7FA4\u6D88\u606F\u5C1A\u672A\u6295\u9012\u3002");
       await recordSource(created.taskId);
@@ -2649,6 +2744,8 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     defaultSupport,
     imageSupport,
     warnQuiet,
+    notifyBeforeSendFailure,
+    logError: logDeliveryError,
     observeName: (groupId, senderId, name) => usageLedger.observeName(id, groupId, senderId, name),
     onGroupObserved: () => {
       void syncLanConfig();

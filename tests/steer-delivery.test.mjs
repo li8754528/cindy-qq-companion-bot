@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {runtime,configuration,route} from './runtime-fixture.mjs';
+import {routeMatchesTask,sanitizeErrorDetail} from '../src/host-task.mjs';
 
 const jobs=async h=>(await h.tool('get_status',{session_context:{session_id:'owner'}})).result.bots[0].jobs;
 
-test('visible group and private followups steer the existing task after syncing model without passing route',async()=>{
+test('visible group and private followups skip redundant setModel when task route is unchanged, and sync when route drifts',async()=>{
   const config=structuredClone(configuration);
   config.bots[0].privateChat={enabled:true,projectId:'C:/private',route:{...route,model:'private-model'},allowSendImages:true,allowSendFiles:true,adminOpenids:[]};
   const h=await runtime({config});
@@ -19,8 +20,17 @@ test('visible group and private followups steer the existing task after syncing 
   assert.equal(steerCall.req.delivery,'steer');
   assert.equal(steerCall.req.route,undefined);
   assert.equal(steerCall.req.attachments.length,1);
-  assert.equal(h.calls.filter(c=>c.kind==='set-model'&&c.req.taskId===first.taskId).length,1);
+  // Route unchanged: skips redundant setModel round-trip.
+  assert.equal(h.calls.filter(c=>c.kind==='set-model'&&c.req.taskId===first.taskId).length,0);
   assert.equal((await h.reply(second,'追问回答')).ok,true);
+
+  // Simulate manual model switch in Cindy UI: followup must sync route via setModel once.
+  h.tasks.get(first.taskId).resolvedConfig={...route,model:'manual-override-model'};
+  const third=await h.receive('g-3','漂移后追问');
+  assert.equal(third.taskId,first.taskId);
+  assert.equal(third.state,'waiting');
+  assert.equal(h.calls.filter(c=>c.kind==='set-model'&&c.req.taskId===first.taskId).length,1);
+  assert.equal((await h.reply(third,'同步后回答')).ok,true);
 
   await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-1',senderId:'admin-1',timestamp:new Date(h.clock.now).toISOString(),text:'私聊1'});
   await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-2',senderId:'admin-1',timestamp:new Date(h.clock.now).toISOString(),text:'私聊2'});
@@ -128,4 +138,91 @@ test('self-check recovers an uncertain task-target followup from exact accepted 
   assert.equal(recovered.finalEligible,true);
   assert.equal(h.calls.filter(c=>c.kind==='target-task').length,1);
   assert.equal((await h.reply(recovered,'自检恢复回答')).ok,true);
+});
+
+test('routeMatchesTask handles resolvedConfig normalization, modelGroup, and remote device differences',()=>{
+  const base={agentKind:'cc',providerId:'xai-1',model:'xai/grok-4.7',effort:'xhigh',fastMode:false};
+  assert.equal(routeMatchesTask({resolvedConfig:{...base,agentKind:'claude-code'}},base),true);
+  assert.equal(routeMatchesTask({resolvedConfig:{...base,agentDeviceId:'local'}},base),true);
+  assert.equal(routeMatchesTask({resolvedConfig:{...base,effort:'high'}},base),false);
+  assert.equal(routeMatchesTask({resolvedConfig:{...base,fastMode:true}},base),false);
+  assert.equal(routeMatchesTask({resolvedConfig:{...base,agentDeviceId:'dev-2'}},base),false);
+  assert.equal(routeMatchesTask({resolvedConfig:base},{...base,modelGroup:'smart-group'}),false);
+  assert.equal(routeMatchesTask({taskId:'t1'},base),false);
+  assert.equal(sanitizeErrorDetail('  API error:\n502\tupstream unreachable  '), 'API error: 502 upstream unreachable');
+});
+
+test('smart route with modelGroup still calls setModel on followup',async()=>{
+  const config=structuredClone(configuration);
+  config.bots[0].groups[0].route={...route,modelGroup:'smart-coding'};
+  const h=await runtime({config});
+  const first=await h.receive('mg-1','首问');
+  const second=await h.receive('mg-2','追问');
+  assert.equal(second.taskId,first.taskId);
+  assert.equal(h.calls.filter(c=>c.kind==='set-model'&&c.req.taskId===first.taskId).length,1);
+});
+
+test('before-send setModel failure records real error info, notifies owner, and does not misclassify as DELIVERY_UNCERTAIN',async()=>{
+  const config=structuredClone(configuration);
+  config.bots[0].groups[0].label='核心测试群';
+  const h=await runtime({config});
+  const first=await h.receive('err-1','初始问题');
+  // Force route drift so setModel executes, then fail setModel without a host error.code.
+  h.tasks.get(first.taskId).resolvedConfig={...route,model:'drifted-model'};
+  h.failures.setModel=()=>{throw new Error('API error: 502 upstream unreachable: TypeError: fetch failed · model not changed');};
+  await h.receive('err-2','SECRET_USER_QUESTION_DO_NOT_LEAK');
+
+  const status=(await h.tool('get_status',{session_context:{session_id:'owner'}})).result;
+  const failed=status.bots[0].jobs.find(j=>j.state==='failed');
+  assert.ok(failed);
+  assert.equal(failed.code,'MODEL_SYNC_FAILED');
+  assert.match(failed.errorDetail,/502 upstream unreachable/);
+  assert.ok(!failed.errorDetail.includes('SECRET_USER_QUESTION_DO_NOT_LEAK'));
+
+  // Diagnostic event and console error log capture real error info without leaking question text.
+  const diagEvent=status.bots[0].gateway.recentEvents.find(ev=>ev.type==='delivery_failed');
+  assert.ok(diagEvent);
+  assert.equal(diagEvent.code,'MODEL_SYNC_FAILED');
+  assert.equal(diagEvent.beforeSend,true);
+  assert.match(diagEvent.detail,/502 upstream unreachable/);
+  assert.ok(h.consoleErrors.some(args=>JSON.stringify(args).includes('502 upstream unreachable')));
+  assert.ok(!JSON.stringify(h.consoleErrors).includes('SECRET_USER_QUESTION_DO_NOT_LEAK'));
+
+  // Owner receives a Cindy notify toast with real error details, never silent.
+  const notices=h.results.filter(x=>x.type==='notify');
+  assert.equal(notices.length,1);
+  assert.equal(notices[0].tone,'error');
+  assert.match(notices[0].text,/技术答疑/);
+  assert.match(notices[0].text,/核心测试群/);
+  assert.match(notices[0].text,/MODEL_SYNC_FAILED/);
+  assert.match(notices[0].text,/502 upstream unreachable/);
+  assert.ok(notices[0].text.length<=200);
+  assert.ok(!notices[0].text.includes('SECRET_USER_QUESTION_DO_NOT_LEAK'));
+
+  // Persisted errorDetail survives restart cleanly and never blocks subsequent questions.
+  h.failures.setModel=null;
+  const reboot=await runtime({disk:h.disk,tasks:h.tasks,receipts:h.receipts,runs:h.runs,config,now:h.clock.now+100});
+  const rebootStatus=(await reboot.tool('get_status',{session_context:{session_id:'owner'}})).result;
+  assert.equal(rebootStatus.bootError,null);
+  const persistedFailed=rebootStatus.bots[0].jobs.find(j=>j.id===failed.id);
+  assert.equal(persistedFailed.code,'MODEL_SYNC_FAILED');
+  assert.match(persistedFailed.errorDetail,/502 upstream unreachable/);
+  const next=await reboot.receive('err-3','恢复后提问');
+  assert.equal(next.state,'waiting');
+  assert.equal(next.taskId,first.taskId);
+});
+
+test('before-send project resolve failure preserves real error code and notifies owner',async()=>{
+  const h=await runtime();
+  h.failures.resolve='TARGET_UNAVAILABLE';
+  await h.receive('res-fail','项目不可用提问');
+  const status=(await h.tool('get_status',{session_context:{session_id:'owner'}})).result;
+  const failed=status.bots[0].jobs.find(j=>j.state==='failed');
+  assert.ok(failed);
+  assert.equal(failed.code,'TARGET_UNAVAILABLE');
+  assert.equal(failed.errorDetail,'fixture');
+  const notices=h.results.filter(x=>x.type==='notify');
+  assert.equal(notices.length,1);
+  assert.equal(notices[0].tone,'error');
+  assert.match(notices[0].text,/TARGET_UNAVAILABLE/);
 });

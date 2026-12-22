@@ -5,7 +5,7 @@ import { BOT_IDS, fleetConfig, lanDownloadFrom, privateAdmin, secretKey } from "
 import { collectImages } from "./image-transfer.mjs";
 import { ProactiveSender, sendErrorMessage } from "./proactive.mjs";
 import { StateStore } from './state-store.mjs';
-import { getHostTask } from './host-task.mjs';
+import { getHostTask, routeMatchesTask, sanitizeErrorDetail, setHostTaskModel } from './host-task.mjs';
 import { UsageLedger, sanitizeDisplayName } from './usage-ledger.mjs';
 const channel = new BroadcastChannel("qq-companion-bot-ui");
 async function readState(path) {
@@ -27,14 +27,62 @@ const defaultSupport = async () => {
 };
 const beforeSendFault = (code, message) => Object.assign(fault(code, message), {beforeSend:true});
 const quietSubmittingTasks = new Set();
-let quietNoticeTimer, quietNoticePending=false;
-async function warnQuiet() {
-  if(quietNoticeTimer!==undefined){quietNoticePending=true;return;}
+let ownerNoticeTimer, ownerNoticeInFlight=false, pendingOwnerNotice=null;
+function sanitizeNotifyText(text) {
+  if (typeof text !== 'string') return '';
+  const cleaned = text.replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ').replace(/[ \t]+/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned.length > 200 ? cleaned.slice(0, 199) + '…' : cleaned;
+}
+function queuePendingNotice(tone, text) {
+  if (pendingOwnerNotice?.tone === 'error' && tone !== 'error') return;
+  pendingOwnerNotice = { tone, text };
+}
+async function sendOwnerNotice(tone, rawText) {
+  const text = sanitizeNotifyText(rawText);
+  if (!text) return;
+  if (ownerNoticeInFlight || ownerNoticeTimer !== undefined) {
+    queuePendingNotice(tone, text);
+    return;
+  }
+  ownerNoticeInFlight = true;
   try {
-    const result=await cindy.send({type:'notify',tone:'warning',text:'QQ 群消息需要处理，请查看 QQ 群伙伴状态或插件详情的「后台任务」。'});
-    if(result?.ok===false && typeof result.message==='string' && result.message.startsWith('提示过于频繁'))quietNoticePending=true;
-  } catch { return; }
-  quietNoticeTimer=setTimeout(()=>{quietNoticeTimer=undefined;if(quietNoticePending){quietNoticePending=false;void warnQuiet();}},5100);
+    const result = await cindy.send({ type: 'notify', tone, text });
+    if (result?.ok === false && typeof result.message === 'string' && result.message.startsWith('提示过于频繁')) {
+      queuePendingNotice(tone, text);
+    }
+  } catch {
+    return;
+  } finally {
+    ownerNoticeInFlight = false;
+  }
+  ownerNoticeTimer = setTimeout(() => {
+    ownerNoticeTimer = undefined;
+    if (pendingOwnerNotice) {
+      const next = pendingOwnerNotice;
+      pendingOwnerNotice = null;
+      void sendOwnerNotice(next.tone, next.text);
+    }
+  }, 5100);
+}
+function warnQuiet() {
+  return sendOwnerNotice('warning', 'QQ 群消息需要处理，请查看 QQ 群伙伴状态或插件详情的「后台任务」。');
+}
+function notifyBeforeSendFailure(info) {
+  const bot = controller.config.bots.find(b => b.id === info?.botId);
+  const botName = bot?.name || info?.botId || 'bot1';
+  const target = info?.chatType === 'c2c'
+    ? '私聊'
+    : ('群 ' + (info?.groupLabel || (typeof info?.groupId === 'string' ? info.groupId.slice(0, 8) : '未知')));
+  const code = info?.code || 'DELIVERY_FAILED';
+  const detail = sanitizeErrorDetail(info?.detail, 120);
+  const text = `QQ 消息投递前失败（${botName} · ${target}）：${code}${detail ? ' — ' + detail : ''}`;
+  return sendOwnerNotice('error', text);
+}
+function logDeliveryError(entry) {
+  if (typeof console !== 'undefined' && typeof console.error === 'function') {
+    try { console.error('[qq-companion-bot] delivery failed', JSON.stringify(entry)); } catch {}
+  }
 }
 async function quietProject(projectId) {
   const caps = await cindy.tasks.capabilities();
@@ -57,11 +105,14 @@ async function sendQuestion(params, assertCurrent) {
     if(task.status!=='active'||(params.quiet && task.hidden!==true))task=null;
   } catch(error) {if(error.code==='TASK_NOT_FOUND')task=null;else {error.beforeSend=true;throw error;}}
   if(task) {
-    const caps=await cindy.tasks.capabilities();
-    if(!caps.operations?.includes('setModel')||typeof cindy.tasks.setModel!=='function')throw Object.assign(fault('HOST_UNSUPPORTED','宿主缺少群模型同步能力。'),{beforeSend:true});
-    try {const selected=await cindy.tasks.setModel({taskId:task.taskId,expectedRevision:task.revision,route:params.route});task=selected.task;assertCurrent();}
-    catch(error) {error.beforeSend=true;throw error;}
-    if(!task||task.taskId!==params.taskId)throw Object.assign(fault('TASK_SOURCE_CONFLICT','任务回执不匹配。'),{beforeSend:true});
+    if(!routeMatchesTask(task, params.route)) {
+      const caps=await cindy.tasks.capabilities();
+      if(!caps.operations?.includes('setModel')||typeof cindy.tasks.setModel!=='function')throw beforeSendFault('HOST_UNSUPPORTED','宿主缺少群模型同步能力。');
+      const selected=await setHostTaskModel({taskId:task.taskId,expectedRevision:task.revision,route:params.route});
+      task=selected?.task;
+      assertCurrent();
+    }
+    if(!task||task.taskId!==params.taskId)throw beforeSendFault('TASK_SOURCE_CONFLICT','任务回执不匹配。');
     if(params.quiet && task.hidden!==true)throw beforeSendFault('TARGET_NOT_HIDDEN','任务已显示到列表，请重新发送群消息。');
     if(params.chatType==='group')void usageLedger.bindSession(task.taskId,{botId:params.botId,groupId:params.groupId,senderId:params.senderId},true);
     const sendTaskQueue=async targetTask=>{
@@ -93,7 +144,9 @@ async function sendQuestion(params, assertCurrent) {
   if(params.quiet) {
     const imProject=await quietProject(params.projectId);assertCurrent();
     const imOverride={route:params.route,...(params.quietPermission&&params.quietPermission!=='follow'?{permissionMode:params.quietPermission,...(params.quietGrant?{permissionGrant:params.quietGrant}:{})}:{})};
-    const created=await cindy.tasks.create({requestKey:params.requestKey+'-task',title:'QQ 成员连续会话',hidden:true,imProject,imOverride});
+    let created;
+    try {created=await cindy.tasks.create({requestKey:params.requestKey+'-task',title:'QQ 成员连续会话',hidden:true,imProject,imOverride});}
+    catch(error) {error.beforeSend=true;throw error;}
     assertCurrent();
     if(!created?.taskId||created.hidden!==true||!Number.isInteger(created.revision))throw beforeSendFault('TARGET_NOT_HIDDEN','未取得后台任务，群消息尚未投递。');
     await recordSource(created.taskId);assertCurrent();
@@ -276,7 +329,7 @@ async function recordSource(id){if(typeof id!=='string'||!id||id.length>160)thro
 const controller = new BridgeFleet({forBot:id=>({
   botId:id,read:()=>stores.get(id).read(),write:state=>stores.get(id).write(state),
   resolve:projectId=>cindy.targets.resolve({target:{kind:'project',id:projectId}}),
-  send:sendQuestion,defaultSupport,imageSupport,warnQuiet,
+  send:sendQuestion,defaultSupport,imageSupport,warnQuiet,notifyBeforeSendFailure,logError:logDeliveryError,
   observeName:(groupId,senderId,name)=>usageLedger.observeName(id,groupId,senderId,name),
   onGroupObserved:()=>{void syncLanConfig();},
   lanEnabled:()=>controller.config.lanDownload?.enabled!==false&&(lanStatus?lanStatus.running===true:true),
