@@ -7827,6 +7827,7 @@ function createSdkLogger(bridge2, isCurrent) {
 }
 var GROUP_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
 var REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+var QQ_AT_TAG_RE = /<\/?qqbot-at-[a-z0-9_-]*\b/i;
 var normalizeMedia = (value, code) => {
   if (value === void 0) return [];
   if (!Array.isArray(value) || value.length > 4) throw fault2(code, "\u9644\u4EF6\u6570\u91CF\u65E0\u6548\uFF0C\u672A\u53D1\u9001\u3002");
@@ -7982,7 +7983,7 @@ var QQClientBridge = class {
       }
       const rawName = typeof msg.senderName === "string" && msg.senderName.trim() ? msg.senderName : typeof msg.raw?.author?.member_nickname === "string" && msg.raw.author.member_nickname.trim() ? msg.raw.author.member_nickname : typeof msg.raw?.author?.username === "string" ? msg.raw.author.username : "";
       const senderName = rawName.replace(/[\u0000-\u001f\u007f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
-      this.notify("qq/message", { appId: params.appId, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...chatType === "group" ? { groupId: msg.groupOpenid } : {}, senderId: msg.senderId, ...senderName ? { senderName } : {}, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === "string" && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : void 0, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
+      this.notify("qq/message", { appId: params.appId, sandbox: this.sandbox, epoch: this.epoch, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...chatType === "group" ? { groupId: msg.groupOpenid } : {}, senderId: msg.senderId, ...senderName ? { senderName } : {}, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === "string" && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : void 0, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
     });
     this.emitGateway();
     this.status("connecting");
@@ -8102,33 +8103,96 @@ var QQClientBridge = class {
     return sweepHandoffCopies(this.storageCall(), { inflight: this.inFlightHandoffRefs, now: Date.now(), maxAgeMs });
   }
   async sendGroup(params) {
-    if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch) throw fault2("QQ_NOT_CONNECTED", "QQ \u8FDE\u63A5\u4E0D\u53EF\u7528\u6216\u5DF2\u66F4\u6362\u3002");
+    if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch || params.sandbox !== void 0 && !!params.sandbox !== !!this.sandbox) throw fault2("QQ_NOT_CONNECTED", "QQ \u8FDE\u63A5\u4E0D\u53EF\u7528\u6216\u5DF2\u66F4\u6362\u3002");
     if (typeof params.groupId !== "string" || !GROUP_ID_RE.test(params.groupId) || typeof params.requestId !== "string" || !REQUEST_ID_RE.test(params.requestId) || params.text !== void 0 && typeof params.text !== "string") throw fault2("INVALID_GROUP_MESSAGE", "\u4E3B\u52A8\u6D88\u606F\u53C2\u6570\u4E0D\u6B63\u786E\u3002");
+    const mentionAll = params.mentionAll === void 0 ? false : params.mentionAll;
+    if (typeof mentionAll !== "boolean") throw fault2("INVALID_GROUP_MESSAGE", "\u4E3B\u52A8\u6D88\u606F @ \u53C2\u6570\u4E0D\u6B63\u786E\u3002");
+    const mentionOpenids = [];
+    if (params.mentionOpenids !== void 0) {
+      if (!Array.isArray(params.mentionOpenids) || params.mentionOpenids.length > 5) throw fault2("INVALID_GROUP_MESSAGE", "\u4E3B\u52A8\u6D88\u606F @ \u6210\u5458\u6570\u91CF\u4E0D\u80FD\u8D85\u8FC7 5 \u4EBA\u3002");
+      const seen = /* @__PURE__ */ new Set();
+      for (const raw of params.mentionOpenids) {
+        if (typeof raw !== "string" || !GROUP_ID_RE.test(raw)) throw fault2("INVALID_GROUP_MESSAGE", "\u4E3B\u52A8\u6D88\u606F @ \u6210\u5458\u6807\u8BC6\u65E0\u6548\u3002");
+        if (!seen.has(raw)) {
+          seen.add(raw);
+          mentionOpenids.push(raw);
+        }
+      }
+    }
+    const hasMentions = mentionAll || mentionOpenids.length > 0;
     const text = params.text ?? "";
     if (text.length > 1800) throw fault2("INVALID_GROUP_MESSAGE", "\u4E3B\u52A8\u6D88\u606F\u53C2\u6570\u4E0D\u6B63\u786E\u3002");
+    if (QQ_AT_TAG_RE.test(text)) throw fault2("INVALID_GROUP_MESSAGE", "\u8BF7\u52FF\u5728 text \u4E2D\u76F4\u63A5\u4E66\u5199 <qqbot-at-*> \u6807\u7B7E\u3002");
+    if (hasMentions && !text.trim()) throw fault2("INVALID_GROUP_MESSAGE", "@ \u7FA4\u6210\u5458\u6216 @\u5168\u4F53\u6210\u5458 \u9700\u540C\u65F6\u63D0\u4F9B\u6587\u5B57\u5185\u5BB9\u3002");
     const media = normalizeMedia(params.media, "INVALID_GROUP_MESSAGE");
     const items = [...text.trim() ? [{ kind: "text", text }] : [], ...media];
     if (!items.length) throw fault2("INVALID_GROUP_MESSAGE", "\u8BF7\u63D0\u4F9B\u6587\u5B57\u6216\u81F3\u5C11\u4E00\u4E2A\u56FE\u7247/\u6587\u4EF6\u3002");
+    this.proactiveInFlight ??= /* @__PURE__ */ new Map();
     this.proactiveSends ??= /* @__PURE__ */ new Map();
-    const identity = JSON.stringify([text, media.map((item) => [item.kind, item.sha256, item.fileName])]);
+    const sandbox = !!this.sandbox;
+    const identity = JSON.stringify([text, media.map((item) => [item.kind, item.sha256, item.fileName]), ...hasMentions ? [{ mentionAll, mentionOpenids }] : []]);
+    const live = this.proactiveInFlight.get(params.requestId);
+    if (live) {
+      if (live.appId !== params.appId || live.sandbox !== sandbox || live.groupId !== params.groupId || live.identity !== identity) throw fault2("GROUP_MESSAGE_CONFLICT", "\u540C\u4E00\u4E3B\u52A8\u6D88\u606F\u8BF7\u6C42\u5DF2\u6709\u4E0D\u540C\u5185\u5BB9\u3002");
+      throw fault2("QQ_SEND_UNCERTAIN", "\u4E3B\u52A8\u6D88\u606F\u6B63\u5728\u53D1\u9001\u6216\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u67E5\u770B\u76EE\u6807\u7FA4\u3002");
+    }
     const old = this.proactiveSends.get(params.requestId);
     if (old) {
-      if (old.appId !== params.appId || old.groupId !== params.groupId || old.identity !== identity) throw fault2("GROUP_MESSAGE_CONFLICT", "\u540C\u4E00\u4E3B\u52A8\u6D88\u606F\u8BF7\u6C42\u5DF2\u6709\u4E0D\u540C\u5185\u5BB9\u3002");
+      if (old.appId !== params.appId || old.sandbox !== sandbox || old.groupId !== params.groupId || old.identity !== identity) throw fault2("GROUP_MESSAGE_CONFLICT", "\u540C\u4E00\u4E3B\u52A8\u6D88\u606F\u8BF7\u6C42\u5DF2\u6709\u4E0D\u540C\u5185\u5BB9\u3002");
       if (old.result) return old.result;
       throw fault2("QQ_SEND_UNCERTAIN", "\u4E3B\u52A8\u6D88\u606F\u6B63\u5728\u53D1\u9001\u6216\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u67E5\u770B\u76EE\u6807\u7FA4\u3002");
     }
     const bot = this.client, generation = this.generation;
-    const record = { appId: params.appId, groupId: params.groupId, identity };
-    this.proactiveSends.set(params.requestId, record);
+    const record = { appId: params.appId, sandbox, groupId: params.groupId, identity };
+    this.proactiveInFlight.set(params.requestId, record);
     const sentItems = [];
+    let mentionsApplied, mentionFallback;
     try {
       for (let index = 0; index < items.length; index++) {
         const item = items[index], seq = index + 1;
-        const result = item.kind === "text" ? await bot.sendText({ scope: "group", targetId: params.groupId }, item.text) : await bot.send({ target: { scope: "group", targetId: params.groupId }, msgType: 7, media: { file_info: item.fileInfo }, extra: { msg_seq: seq } });
+        let result;
+        if (item.kind === "text") {
+          if (hasMentions) {
+            const mentionTags = [
+              ...mentionAll ? ["<qqbot-at-everyone />"] : [],
+              ...mentionOpenids.map((id) => `<qqbot-at-user id="${id}" />`)
+            ];
+            const markdownContent = `${mentionTags.join(" ")} ${item.text}`;
+            const targetPath = "/v2/groups/" + params.groupId + "/messages";
+            try {
+              result = await bot.send({
+                target: { scope: "group", targetId: params.groupId },
+                msgType: 2,
+                markdown: { content: markdownContent },
+                extra: { msg_seq: seq }
+              });
+              mentionsApplied = true;
+            } catch (textError) {
+              if (this.client === bot && generation === this.generation && isUrlRejected(textError, targetPath)) {
+                result = await bot.sendText({ scope: "group", targetId: params.groupId }, item.text);
+                mentionsApplied = false;
+                mentionFallback = "plain_text_url_rejected";
+              } else {
+                throw textError;
+              }
+            }
+          } else {
+            result = await bot.sendText({ scope: "group", targetId: params.groupId }, item.text);
+          }
+        } else {
+          result = await bot.send({ target: { scope: "group", targetId: params.groupId }, msgType: 7, media: { file_info: item.fileInfo }, extra: { msg_seq: seq } });
+        }
         if (this.client !== bot || generation !== this.generation || typeof result?.id !== "string" || !result.id || result.id.length > 512) throw fault2("QQ_SEND_UNCERTAIN", "QQ \u672A\u786E\u8BA4\u4E3B\u52A8\u6D88\u606F\u53D1\u9001\u3002");
         sentItems.push(sentDescriptor(item.kind, result));
       }
-      record.result = { sent: true, messageId: sentItems[0].messageId, ...sentItems.length > 1 ? { messageIds: sentItems.map((item) => item.messageId) } : {}, sentItems, ...typeof sentItems[0].timestamp === "string" ? { timestamp: sentItems[0].timestamp } : {} };
+      record.result = {
+        sent: true,
+        messageId: sentItems[0].messageId,
+        ...sentItems.length > 1 ? { messageIds: sentItems.map((item) => item.messageId) } : {},
+        sentItems,
+        ...hasMentions ? { mentionsApplied: mentionsApplied !== false, ...mentionFallback ? { mentionFallback } : {} } : {},
+        ...typeof sentItems[0].timestamp === "string" ? { timestamp: sentItems[0].timestamp } : {}
+      };
       return record.result;
     } catch (error) {
       const explicit = Number.isInteger(error?.httpStatus) && error.httpStatus >= 400 && error.httpStatus < 500;
@@ -8138,6 +8202,8 @@ var QQClientBridge = class {
       }
       throw fault2("QQ_SEND_UNCERTAIN", "\u4E3B\u52A8\u6D88\u606F\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u67E5\u770B\u76EE\u6807\u7FA4\uFF1B\u4E0D\u8981\u81EA\u52A8\u91CD\u53D1\u3002");
     } finally {
+      this.proactiveInFlight.delete(params.requestId);
+      this.proactiveSends.set(params.requestId, record);
       if (this.proactiveSends.size > 200) this.proactiveSends.delete(this.proactiveSends.keys().next().value);
     }
   }

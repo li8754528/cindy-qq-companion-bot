@@ -1,12 +1,15 @@
 import { fault } from './controller.mjs';
 
 const ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
+const APP_ID_RE = /^\d{4,30}$/;
 const MAX_OWNERS = 10000;
 const MAX_MEMBERS = 5000;
+const MAX_COMMITTED_COMMANDS = 500;
 const MAX_DAILY_KEYS = 62;
 const MAX_MONTHLY_KEYS = 24;
 const MAX_SEEN_USAGE_IDS = 4096;
 const MAX_QQ_TEXT = 1800;
+const SEEN_FLUSH_INTERVAL_MS = 5 * 60 * 1000;
 
 export function nonNegInt(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : 0;
@@ -102,6 +105,14 @@ function memberKey(botId, groupId, senderId) {
   return `${botId}:${groupId}:${senderId}`;
 }
 
+function identityMemberKey(botId, appId, sandbox, groupId, senderId) {
+  return `${botId}:${appId}:${sandbox ? 1 : 0}:${groupId}:${senderId}`;
+}
+
+function validIdentity(identity) {
+  return !!identity && typeof identity.appId === 'string' && APP_ID_RE.test(identity.appId);
+}
+
 function pruneMapKeys(obj, maxKeys) {
   const keys = Object.keys(obj);
   if (keys.length <= maxKeys) return obj;
@@ -124,7 +135,7 @@ const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_RE = /^\d{4}-\d{2}$/;
 
 function normalizeStored(raw) {
-  if (!raw) return { schema: 1, owners: {}, members: {}, names: {} };
+  if (!raw) return { schema: 1, owners: {}, members: {}, names: {}, seen: {}, committedCommands: {} };
   if (raw.schema !== 1 || typeof raw !== 'object') {
     throw fault('USAGE_STATE_UNSUPPORTED', '用量统计数据版本不兼容，已保留原文件。');
   }
@@ -178,22 +189,61 @@ function normalizeStored(raw) {
       const alias = sanitizeDisplayName(entry.alias);
       const observed = sanitizeDisplayName(entry.observed);
       if (!alias && !observed) continue;
+      const hasIdentity = typeof entry.appId === 'string' && APP_ID_RE.test(entry.appId) && typeof entry.sandbox === 'boolean';
       names[key] = {
         ...(alias ? { alias } : {}),
         ...(observed ? { observed } : {}),
+        ...(hasIdentity ? { appId: entry.appId, sandbox: entry.sandbox } : {}),
         updatedAt: Number.isSafeInteger(entry.updatedAt) && entry.updatedAt >= 0 ? entry.updatedAt : 0,
       };
     }
   }
-  return { schema: 1, owners, members, names };
+  const seen = {};
+  if (raw.seen && typeof raw.seen === 'object' && !Array.isArray(raw.seen)) {
+    for (const [key, entry] of Object.entries(raw.seen)) {
+      const parts = key.split(':');
+      if (parts.length !== 5 || !ID_RE.test(parts[0]) || !APP_ID_RE.test(parts[1]) || (parts[2] !== '0' && parts[2] !== '1') || !ID_RE.test(parts[3]) || !ID_RE.test(parts[4])) continue;
+      const ts = typeof entry === 'number' ? entry : entry?.ts;
+      if (!Number.isSafeInteger(ts) || ts < 0) continue;
+      const observed = typeof entry === 'object' && entry ? sanitizeDisplayName(entry.observed) : '';
+      const alias = typeof entry === 'object' && entry ? sanitizeDisplayName(entry.alias) : '';
+      seen[key] = { ts, ...(observed ? { observed } : {}), ...(alias ? { alias } : {}) };
+    }
+    const seenKeys = Object.keys(seen);
+    if (seenKeys.length > MAX_MEMBERS) {
+      seenKeys.sort((a, b) => (seen[a].ts || 0) - (seen[b].ts || 0));
+      const drop = seenKeys.length - MAX_MEMBERS;
+      for (let i = 0; i < drop; i++) delete seen[seenKeys[i]];
+    }
+  }
+  const committedCommands = {};
+  if (raw.committedCommands && typeof raw.committedCommands === 'object' && !Array.isArray(raw.committedCommands)) {
+    for (const [cmdId, entry] of Object.entries(raw.committedCommands)) {
+      if (typeof cmdId !== 'string' || cmdId.length === 0 || cmdId.length > 160) continue;
+      if (Number.isSafeInteger(entry) && entry >= 0) {
+        committedCommands[cmdId] = { ts: entry, confirmed: false };
+      } else if (entry && typeof entry === 'object' && !Array.isArray(entry) && Number.isSafeInteger(entry.ts) && entry.ts >= 0) {
+        committedCommands[cmdId] = { ts: entry.ts, confirmed: entry.confirmed === true };
+      }
+    }
+    const confirmedKeys = Object.keys(committedCommands).filter(k => committedCommands[k].confirmed === true);
+    if (confirmedKeys.length > MAX_COMMITTED_COMMANDS) {
+      const drop = confirmedKeys.length - MAX_COMMITTED_COMMANDS;
+      for (let i = 0; i < drop; i++) delete committedCommands[confirmedKeys[i]];
+    }
+  }
+  return { schema: 1, owners, members, names, seen, committedCommands };
 }
 
 export class UsageLedger {
   constructor(io) {
     this.io = io;
-    this.data = { schema: 1, owners: {}, members: {}, names: {} };
+    this.data = { schema: 1, owners: {}, members: {}, names: {}, seen: {}, committedCommands: {} };
     this.seenUsageIds = new Set();
+    this.persistedSeen = new Map();
     this.writeChain = Promise.resolve();
+    this.savingSeen = false;
+    this.seenSaveQueued = false;
     this.dirty = false;
   }
 
@@ -204,14 +254,39 @@ export class UsageLedger {
   async init() {
     const raw = await this.io.read();
     this.data = normalizeStored(raw);
+    this.persistedSeen.clear();
+    for (const [key, entry] of Object.entries(this.data.seen || {})) {
+      this.persistedSeen.set(key, entry.ts || 0);
+    }
     this.dirty = false;
   }
 
   save() {
     const snapshot = JSON.parse(JSON.stringify(this.data));
-    const run = this.writeChain.then(() => this.io.write(snapshot));
+    const run = this.writeChain.then(async () => {
+      await this.io.write(snapshot);
+      this.persistedSeen.clear();
+      for (const [key, entry] of Object.entries(snapshot.seen || {})) {
+        this.persistedSeen.set(key, entry.ts || 0);
+      }
+    });
     this.writeChain = run.catch(() => {});
     return run;
+  }
+
+  scheduleSeenSave() {
+    if (this.savingSeen) {
+      this.seenSaveQueued = true;
+      return;
+    }
+    this.savingSeen = true;
+    void this.save().catch(() => {}).finally(() => {
+      this.savingSeen = false;
+      if (this.seenSaveQueued) {
+        this.seenSaveQueued = false;
+        this.scheduleSeenSave();
+      }
+    });
   }
 
   bindSession(taskId, { botId, groupId, senderId }, persist = true) {
@@ -246,20 +321,217 @@ export class UsageLedger {
     return true;
   }
 
-  observeName(botId, groupId, senderId, rawName) {
+  slotIdentities(botId) {
+    const out = new Set();
+    if (!ID_RE.test(botId || '')) return out;
+    const prefix = `${botId}:`;
+    for (const key of Object.keys(this.data.seen || {})) {
+      if (!key.startsWith(prefix)) continue;
+      const parts = key.split(':');
+      if (parts.length === 5 && APP_ID_RE.test(parts[1]) && (parts[2] === '0' || parts[2] === '1')) {
+        out.add(`${parts[1]}:${parts[2]}`);
+      }
+    }
+    for (const [key, entry] of Object.entries(this.data.names || {})) {
+      if (!key.startsWith(prefix) || !entry || typeof entry !== 'object') continue;
+      if (typeof entry.appId === 'string' && APP_ID_RE.test(entry.appId) && typeof entry.sandbox === 'boolean') {
+        out.add(`${entry.appId}:${entry.sandbox ? 1 : 0}`);
+      }
+    }
+    return out;
+  }
+
+  observeMember(botId, groupId, senderId, rawName = '', seenAt = this.now(), persist = true, identity = null, options = null) {
     if (!ID_RE.test(botId || '') || !ID_RE.test(groupId || '') || !ID_RE.test(senderId || '')) return false;
     const observed = sanitizeDisplayName(rawName);
-    if (!observed) return false;
-    const key = memberKey(botId, groupId, senderId);
-    const current = this.data.names[key] || {};
-    if (current.observed === observed) return false;
-    this.data.names[key] = { ...current, observed, updatedAt: this.now() };
+    const ts = Number.isSafeInteger(seenAt) && seenAt >= 0 ? seenAt : this.now();
+    let shouldPersist = false;
+    if (validIdentity(identity)) {
+      const idKey = identityMemberKey(botId, identity.appId, !!identity.sandbox, groupId, senderId);
+      this.data.seen ??= {};
+      const existing = this.data.seen[idKey];
+      const isNew = existing === undefined;
+      const nextTs = isNew ? ts : Math.max(existing.ts || 0, ts);
+      if (isNew) {
+        const existingKeys = Object.keys(this.data.seen);
+        if (existingKeys.length >= MAX_MEMBERS) {
+          let oldestKey = existingKeys[0];
+          let oldestTs = this.data.seen[oldestKey]?.ts || 0;
+          for (let i = 1; i < existingKeys.length; i++) {
+            const candidateTs = this.data.seen[existingKeys[i]]?.ts || 0;
+            if (candidateTs < oldestTs) {
+              oldestTs = candidateTs;
+              oldestKey = existingKeys[i];
+            }
+          }
+          if (nextTs <= oldestTs) {
+            return false;
+          }
+          delete this.data.seen[oldestKey];
+          this.persistedSeen.delete(oldestKey);
+        }
+      }
+      let legacyAlias = '', legacyObserved = '', migratedLegacyName = false;
+      if (options?.migrateLegacyName === true) {
+        const legacyKey = memberKey(botId, groupId, senderId);
+        const legacyEntry = this.data.names[legacyKey];
+        if (legacyEntry && legacyEntry.appId === undefined) {
+          legacyAlias = legacyEntry.alias || '';
+          legacyObserved = legacyEntry.observed || '';
+          // Persist ownership on the original names entry so a later AppID on the same slot can never re-claim it.
+          this.data.names[legacyKey] = {
+            ...legacyEntry,
+            appId: identity.appId,
+            sandbox: !!identity.sandbox,
+          };
+          migratedLegacyName = true;
+        }
+      }
+      const prevObserved = existing?.observed || '';
+      const prevAlias = existing?.alias || '';
+      const nextObserved = observed || prevObserved || legacyObserved;
+      const nextAlias = prevAlias || legacyAlias;
+      const seenEntryChanged = isNew || migratedLegacyName || nextObserved !== prevObserved || nextAlias !== prevAlias;
+      this.data.seen[idKey] = {
+        ts: nextTs,
+        ...(nextObserved ? { observed: nextObserved } : {}),
+        ...(nextAlias ? { alias: nextAlias } : {}),
+      };
+      const persistedTs = this.persistedSeen.get(idKey);
+      const seenAdvanced = persistedTs === undefined || nextTs - persistedTs >= SEEN_FLUSH_INTERVAL_MS;
+      if (seenEntryChanged || seenAdvanced) shouldPersist = true;
+    }
+    if (observed) {
+      const key = memberKey(botId, groupId, senderId);
+      const current = this.data.names[key] || {};
+      const hasId = validIdentity(identity);
+      const sameIdentity = hasId && current.appId === identity.appId && !!current.sandbox === !!identity.sandbox;
+      if (hasId) {
+        if (!sameIdentity || current.observed !== observed) {
+          this.data.names[key] = {
+            ...(sameIdentity && current.alias ? { alias: current.alias } : {}),
+            observed,
+            appId: identity.appId,
+            sandbox: !!identity.sandbox,
+            updatedAt: this.now(),
+          };
+          shouldPersist = true;
+        }
+      } else if (current.observed !== observed) {
+        this.data.names[key] = {
+          ...current,
+          observed,
+          updatedAt: this.now(),
+        };
+        shouldPersist = true;
+      }
+    }
+    if (!shouldPersist) return false;
     this.dirty = true;
-    void this.save().catch(() => {});
+    if (persist) this.scheduleSeenSave();
     return true;
   }
 
-  async setAlias(botId, groupId, senderId, rawAlias) {
+  observeName(botId, groupId, senderId, rawName, identity = null) {
+    return this.observeMember(botId, groupId, senderId, rawName, this.now(), true, identity);
+  }
+
+  listGroupMembers(botId, groupId, options = {}) {
+    if (!ID_RE.test(botId || '') || !ID_RE.test(groupId || '')) {
+      throw fault('INVALID_MEMBER_QUERY', '机器人或群标识无效。');
+    }
+    const query = typeof options.query === 'string' ? options.query.trim() : '';
+    const queryLower = query.toLowerCase();
+    const limit = Number.isInteger(options.limit) && options.limit > 0 && options.limit <= 200 ? options.limit : 50;
+    const groupLabel = typeof options.groupLabel === 'string' ? options.groupLabel : '';
+    const appId = typeof options.appId === 'string' && APP_ID_RE.test(options.appId) ? options.appId : '';
+    const sandbox = options.sandbox === true;
+    const byId = new Map();
+    const touch = (sId, ts, entry = null) => {
+      if (!ID_RE.test(sId || '')) return;
+      const safeTs = Number.isSafeInteger(ts) && ts > 0 ? ts : 0;
+      const prev = byId.get(sId);
+      if (!prev) {
+        byId.set(sId, { ts: safeTs, observed: entry?.observed || '', alias: entry?.alias || '' });
+      } else {
+        if (safeTs > prev.ts) prev.ts = safeTs;
+        if (!prev.observed && entry?.observed) prev.observed = entry.observed;
+        if (!prev.alias && entry?.alias) prev.alias = entry.alias;
+      }
+    };
+    if (appId) {
+      const prefix = `${botId}:${appId}:${sandbox ? 1 : 0}:${groupId}:`;
+      for (const [key, entry] of Object.entries(this.data.seen || {})) {
+        if (key.startsWith(prefix)) touch(key.slice(prefix.length), entry?.ts || 0, entry);
+      }
+      for (const extra of Array.isArray(options.extraMembers) ? options.extraMembers : []) {
+        if (extra && typeof extra.senderId === 'string') touch(extra.senderId, extra.lastSeenAt || 0);
+      }
+    }
+    const rows = [];
+    for (const [sId, info] of byId.entries()) {
+      const alias = info.alias || '';
+      const observed = info.observed || '';
+      const name = alias || observed || '';
+      if (queryLower) {
+        const matched = sId.toLowerCase().includes(queryLower)
+          || name.toLowerCase().includes(queryLower)
+          || alias.toLowerCase().includes(queryLower)
+          || observed.toLowerCase().includes(queryLower);
+        if (!matched) continue;
+      }
+      rows.push({
+        member_openid: sId,
+        name,
+        alias,
+        observed_name: observed,
+        last_seen_at: info.ts || null,
+      });
+    }
+    rows.sort((a, b) => {
+      const seenDiff = (b.last_seen_at || 0) - (a.last_seen_at || 0);
+      if (seenDiff !== 0) return seenDiff;
+      const namedDiff = Number(Boolean(b.name)) - Number(Boolean(a.name));
+      if (namedDiff !== 0) return namedDiff;
+      return a.member_openid.localeCompare(b.member_openid);
+    });
+    return {
+      bot_id: botId,
+      group_openid: groupId,
+      group_label: groupLabel,
+      ...(query ? { query } : {}),
+      total_count: rows.length,
+      members: rows.slice(0, limit),
+    };
+  }
+
+  hasCommittedCommand(commandId) {
+    return typeof commandId === 'string' && !!commandId && Object.prototype.hasOwnProperty.call(this.data.committedCommands || {}, commandId);
+  }
+
+  pruneConfirmedCommands() {
+    const map = this.data.committedCommands;
+    if (!map) return false;
+    const confirmedKeys = Object.keys(map).filter(k => map[k]?.confirmed === true);
+    if (confirmedKeys.length <= MAX_COMMITTED_COMMANDS) return false;
+    const drop = confirmedKeys.length - MAX_COMMITTED_COMMANDS;
+    for (let i = 0; i < drop; i++) delete map[confirmedKeys[i]];
+    return true;
+  }
+
+  confirmCommittedCommand(commandId, persist = true) {
+    if (typeof commandId !== 'string' || !commandId || !this.data.committedCommands) return false;
+    const entry = this.data.committedCommands[commandId];
+    if (!entry) return false;
+    if (entry.confirmed === true) return false;
+    entry.confirmed = true;
+    this.pruneConfirmedCommands();
+    this.dirty = true;
+    if (persist) this.scheduleSeenSave();
+    return true;
+  }
+
+  async setAlias(botId, groupId, senderId, rawAlias, identity = null, options = null) {
     if (!ID_RE.test(botId || '') || !ID_RE.test(groupId || '') || !ID_RE.test(senderId || '')) {
       throw fault('INVALID_USAGE_TARGET', '成员或群标识无效。');
     }
@@ -269,13 +541,43 @@ export class UsageLedger {
     const alias = sanitizeDisplayName(rawAlias || '');
     const key = memberKey(botId, groupId, senderId);
     const current = this.data.names[key] || {};
+    const hasId = validIdentity(identity);
+    const sameIdentity = hasId && current.appId === identity.appId && !!current.sandbox === !!identity.sandbox;
+    let preservedObserved = '';
+    if (hasId) {
+      const idKey = identityMemberKey(botId, identity.appId, !!identity.sandbox, groupId, senderId);
+      preservedObserved = this.data.seen?.[idKey]?.observed || (sameIdentity ? current.observed || '' : '');
+    } else {
+      preservedObserved = current.observed || '';
+    }
     const next = {
       ...(alias ? { alias } : {}),
-      ...(current.observed ? { observed: current.observed } : {}),
+      ...(preservedObserved ? { observed: preservedObserved } : {}),
+      ...(hasId ? { appId: identity.appId, sandbox: !!identity.sandbox } : (current.appId ? { appId: current.appId, sandbox: !!current.sandbox } : {})),
       updatedAt: this.now(),
     };
     if (!next.alias && !next.observed) delete this.data.names[key];
     else this.data.names[key] = next;
+    if (hasId) {
+      const idKey = identityMemberKey(botId, identity.appId, !!identity.sandbox, groupId, senderId);
+      this.data.seen ??= {};
+      const existing = this.data.seen[idKey];
+      if (existing) {
+        const nextSeen = { ts: existing.ts || 0, ...(existing.observed ? { observed: existing.observed } : {}), ...(alias ? { alias } : {}) };
+        this.data.seen[idKey] = nextSeen;
+      } else if (alias) {
+        const existingKeys = Object.keys(this.data.seen);
+        if (existingKeys.length < MAX_MEMBERS) {
+          this.data.seen[idKey] = { ts: 0, alias };
+        }
+      }
+    }
+    if (typeof options?.commandId === 'string' && options.commandId.length > 0 && options.commandId.length <= 160) {
+      this.data.committedCommands ??= {};
+      delete this.data.committedCommands[options.commandId];
+      this.data.committedCommands[options.commandId] = { ts: this.now(), confirmed: false };
+      this.pruneConfirmedCommands();
+    }
     this.dirty = true;
     await this.save();
     return {

@@ -111,6 +111,7 @@ function createSdkLogger(bridge, isCurrent) {
 }
 const GROUP_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
 const REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const QQ_AT_TAG_RE = /<\/?qqbot-at-[a-z0-9_-]*\b/i;
 const normalizeMedia = (value, code) => {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > 4) throw fault(code, '附件数量无效，未发送。');
@@ -177,7 +178,7 @@ export class QQClientBridge {
           ? msg.raw.author.member_nickname
           : (typeof msg.raw?.author?.username === 'string' ? msg.raw.author.username : ''));
       const senderName = rawName.replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
-      this.notify("qq/message", { appId: params.appId, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...(chatType === "group" ? { groupId: msg.groupOpenid } : {}), senderId: msg.senderId, ...(senderName ? { senderName } : {}), messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === 'string' && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : undefined, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
+      this.notify("qq/message", { appId: params.appId, sandbox: this.sandbox, epoch: this.epoch, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...(chatType === "group" ? { groupId: msg.groupOpenid } : {}), senderId: msg.senderId, ...(senderName ? { senderName } : {}), messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === 'string' && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : undefined, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
     });
     this.emitGateway();
     this.status("connecting");
@@ -258,40 +259,99 @@ export class QQClientBridge {
     return sweepHandoffCopies(this.storageCall(), { inflight: this.inFlightHandoffRefs, now: Date.now(), maxAgeMs });
   }
   async sendGroup(params) {
-    if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch) throw fault("QQ_NOT_CONNECTED", "QQ 连接不可用或已更换。");
+    if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch
+      || (params.sandbox !== undefined && !!params.sandbox !== !!this.sandbox)) throw fault("QQ_NOT_CONNECTED", "QQ 连接不可用或已更换。");
     if (typeof params.groupId !== "string" || !GROUP_ID_RE.test(params.groupId)
       || typeof params.requestId !== "string" || !REQUEST_ID_RE.test(params.requestId)
       || params.text !== undefined && typeof params.text !== "string") throw fault("INVALID_GROUP_MESSAGE", "主动消息参数不正确。");
+    const mentionAll = params.mentionAll === undefined ? false : params.mentionAll;
+    if (typeof mentionAll !== "boolean") throw fault("INVALID_GROUP_MESSAGE", "主动消息 @ 参数不正确。");
+    const mentionOpenids = [];
+    if (params.mentionOpenids !== undefined) {
+      if (!Array.isArray(params.mentionOpenids) || params.mentionOpenids.length > 5) throw fault("INVALID_GROUP_MESSAGE", "主动消息 @ 成员数量不能超过 5 人。");
+      const seen = new Set();
+      for (const raw of params.mentionOpenids) {
+        if (typeof raw !== "string" || !GROUP_ID_RE.test(raw)) throw fault("INVALID_GROUP_MESSAGE", "主动消息 @ 成员标识无效。");
+        if (!seen.has(raw)) { seen.add(raw); mentionOpenids.push(raw); }
+      }
+    }
+    const hasMentions = mentionAll || mentionOpenids.length > 0;
     const text = params.text ?? "";
     if (text.length > 1800) throw fault("INVALID_GROUP_MESSAGE", "主动消息参数不正确。");
+    if (QQ_AT_TAG_RE.test(text)) throw fault("INVALID_GROUP_MESSAGE", "请勿在 text 中直接书写 <qqbot-at-*> 标签。");
+    if (hasMentions && !text.trim()) throw fault("INVALID_GROUP_MESSAGE", "@ 群成员或 @全体成员 需同时提供文字内容。");
     const media = normalizeMedia(params.media, "INVALID_GROUP_MESSAGE");
     const items = [...(text.trim() ? [{ kind: "text", text }] : []), ...media];
     if (!items.length) throw fault("INVALID_GROUP_MESSAGE", "请提供文字或至少一个图片/文件。");
+    this.proactiveInFlight ??= new Map();
     this.proactiveSends ??= new Map();
-    const identity = JSON.stringify([text, media.map(item => [item.kind, item.sha256, item.fileName])]);
+    const sandbox = !!this.sandbox;
+    const identity = JSON.stringify([text, media.map(item => [item.kind, item.sha256, item.fileName]), ...(hasMentions ? [{ mentionAll, mentionOpenids }] : [])]);
+    const live = this.proactiveInFlight.get(params.requestId);
+    if (live) {
+      if (live.appId !== params.appId || live.sandbox !== sandbox || live.groupId !== params.groupId || live.identity !== identity) throw fault("GROUP_MESSAGE_CONFLICT", "同一主动消息请求已有不同内容。");
+      throw fault("QQ_SEND_UNCERTAIN", "主动消息正在发送或结果不确定，请查看目标群。");
+    }
     const old = this.proactiveSends.get(params.requestId);
     if (old) {
-      if (old.appId !== params.appId || old.groupId !== params.groupId || old.identity !== identity) throw fault("GROUP_MESSAGE_CONFLICT", "同一主动消息请求已有不同内容。");
+      if (old.appId !== params.appId || old.sandbox !== sandbox || old.groupId !== params.groupId || old.identity !== identity) throw fault("GROUP_MESSAGE_CONFLICT", "同一主动消息请求已有不同内容。");
       if (old.result) return old.result;
       throw fault("QQ_SEND_UNCERTAIN", "主动消息正在发送或结果不确定，请查看目标群。");
     }
     const bot = this.client, generation = this.generation;
-    const record = { appId: params.appId, groupId: params.groupId, identity };
-    this.proactiveSends.set(params.requestId, record);
+    const record = { appId: params.appId, sandbox, groupId: params.groupId, identity };
+    this.proactiveInFlight.set(params.requestId, record);
     const sentItems = [];
+    let mentionsApplied, mentionFallback;
     try {
       for (let index = 0; index < items.length; index++) {
         const item = items[index], seq = index + 1;
         // Omitting msgId selects the SDK's POST /v2/groups/{group_openid}/messages
-        // proactive path. Text keeps sendText for byte-compatible behaviour;
-        // media uses msg_type 7 with a unique msg_seq per item.
-        const result = item.kind === "text"
-          ? await bot.sendText({ scope: "group", targetId: params.groupId }, item.text)
-          : await bot.send({ target: { scope: "group", targetId: params.groupId }, msgType: 7, media: { file_info: item.fileInfo }, extra: { msg_seq: seq } });
+        // proactive path. Plain text keeps sendText for byte-compatible behaviour;
+        // mentions use Markdown (msg_type 2) with a single 40054010 plain-text
+        // fallback; media uses msg_type 7 with a unique msg_seq per item.
+        let result;
+        if (item.kind === "text") {
+          if (hasMentions) {
+            const mentionTags = [
+              ...(mentionAll ? ['<qqbot-at-everyone />'] : []),
+              ...mentionOpenids.map(id => `<qqbot-at-user id="${id}" />`),
+            ];
+            const markdownContent = `${mentionTags.join(' ')} ${item.text}`;
+            const targetPath = '/v2/groups/' + params.groupId + '/messages';
+            try {
+              result = await bot.send({
+                target: { scope: "group", targetId: params.groupId },
+                msgType: 2,
+                markdown: { content: markdownContent },
+                extra: { msg_seq: seq },
+              });
+              mentionsApplied = true;
+            } catch (textError) {
+              if (this.client === bot && generation === this.generation && isUrlRejected(textError, targetPath)) {
+                // Markdown channel rejected URL (40054010); retry once as plain text (msg_type=0)
+                // without @ because the 4xx markdown attempt was not delivered.
+                result = await bot.sendText({ scope: "group", targetId: params.groupId }, item.text);
+                mentionsApplied = false;
+                mentionFallback = "plain_text_url_rejected";
+              } else {
+                throw textError;
+              }
+            }
+          } else {
+            result = await bot.sendText({ scope: "group", targetId: params.groupId }, item.text);
+          }
+        } else {
+          result = await bot.send({ target: { scope: "group", targetId: params.groupId }, msgType: 7, media: { file_info: item.fileInfo }, extra: { msg_seq: seq } });
+        }
         if (this.client !== bot || generation !== this.generation || typeof result?.id !== "string" || !result.id || result.id.length > 512) throw fault("QQ_SEND_UNCERTAIN", "QQ 未确认主动消息发送。");
         sentItems.push(sentDescriptor(item.kind, result));
       }
-      record.result = { sent: true, messageId: sentItems[0].messageId, ...(sentItems.length > 1 ? { messageIds: sentItems.map(item => item.messageId) } : {}), sentItems, ...(typeof sentItems[0].timestamp === "string" ? { timestamp: sentItems[0].timestamp } : {}) };
+      record.result = { sent: true, messageId: sentItems[0].messageId,
+        ...(sentItems.length > 1 ? { messageIds: sentItems.map(item => item.messageId) } : {}),
+        sentItems,
+        ...(hasMentions ? { mentionsApplied: mentionsApplied !== false, ...(mentionFallback ? { mentionFallback } : {}) } : {}),
+        ...(typeof sentItems[0].timestamp === "string" ? { timestamp: sentItems[0].timestamp } : {}) };
       return record.result;
     } catch (error) {
       // Never forward SDK messages/bodies: they can contain credentials and private request details.
@@ -304,7 +364,10 @@ export class QQClientBridge {
       }
       throw fault("QQ_SEND_UNCERTAIN", "主动消息发送结果不确定，请查看目标群；不要自动重发。");
     } finally {
-      // Payloads stay in memory only. Durable deduplication lives in the separate proactive outbox.
+      // In-flight entries stay in proactiveInFlight until completion and are never evicted.
+      // Only completed records enter the bounded proactiveSends cache.
+      this.proactiveInFlight.delete(params.requestId);
+      this.proactiveSends.set(params.requestId, record);
       if (this.proactiveSends.size > 200) this.proactiveSends.delete(this.proactiveSends.keys().next().value);
     }
   }

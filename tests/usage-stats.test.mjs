@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runtime, configuration } from './runtime-fixture.mjs';
 import { QQClientBridge } from '../src/qq-client.mjs';
+import { UsageLedger } from '../src/usage-ledger.mjs';
+import { BridgeController } from '../src/controller.mjs';
 
 const privateRoute = { agentKind: 'codex', providerId: 'local', model: 'private-model', effort: 'low', fastMode: false };
 const privateConfig = (patch = {}) => {
@@ -310,4 +312,157 @@ test('QQClientBridge extracts senderName and sends passive commandReply for grou
   assert.equal(r3.sent, true);
   assert.equal(sent[2].target.scope, 'c2c');
   assert.equal(sent[2].msgType, 0);
+});
+
+test('UsageLedger flushes active member seen timestamps relative to last persisted write and preserves newer entries at 5000 cap', async () => {
+  let disk = null;
+  let writes = 0;
+  let now = 10_000_000;
+  const ledger = new UsageLedger({
+    read: async () => disk,
+    write: async snapshot => { writes++; disk = structuredClone(snapshot); },
+    now: () => now,
+  });
+  await ledger.init();
+  const id = { appId: '12345', sandbox: false };
+  // Observe once per minute for 11 minutes: should flush at t=0, t=+5m, t=+10m (not stuck at 1 write).
+  for (let m = 0; m <= 10; m++) {
+    now = 10_000_000 + m * 60_000;
+    ledger.observeMember('bot1', 'g1', 'steady', '', now, true, id);
+    await ledger.writeChain;
+  }
+  assert.equal(writes, 3);
+  assert.equal(disk.seen['bot1:12345:0:g1:steady'].ts, 10_000_000 + 10 * 60_000);
+
+  // Fill seen to 5000 entries (timestamps 1000..5999).
+  const ledger2 = new UsageLedger({ read: async () => null, write: async () => {}, now: () => 20_000 });
+  await ledger2.init();
+  for (let i = 0; i < 5000; i++) {
+    ledger2.observeMember('bot1', 'g1', 'm_' + i, '', 1000 + i, false, id);
+  }
+  assert.equal(Object.keys(ledger2.data.seen).length, 5000);
+  // Older backfill candidate (ts=500) must NOT evict newer entries.
+  assert.equal(ledger2.observeMember('bot1', 'g1', 'too_old', '', 500, false, id), false);
+  assert.equal(ledger2.data.seen['bot1:12345:0:g1:too_old'], undefined);
+  assert.ok(ledger2.data.seen['bot1:12345:0:g1:m_0']);
+  // Newer candidate (ts=9999) evicts the oldest entry (m_0 at ts=1000).
+  assert.equal(ledger2.observeMember('bot1', 'g1', 'brand_new', '', 9999, false, id), true);
+  assert.equal(ledger2.data.seen['bot1:12345:0:g1:m_0'], undefined);
+  assert.equal(ledger2.data.seen['bot1:12345:0:g1:brand_new'].ts, 9999);
+});
+
+test('BridgeController cancels group and private command replies without observing or committing when config changes during intent save', async () => {
+  const nodeCalls = [];
+  const observed = [];
+  let committedCount = 0;
+  let holdSave = null;
+  let saveEntered = null;
+  const ctrl = new BridgeController({
+    botId: 'bot1',
+    now: () => 1_700_000_000_000,
+    read: async () => null,
+    write: async state => {
+      if (holdSave && state.jobs.some(j => j.state === 'replying' || (j.chatType === 'c2c' && j.code === 'MEMBER_ALIAS_UPDATED'))) {
+        const trigger = saveEntered;
+        saveEntered = null;
+        trigger?.();
+        const gate = holdSave;
+        holdSave = null;
+        await gate;
+      }
+    },
+    resolve: async () => ({}),
+    send: async () => ({ accepted: true, taskId: 't1' }),
+    observeMember: (...args) => observed.push(args),
+    handleGroupCommand: async () => ({ text: '已设置名称', commit: async () => { committedCount++; } }),
+    handleAdminCommand: async () => ({ text: '已设置成员名称', commit: async () => { committedCount++; } }),
+    node: async (method, params) => {
+      nodeCalls.push({ method, params });
+      return { sent: true, messageId: 'ok' };
+    },
+  });
+  const baseCfg = {
+    enabled: true,
+    appId: '12345',
+    sandbox: false,
+    groups: [{ groupOpenid: 'g1', projectId: 'C:/p', route: { agentKind: 'codex', providerId: 'local', model: 'm', effort: 'low', fastMode: false } }],
+    privateChat: { enabled: true, projectId: 'C:/p', route: { agentKind: 'codex', providerId: 'local', model: 'm', effort: 'low', fastMode: false }, adminOpenids: ['admin1'] },
+  };
+  await ctrl.configure(baseCfg);
+  await ctrl.status('connected', '', ctrl.connectionEpoch);
+
+  // 1. Group /name command: remove group during replying-intent save -> cancelled, zero observe/commit/reply.
+  let release1;
+  holdSave = new Promise(r => release1 = r);
+  const entered1 = new Promise(r => saveEntered = r);
+  const p1 = ctrl.receive({
+    appId: '12345', sandbox: false, epoch: ctrl.connectionEpoch, kind: 'group',
+    rawEventType: 'GROUP_AT_MESSAGE_CREATE', groupId: 'g1', senderId: 'u1', messageId: 'm1',
+    timestamp: new Date(1_700_000_000_000).toISOString(), text: '/name 昵称1',
+  });
+  await entered1;
+  const reconf1 = ctrl.configure({ ...baseCfg, groups: [] });
+  release1();
+  await Promise.all([p1, reconf1]);
+  assert.equal(nodeCalls.filter(c => c.method === 'qq/command-reply').length, 0);
+  assert.equal(observed.length, 0);
+  assert.equal(committedCount, 0);
+  assert.equal(ctrl.jobs.find(j => j.messageId === 'm1').state, 'cancelled');
+
+  // 2. Private admin /name command: revoke admin during save -> cancelled, zero commit/reply.
+  await ctrl.configure(baseCfg);
+  await ctrl.status('connected', '', ctrl.connectionEpoch);
+  let release2;
+  holdSave = new Promise(r => release2 = r);
+  const entered2 = new Promise(r => saveEntered = r);
+  const p2 = ctrl.receive({
+    appId: '12345', sandbox: false, epoch: ctrl.connectionEpoch, kind: 'c2c',
+    rawEventType: 'C2C_MESSAGE_CREATE', senderId: 'admin1', messageId: 'dm1',
+    timestamp: new Date(1_700_000_000_000).toISOString(), text: '/name g1 u1 备注',
+  });
+  await entered2;
+  const reconf2 = ctrl.configure({ ...baseCfg, privateChat: { ...baseCfg.privateChat, adminOpenids: ['other'] } });
+  release2();
+  await Promise.all([p2, reconf2]);
+  assert.equal(nodeCalls.filter(c => c.method === 'qq/command-reply').length, 0);
+  assert.equal(committedCount, 0);
+  assert.equal(ctrl.jobs.find(j => j.messageId === 'dm1').state, 'cancelled');
+  assert.equal(ctrl.jobs.find(j => j.messageId === 'dm1').code, 'PRIVATE_ADMIN_REVOKED');
+});
+
+test('UsageLedger preserves unconfirmed committedCommands at cap even under clock rollback and prunes only confirmed entries', async () => {
+  let disk = null;
+  let now = 10_000_000;
+  const ledger = new UsageLedger({
+    read: async () => disk,
+    write: async snapshot => { disk = structuredClone(snapshot); },
+    now: () => now,
+  });
+  await ledger.init();
+  const id = { appId: '12345', sandbox: false };
+  // Seed 500 confirmed entries with high timestamps, plus 1 unconfirmed entry.
+  for (let i = 0; i < 500; i++) {
+    ledger.data.committedCommands['confirmed-' + i] = { ts: 20_000_000 + i, confirmed: true };
+  }
+  ledger.data.committedCommands['pending-old'] = { ts: 19_000_000, confirmed: false };
+  await ledger.save();
+
+  // Roll clock backwards to a much earlier timestamp and commit a new /name command.
+  now = 1_000;
+  await ledger.setAlias('bot1', 'g1', 'u1', '回拨昵称', id, { commandId: 'new-rollback-cmd' });
+  assert.equal(ledger.hasCommittedCommand('new-rollback-cmd'), true);
+  assert.equal(ledger.hasCommittedCommand('pending-old'), true);
+
+  // Confirming new-rollback-cmd pushes confirmed count to 501, pruning only the oldest confirmed entry ('confirmed-0').
+  ledger.confirmCommittedCommand('new-rollback-cmd', true);
+  await ledger.writeChain;
+  assert.equal(ledger.hasCommittedCommand('confirmed-0'), false);
+  assert.equal(ledger.hasCommittedCommand('new-rollback-cmd'), true);
+  assert.equal(ledger.hasCommittedCommand('pending-old'), true);
+
+  // Reloading from disk preserves both unconfirmed and newly confirmed records.
+  const reloaded = new UsageLedger({ read: async () => disk, write: async () => {}, now: () => now });
+  await reloaded.init();
+  assert.equal(reloaded.hasCommittedCommand('new-rollback-cmd'), true);
+  assert.equal(reloaded.hasCommittedCommand('pending-old'), true);
 });

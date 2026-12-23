@@ -12,6 +12,11 @@ export class BridgeFleet {
   }
   snapshot() { return { version: PLUGIN_VERSION, config: this.config, bots: this.config.bots.map(b => ({ ...(this.controllers.get(b.id)?.snapshot() || { connection: "needs_config", connectionCode: "BOOT_PENDING", jobs: [] }), id: b.id, name: b.name, nextReconnectAt: this.recovery.get(b.id)?.due || null, lastAutoRecoveryAt: this.lastRecovery.get(b.id) || null })), hostImageAttachments: undefined }; }
   changed() { this.host.changed?.(this.snapshot()); }
+  serializeWithConfig(fn) {
+    const run = this.configuring.then(() => fn());
+    this.configuring = run.catch(() => {});
+    return run;
+  }
   configure(raw, reconnectId, options) {
     // Settings writes are serialized; invalid duplicate identities never partly reconnect.
     const cfg = fleetConfig(raw, options);

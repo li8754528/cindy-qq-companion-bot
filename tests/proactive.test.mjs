@@ -96,3 +96,150 @@ test("outbox expires after seven days and rejects incompatible state", async () 
   const corruptReceipt = structuredClone(h.disk); delete corruptReceipt.records[0].messageId;
   await assert.rejects(setup({ disk: corruptReceipt }).sender.init(), { code: "PROACTIVE_STATE_INVALID" });
 });
+test("proactive send supports mention_openids and mention_all, deduplicates, checks conflicts and persists fallback state", async () => {
+  const h = setup({
+    send: async params => ({
+      sent: true,
+      messageId: "mention-out",
+      mentionsApplied: params.mentionAll ? false : true,
+      ...(params.mentionAll ? { mentionFallback: "plain_text_url_rejected" } : {}),
+    }),
+  });
+  const firstArgs = { ...args, request_key: "mention-1", mention_openids: ["u_alice", "u_bob", "u_alice"] };
+  const receipt = await h.send(firstArgs);
+  assert.deepEqual(receipt, {
+    sent: true,
+    bot_id: "bot2",
+    app_id: "23456",
+    sandbox: true,
+    group_openid: "group_2",
+    request_key: "mention-1",
+    message_id: "mention-out",
+    mention_count: 2,
+    mentions_applied: true,
+  });
+  assert.deepEqual(h.calls[0].params.mentionOpenids, ["u_alice", "u_bob"]);
+  assert.equal(h.calls[0].params.mentionAll, undefined);
+  // Deduplicated openid list matches the same request_key.
+  assert.deepEqual(await h.send({ ...args, request_key: "mention-1", mention_openids: ["u_alice", "u_bob"] }), receipt);
+  assert.equal(h.calls.length, 1);
+  // Changing mention targets, order, or removing mentions on the same request_key conflicts.
+  for (const variant of [
+    { ...args, request_key: "mention-1" },
+    { ...args, request_key: "mention-1", mention_openids: ["u_bob", "u_alice"] },
+    { ...args, request_key: "mention-1", mention_openids: ["u_alice"] },
+    { ...args, request_key: "mention-1", mention_openids: ["u_alice", "u_bob"], mention_all: true },
+  ]) {
+    await assert.rejects(h.send(variant), { code: "GROUP_MESSAGE_CONFLICT" });
+  }
+  assert.equal(h.calls.length, 1);
+  // Fallback state persists across restart and does not leak raw openids into disk state.
+  const allArgs = { ...args, request_key: "mention-all", mention_all: true };
+  const allReceipt = await h.send(allArgs);
+  assert.equal(allReceipt.mention_all, true);
+  assert.equal(allReceipt.mentions_applied, false);
+  assert.equal(allReceipt.mention_fallback, "plain_text_url_rejected");
+  assert.ok(!JSON.stringify(h.disk).includes("u_alice"));
+  assert.ok(!JSON.stringify(h.disk).includes("u_bob"));
+  const restarted = setup({ disk: h.disk });
+  await restarted.sender.init();
+  assert.deepEqual(await restarted.send(firstArgs), receipt);
+  assert.deepEqual(await restarted.send(allArgs), allReceipt);
+  assert.equal(restarted.calls.length, 0);
+  // Corrupt persisted mention fields fail closed.
+  const badFallback = structuredClone(h.disk);
+  badFallback.records[1].mentionFallback = "unexpected";
+  await assert.rejects(setup({ disk: badFallback }).sender.init(), { code: "PROACTIVE_STATE_INVALID" });
+});
+test("invalid mention arguments and media-only mentions fail before sending or writing state", async () => {
+  const h = setup();
+  const HASH = "a".repeat(64);
+  for (const invalid of [
+    { ...args, mention_all: "yes" },
+    { ...args, mention_openids: "u1" },
+    { ...args, mention_openids: ["u1", "u2", "u3", "u4", "u5", "u6"] },
+    { ...args, mention_openids: ["bad/id"] },
+    { ...args, mention_openids: [""] },
+    { ...args, text: 'hello <qqbot-at-user id="u1" />' },
+    { ...args, text: "hello <QQBOT-AT-EVERYONE />" },
+    { bot_id: "bot2", group_openid: "group_2", request_key: "media-mention", attachments: [HASH], mention_openids: ["u1"] },
+    { bot_id: "bot2", group_openid: "group_2", request_key: "media-all", text: "   ", attachments: [HASH], mention_all: true },
+  ]) {
+    await assert.rejects(h.send(invalid), { code: "INVALID_GROUP_MESSAGE" });
+  }
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.writes.length, 0);
+});
+test("missing or contradictory worker mention receipts mark mention status uncertain while preserving message_id and dedup", async () => {
+  for (const [key, workerRes] of [
+    ["uncertain-missing", { sent: true, messageId: "legacy-worker-msg" }],
+    ["uncertain-bad-fallback", { sent: true, messageId: "bad-fb-msg", mentionsApplied: false, mentionFallback: "unknown_reason" }],
+    ["uncertain-true-with-fallback", { sent: true, messageId: "conflict-msg", mentionsApplied: true, mentionFallback: "plain_text_url_rejected" }],
+  ]) {
+    const h = setup({ send: async () => workerRes });
+    const input = { ...args, request_key: key, mention_openids: ["u1"] };
+    const receipt = await h.send(input);
+    assert.equal(receipt.sent, true);
+    assert.equal(receipt.message_id, workerRes.messageId);
+    assert.equal(receipt.mention_count, 1);
+    assert.equal(receipt.mentions_applied, null);
+    assert.equal(receipt.mentions_uncertain, true);
+    assert.equal(receipt.mention_fallback, undefined);
+    assert.match(receipt.warning, /未返回 @ 提醒状态/);
+    assert.deepEqual(await h.send(input), receipt);
+    assert.equal(h.calls.length, 1);
+    const restarted = setup({ disk: h.disk });
+    await restarted.sender.init();
+    assert.deepEqual(await restarted.send(input), receipt);
+    assert.equal(restarted.calls.length, 0);
+  }
+});
+test("init rejects false root, missing catalogKey on mentions, non-sent messageId/code objects, oversized timestamps, and strips unknown fields", async () => {
+  for (const root of [false, 0, "", []]) {
+    await assert.rejects(setup({ disk: root }).sender.init(), { code: "PROACTIVE_STATE_INVALID" });
+  }
+  // Oversized timestamp from worker is ignored on write so next startup never fails init().
+  const longTs = setup({ send: async () => ({ sent: true, messageId: "ok-ts", mentionsApplied: true, timestamp: "T".repeat(200) }) });
+  const tsReceipt = await longTs.send({ ...args, request_key: "long-ts", mention_openids: ["u1"] });
+  assert.equal(tsReceipt.timestamp, undefined);
+  const reloadTs = setup({ disk: longTs.disk });
+  await reloadTs.sender.init();
+  assert.deepEqual(await reloadTs.send({ ...args, request_key: "long-ts", mention_openids: ["u1"] }), tsReceipt);
+
+  const h = setup({ send: async () => ({ sent: true, messageId: "ok-1", mentionsApplied: true }) });
+  await h.send({ ...args, request_key: "clean-1", mention_openids: ["u1"] });
+  // Contradictory combinations, missing catalogKey on mentions, or object messageId/code in uncertain records must fail closed.
+  const contradictory = structuredClone(h.disk);
+  contradictory.records[0].mentionFallback = "plain_text_url_rejected";
+  await assert.rejects(setup({ disk: contradictory }).sender.init(), { code: "PROACTIVE_STATE_INVALID" });
+
+  const missingMentionCatalog = structuredClone(h.disk);
+  delete missingMentionCatalog.records[0].catalogKey;
+  await assert.rejects(setup({ disk: missingMentionCatalog }).sender.init(), { code: "PROACTIVE_STATE_INVALID" });
+
+  const uncertainWithObj = structuredClone(h.disk);
+  uncertainWithObj.records[0].state = "uncertain";
+  uncertainWithObj.records[0].messageId = { leaked: true };
+  uncertainWithObj.records[0].code = { leaked: true };
+  delete uncertainWithObj.records[0].mentionsApplied;
+  await assert.rejects(setup({ disk: uncertainWithObj }).sender.init(), { code: "PROACTIVE_STATE_INVALID" });
+
+  const badCatalog = structuredClone(h.disk);
+  badCatalog.records[0].catalogKey = "not-json";
+  await assert.rejects(setup({ disk: badCatalog }).sender.init(), { code: "PROACTIVE_STATE_INVALID" });
+
+  const wrongArity = structuredClone(h.disk);
+  wrongArity.records[0].catalogKey = JSON.stringify(JSON.parse(wrongArity.records[0].catalogKey).slice(0, 6));
+  await assert.rejects(setup({ disk: wrongArity }).sender.init(), { code: "PROACTIVE_STATE_INVALID" });
+
+  // Unknown fields injected into stored record are stripped on save and never appear in snapshot.
+  const withExtras = structuredClone(h.disk);
+  withExtras.records[0].leakedText = "SECRET_BODY";
+  withExtras.records[0].leakedMember = "MEM_RAW_ID";
+  const cleaned = setup({ disk: withExtras });
+  await cleaned.sender.init();
+  assert.ok(!JSON.stringify(cleaned.disk).includes("SECRET_BODY"));
+  assert.ok(!JSON.stringify(cleaned.disk).includes("MEM_RAW_ID"));
+  assert.ok(!JSON.stringify(cleaned.sender.snapshot()).includes("SECRET_BODY"));
+  assert.ok(!JSON.stringify(cleaned.sender.snapshot()).includes("MEM_RAW_ID"));
+});

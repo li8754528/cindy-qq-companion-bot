@@ -14,7 +14,11 @@ async function readState(path) {
     if (new RegExp("not found|不存在|ENOENT", "i").test(result.message || "") || ["NOT_FOUND", "FILE_NOT_FOUND", "ENOENT"].includes(result.errorCode)) return null;
     throw fault("STATE_READ_FAILED", "无法读取插件数据，请保留数据并检查插件状态。");
   }
-  try { return JSON.parse(result.content); } catch { throw fault("STATE_INVALID", "插件数据损坏，请保留原数据并联系作者。"); }
+  try {
+    const parsed = JSON.parse(result.content);
+    if (parsed === null) throw new Error("null root");
+    return parsed;
+  } catch { throw fault("STATE_INVALID", "插件数据损坏，请保留原数据并联系作者。"); }
 }
 const imageSupport = async () => {
   if (typeof cindy.tasks?.capabilities !== "function") return false;
@@ -192,6 +196,10 @@ function knownGroupsForBot(botId){
   return [...byId.values()];
 }
 function groupLabelsForBot(botId){return Object.fromEntries(knownGroupsForBot(botId).map(g=>[g.groupOpenid,g.label||'']));}
+function botIdentityFor(botId){
+  const cfg=controller.config.bots.find(b=>b.id===botId);
+  return cfg&&/^\d{4,30}$/.test(cfg.appId||'')?{appId:cfg.appId,sandbox:!!cfg.sandbox}:null;
+}
 function formatFileSize(bytes){const n=Number(bytes)||0;if(n<1024)return n+' B';if(n<1024*1024)return (n/1024).toFixed(1)+' KB';return (n/(1024*1024)).toFixed(2)+' MB';}
 function formatRemainingDays(expiresAt,now=Date.now()){if(expiresAt===null||expiresAt===undefined)return '永久有效';const left=expiresAt-now;if(left<=0)return '即将过期';const hours=Math.ceil(left/(60*60*1000));if(hours<24)return '剩余 '+hours+' 小时';return '剩余 '+Math.ceil(left/(24*60*60*1000))+' 天';}
 function isGroupLanEnabled(botId,groupId){
@@ -308,16 +316,16 @@ async function handleGroupCommand(botId,cmd,ctx){
   }
   if(cmd.kind==='set-self-name'){
     if(!cmd.rawName)return '用法：/name 你的昵称（最多 30 字），用于在统计中展示名称；发送 /name - 可清除。';
-    if(cmd.rawName==='-'){await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,'');channel.postMessage({type:'usage-updated'});return '已清除你在本群的自定义统计名称。';}
+    const identity=ctx.identity||botIdentityFor(botId);
+    const opts=ctx.commandId?{commandId:ctx.commandId}:null;
+    if(cmd.rawName==='-')return {text:'已清除你在本群的自定义统计名称。',commit:async()=>{await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,'',identity,opts);channel.postMessage({type:'usage-updated'});}};
     const clean=sanitizeDisplayName(cmd.rawName);
     if(!clean)return '名称无效，请使用普通文字（最多 30 字，不能包含尖括号或控制字符）。';
-    await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,clean);
-    channel.postMessage({type:'usage-updated'});
-    return '已将你在本群的统计名称设为：'+clean;
+    return {text:'已将你在本群的统计名称设为：'+clean,commit:async()=>{await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,clean,identity,opts);channel.postMessage({type:'usage-updated'});}};
   }
   return '';
 }
-async function handleAdminCommand(botId,cmd){
+async function handleAdminCommand(botId,cmd,ctx={}){
   if(cmd.kind==='rank')return usageLedger.formatAdminRankingReply(botId,{period:cmd.period,groupQuery:cmd.groupQuery,knownGroups:knownGroupsForBot(botId)});
   if(cmd.kind==='set-member-name'){
     const parts=cmd.rawArgs?cmd.rawArgs.split(/\s+/):[];
@@ -325,13 +333,13 @@ async function handleAdminCommand(botId,cmd){
     const [groupId,memberId,...rest]=parts;
     if(!controller.knowsGroup(botId,groupId))return '该群不属于当前机器人，未修改备注。';
     if(!CHAT_ID_RE.test(memberId))return 'member_openid 格式无效，未修改备注。';
+    const identity=ctx.identity||botIdentityFor(botId);
+    const opts=ctx.commandId?{commandId:ctx.commandId}:null;
     const rawAlias=rest.join(' ').trim();
-    if(rawAlias==='-'){await usageLedger.setAlias(botId,groupId,memberId,'');channel.postMessage({type:'usage-updated'});return '已清除该成员的统计名称。';}
+    if(rawAlias==='-')return {text:'已清除该成员的统计名称。',commit:async()=>{await usageLedger.setAlias(botId,groupId,memberId,'',identity,opts);channel.postMessage({type:'usage-updated'});}};
     const clean=sanitizeDisplayName(rawAlias);
     if(!clean)return '名称无效，请使用普通文字（最多 30 字，不能包含尖括号或控制字符）。';
-    await usageLedger.setAlias(botId,groupId,memberId,clean);
-    channel.postMessage({type:'usage-updated'});
-    return '已设置成员统计名称：'+clean;
+    return {text:'已设置成员统计名称：'+clean,commit:async()=>{await usageLedger.setAlias(botId,groupId,memberId,clean,identity,opts);channel.postMessage({type:'usage-updated'});}};
   }
   return '';
 }
@@ -340,12 +348,15 @@ const controller = new BridgeFleet({forBot:id=>({
   botId:id,read:()=>stores.get(id).read(),write:state=>stores.get(id).write(state),
   resolve:projectId=>cindy.targets.resolve({target:{kind:'project',id:projectId}}),
   send:sendQuestion,defaultSupport,imageSupport,warnQuiet,notifyBeforeSendFailure,logError:logDeliveryError,
-  observeName:(groupId,senderId,name)=>usageLedger.observeName(id,groupId,senderId,name),
+  observeMember:(groupId,senderId,name,seenAt,identity)=>usageLedger.observeMember(id,groupId,senderId,name,seenAt,true,identity),
+  observeName:(groupId,senderId,name)=>usageLedger.observeName(id,groupId,senderId,name,botIdentityFor(id)),
   onGroupObserved:()=>{void syncLanConfig();},
   lanEnabled:()=>controller.config.lanDownload?.enabled!==false&&(lanStatus?lanStatus.running===true:true),
   bindUsageSession:(taskId,info)=>usageLedger.bindSession(taskId,{botId:id,groupId:info.groupId,senderId:info.senderId},true),
   handleGroupCommand:(cmd,ctx)=>handleGroupCommand(id,cmd,ctx),
-  handleAdminCommand:cmd=>handleAdminCommand(id,cmd),
+  handleAdminCommand:(cmd,ctx)=>handleAdminCommand(id,cmd,ctx),
+  confirmCommittedCommand:cmdId=>usageLedger.confirmCommittedCommand(cmdId,true),
+  serializeWithConfig:fn=>controller.serializeWithConfig(fn),
   getRun:async runId=>{const caps=await cindy.tasks.capabilities();if(!caps.operations?.includes('getRun')||typeof cindy.tasks.getRun!=='function')throw fault('HOST_UNSUPPORTED','缺少原生运行状态读取能力。');return cindy.tasks.getRun({runId});},
   images:(job,epoch)=>collectImages(controller.controllers.get(id).host.node,job,epoch),
   prepareMedia:async params=>{
@@ -370,6 +381,18 @@ const controller = new BridgeFleet({forBot:id=>({
 const proactive = new ProactiveSender({
   read: () => readState("proactive-state.json"),
   write: async state => { const result = await cindy.fs({ op: "write", root: "data", path: "proactive-state.json", content: JSON.stringify(state) }); if (!result.ok) throw fault("PROACTIVE_STATE_WRITE_FAILED", "无法保存主动消息状态，请检查插件数据。"); },
+  authorize: async (args, sessionId) => {
+    const scope = await callerScope(sessionId);
+    if (scope.kind !== 'owner' && scope.kind !== 'private-admin') {
+      throw fault("PROACTIVE_FORBIDDEN", "群问答只能回复原请求，不能主动选择群发送。");
+    }
+    if (scope.kind === 'private-admin') {
+      await assertPrivateAdminActive(scope);
+      if (args.bot_id !== scope.botId || !controller.configuredGroup(scope.botId, args.group_openid)) {
+        throw fault('PRIVATE_ADMIN_FORBIDDEN', '私聊 Admin 只能向本机器人已在设置中配置的群发送。');
+      }
+    }
+  },
   isQQSession: sessionId => !sourcesReady || (!controller.taskScope(sessionId) && (migratedQQSessions.has(sessionId) || [...controller.controllers.values()].some(b => b.jobs.some(j => j.taskId === sessionId) || b.histories.some(h => h.taskId === sessionId)))),
   context: id => {
     const cfg = controller.config.bots.find(b => b.id === id), b = controller.controllers.get(id);
@@ -483,6 +506,57 @@ async function getUsageStatsTool(args,sessionId){
   }
   if(groupId)throw fault('INVALID_USAGE_QUERY','按群筛选时请同时指定 bot_id。');
   return {period,bots:controller.config.bots.map(b=>usageLedger.ranking(b.id,{period,limit,groupLabels:groupLabelsForBot(b.id)}))};
+}
+function isMemberSourceJob(item){
+  if(!item||item.legacy||item.chatType==='c2c')return false;
+  if(item.memberObserved===false)return false;
+  if(item.delivery==='passive'&&(item.state==='cancelled'||item.state==='replying'))return false;
+  return typeof item.groupId==='string'&&!!item.groupId&&typeof item.senderId==='string'&&!!item.senderId&&typeof item.appId==='string'&&/^\d{4,30}$/.test(item.appId);
+}
+async function listGroupMembersTool(args,sessionId){
+  const scope=await callerScope(sessionId);
+  if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务无权查看群成员列表。');
+  if(usageError)throw fault(usageError.code,usageError.message);
+  const groupId=args.group_openid;
+  if(typeof groupId!=='string'||!CHAT_ID_RE.test(groupId))throw fault('INVALID_MEMBER_QUERY','请提供有效的 group_openid。');
+  const query=args.query===undefined?'':args.query;
+  if(typeof query!=='string'||query.length>80)throw fault('INVALID_MEMBER_QUERY','query 须为不超过 80 字的字符串。');
+  const limit=args.limit===undefined?50:args.limit;
+  if(!Number.isInteger(limit)||limit<1||limit>200)throw fault('INVALID_MEMBER_QUERY','limit 须为 1 到 200 的整数。');
+  let botId;
+  if(scope.kind==='private-admin'){
+    await assertPrivateAdminActive(scope);
+    botId=args.bot_id===undefined?scope.botId:args.bot_id;
+    if(botId!==scope.botId||!controller.configuredGroup(scope.botId,groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能查看本机器人已在设置中配置群的已知成员。');
+  }else{
+    botId=args.bot_id;
+    if(!BOT_IDS.includes(botId))throw fault('BOT_CONFIG_INVALID','机器人编号无效。');
+    if(!controller.knowsGroup(botId,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人。');
+  }
+  const bridge=controller.controllers.get(botId);
+  const identity=botIdentityFor(botId);
+  const extraMembers=[];
+  if(identity){
+    for(const item of bridge?.jobs||[]){
+      if(isMemberSourceJob(item)&&item.groupId===groupId&&item.appId===identity.appId&&!!item.sandbox===identity.sandbox){
+        extraMembers.push({senderId:item.senderId,lastSeenAt:Number.isSafeInteger(item.createdAt)?item.createdAt:0});
+      }
+    }
+    for(const hist of bridge?.histories||[]){
+      if(hist.chatType==='c2c'||hist.groupId!==groupId||typeof hist.senderId!=='string'||!hist.senderId)continue;
+      const histId=bridge.historyIdentity(hist);
+      if(histId&&histId.appId===identity.appId&&!!histId.sandbox===identity.sandbox){
+        extraMembers.push({senderId:hist.senderId,lastSeenAt:0});
+      }
+    }
+  }
+  return usageLedger.listGroupMembers(botId,groupId,{
+    query,
+    limit,
+    groupLabel:groupLabelsForBot(botId)[groupId]||'',
+    ...(identity?{appId:identity.appId,sandbox:identity.sandbox}:{}),
+    extraMembers,
+  });
 }
 const LAN_FILE_ID_RE=/^[a-f0-9]{24}$/;
 async function cleanupHandoffRefs(args){
@@ -688,7 +762,48 @@ const ready = (async () => {
   try {
     await usageLedger.init();
     for(const [botId,b] of controller.controllers){
-      for(const item of [...b.histories,...b.jobs])if(item.chatType!=='c2c'&&item.taskId&&item.groupId&&item.senderId)usageLedger.bindSession(item.taskId,{botId,groupId:item.groupId,senderId:item.senderId},false);
+      const slotIdentities=usageLedger.slotIdentities(botId);
+      let hasUnverifiableGroupHistory=false;
+      const cfgBot=config.bots.find(item=>item.id===botId);
+      if(cfgBot&&typeof cfgBot.appId==='string'&&/^\d{4,30}$/.test(cfgBot.appId))slotIdentities.add(cfgBot.appId+':'+(cfgBot.sandbox?1:0));
+      for(const item of b.jobs)if(item.chatType!=='c2c'){
+        if(!item.legacy&&item.groupId&&item.senderId&&typeof item.appId==='string'&&/^\d{4,30}$/.test(item.appId))slotIdentities.add(item.appId+':'+(item.sandbox?1:0));
+        else hasUnverifiableGroupHistory=true;
+      }
+      for(const hist of b.histories)if(hist.chatType!=='c2c'){
+        const histId=b.historyIdentity(hist);
+        if(hist.groupId&&hist.senderId&&histId&&/^\d{4,30}$/.test(histId.appId||''))slotIdentities.add(histId.appId+':'+(histId.sandbox?1:0));
+        else hasUnverifiableGroupHistory=true;
+      }
+      const uniqueSlotIdentity=!hasUnverifiableGroupHistory&&slotIdentities.size===1;
+      const recoveredIds=[];
+      for(const item of b.jobs){
+        if(usageLedger.hasCommittedCommand(item.id)){
+          if(item.commandCommitted!==true){
+            item.commandCommitted=true;
+            recoveredIds.push(item.id);
+          }else{
+            usageLedger.confirmCommittedCommand(item.id,false);
+          }
+        }
+        if(item.chatType!=='c2c'&&item.groupId&&item.senderId){
+          if(item.taskId)usageLedger.bindSession(item.taskId,{botId,groupId:item.groupId,senderId:item.senderId},false);
+          if(isMemberSourceJob(item)){
+            usageLedger.observeMember(botId,item.groupId,item.senderId,'',Number.isSafeInteger(item.createdAt)?item.createdAt:0,false,{appId:item.appId,sandbox:!!item.sandbox},{migrateLegacyName:uniqueSlotIdentity});
+          }
+        }
+      }
+      if(recoveredIds.length){
+        await b.save();
+        for(const cmdId of recoveredIds)usageLedger.confirmCommittedCommand(cmdId,false);
+      }
+      for(const hist of b.histories)if(hist.chatType!=='c2c'&&hist.groupId&&hist.senderId){
+        if(hist.taskId)usageLedger.bindSession(hist.taskId,{botId,groupId:hist.groupId,senderId:hist.senderId},false);
+        const histId=b.historyIdentity(hist);
+        if(histId&&/^\d{4,30}$/.test(histId.appId||'')){
+          usageLedger.observeMember(botId,hist.groupId,hist.senderId,'',0,false,{appId:histId.appId,sandbox:!!histId.sandbox},{migrateLegacyName:uniqueSlotIdentity});
+        }
+      }
     }
     if(usageLedger.dirty)await usageLedger.save();
   } catch (error) { usageError = { code: error.code || 'USAGE_STATE_INVALID', message: error.message || '用量统计数据无法读取。' }; }
@@ -818,7 +933,7 @@ channel.onmessage = async event => {
           else if (msg.action === "set-member-alias") {
             if (!BOT_IDS.includes(msg.botId)) throw fault('BOT_CONFIG_INVALID', '机器人编号无效。');
             if (usageError) throw fault(usageError.code, usageError.message);
-            const updated = await usageLedger.setAlias(msg.botId, msg.groupId, msg.memberId, msg.alias);
+            const updated = await usageLedger.setAlias(msg.botId, msg.groupId, msg.memberId, msg.alias, botIdentityFor(msg.botId));
             const groupId = typeof msg.filterGroupId === 'string' && msg.filterGroupId ? msg.filterGroupId : '';
             const period = ['day', 'month', 'total'].includes(msg.period) ? msg.period : 'total';
             data = { updated, stats: { ...usageLedger.ranking(msg.botId, { groupId, period, limit: 200, groupLabels: groupLabelsForBot(msg.botId), includeNamedZero: true }), groups: knownGroupsForBot(msg.botId) } };
@@ -892,14 +1007,12 @@ cindy.onHostMessage(async msg => {
     else if (msg.tool === "reply_to_qq") result = await controller.reply(args.request_id, args.text, args.session_context?.session_id, args);
     else if (msg.tool === "send_group_message") {
       if (proactiveError) throw fault(proactiveError.code, proactiveError.message);
-      const scope=await callerScope(args.session_context?.session_id);
-      if(scope.kind!=='owner'&&scope.kind!=='private-admin')throw fault("PROACTIVE_FORBIDDEN","群问答只能回复原请求，不能主动选择群发送。");
-      if(scope.kind==='private-admin'&&(args.bot_id!==scope.botId||!controller.configuredGroup(scope.botId,args.group_openid)))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能向本机器人已在设置中配置的群发送。');
       result = await proactive.send(args, args.session_context?.session_id, msg.callId);
     }
     else if (msg.tool === "update_group_settings") result = await updateGroupSettings(args,args.session_context?.session_id);
     else if (msg.tool === "end_group_session") result = await endGroupSession(args,args.session_context?.session_id);
     else if (msg.tool === "get_usage_stats") result = await getUsageStatsTool(args,args.session_context?.session_id);
+    else if (msg.tool === "list_group_members") result = await listGroupMembersTool(args,args.session_context?.session_id);
     else if (msg.tool === "publish_lan_file") result = await publishLanFileTool(args,args.session_context?.session_id,msg.callId);
     else if (msg.tool === "list_lan_files") result = await listLanFilesTool(args,args.session_context?.session_id);
     else if (msg.tool === "delete_lan_file") result = await deleteLanFileTool(args,args.session_context?.session_id);

@@ -4,10 +4,10 @@
   "id": "qq-companion-bot",
   "name": "QQ 群伙伴",
   "description": "按群选择项目、模型与推理强度；群成员 @ 即独立续聊，达到设置的空闲时长（默认 120 分钟）后新建，也可用 /new 强制切换。内置按群严格隔离的内网文件下载服务（默认开启），回复玩家后可将 Excel 等文件发布到本群专属内网下载区供自行下载，而不是直接发到群里。插件本地统计群成员每日、每月与累计 Token 用量（不消耗 AI 流量），支持私聊 Admin 管理。",
-  "whenToUse": "主人要主动给 QQ 群发通知、文字、图片或文件，回复通过 QQ 群机器人转交的问题，将生成的 Excel 或文档发布到目标群隔离的内网下载区供玩家自行下载，管理群内网下载文件，或查看连接状态、发送回执与群成员 Token 用量排行时使用。私聊 Admin 还可查看本机器人状态、群列表与成员 Token 排行、修改群备注/发送及内网下载开关、结束指定群续聊、管理本机器人已配置群的内网下载文件。直接发图片或文件到群需先开启对应开关；内网文件下载默认开启且按群严格隔离。",
-  "version": "1.16.3",
+  "whenToUse": "主人要主动给 QQ 群发通知、文字、图片或文件（支持 @ 指定群成员或 @全体成员，可先查本群已知成员列表），回复通过 QQ 群机器人转交的问题，将生成的 Excel 或文档发布到目标群隔离的内网下载区供玩家自行下载，管理群内网下载文件，或查看连接状态、发送回执与群成员 Token 用量排行时使用。私聊 Admin 还可查看本机器人状态、群列表、已配置群已知成员与成员 Token 排行、修改群备注/发送及内网下载开关、结束指定群续聊、管理本机器人已配置群的内网下载文件。直接发图片或文件到群需先开启对应开关；内网文件下载默认开启且按群严格隔离。",
+  "version": "1.17.0",
   "kind": "chip",
-  "releaseNotes": "内网文件下载新增永久有效模式（retention_days=0，或全局默认保留天数设为 0）：永久文件不自动过期也不被配额自动淘汰，只要本地磁盘文件未删除就持续有效，本地文件被删除或管理员手动删除后自动失效；限时文件仍按设定天数自动过期清理。本次更新无新增权限。",
+  "releaseNotes": "主动发群消息（send_group_message）新增 @ 人能力：支持通过 mention_openids（最多 5 位群成员 member_openid）或 mention_all（@全体成员）发送群 Markdown @ 提醒，遇到 QQ 外链拦截 40054010 时自动降级纯文本一次并在回执标注 mentions_applied；同步新增 list_group_members 工具供主人与私聊 Admin 按群和关键词查询已知群成员的 member_openid 与备注名（仅限曾在群内 @ 机器人或设置过备注的成员，群问答任务禁止调用）。本次更新无新增权限。",
   "entry": "main.js",
   "icon": "assets/icon.png",
   "command": "QQ群伙伴",
@@ -130,7 +130,7 @@
     },
     {
       "name": "send_group_message",
-      "description": "按主人的明确指令，用指定机器人主动给一个 QQ 群发送文字、图片、文件或组合；仅发图片/文件时可省略文字。无需原消息编号，目标必须为该机器人对应的 group_openid（不是群号）；可先 get_status 查看。私聊 Admin 只能指定本机器人已在设置中配置的群，不能操作其它机器人、未配置群或未知群。所有图片和文件都放在 ghost_call 顶层 attachments 交接（最多 4 项，不要改用 dir），且目标群须先在插件设置中开启对应开关（默认关闭）。需要机器人已连接、入群及 QQ 主动消息权限。群内问答任务禁止调用。相同 request_key 七天内防重复；结果不确定时检查原群，不要换编号重发。返回机器人、AppID、环境、群和消息回执。",
+      "description": "按主人的明确指令，用指定机器人主动给一个 QQ 群发送文字、图片、文件或组合；仅发图片/文件时可省略文字。支持通过 mention_openids（最多 5 位成员的 member_openid）@ 指定群成员，或通过 mention_all: true @全体成员（需同时提供 text，且勿在 text 中手写 <qqbot-at-*> 标签；可先调用 list_group_members 查看目标群已知成员的 member_openid 与备注名，切勿猜测成员 ID）。当携带 @ 提醒时走群 Markdown 通道，若因包含链接触发 QQ 外链拦截 40054010 会自动降级纯文本重试一次并在回执标注 mentions_applied: false；@全体成员需机器人为群管理员且通常单群每日限 1 次，权限或配额不足时平台直接拒绝且不降级。无需原消息编号，目标必须为该机器人对应的 group_openid（不是群号）；可先 get_status 查看。私聊 Admin 只能指定本机器人已在设置中配置的群，不能操作其它机器人、未配置群或未知群。所有图片和文件都放在 ghost_call 顶层 attachments 交接（最多 4 项，不要改用 dir），且目标群须先在插件设置中开启对应开关（默认关闭）。需要机器人已连接、入群及 QQ 主动消息权限。群内问答任务禁止调用。相同 request_key 七天内防重复；结果不确定时检查原群，不要换编号重发。返回机器人、AppID、环境、群和消息回执。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -155,7 +155,22 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 1800,
-            "description": "主人要求发送的文字，最多 1800 字符；仅发图片或文件时可省略。"
+            "description": "主人要求发送的文字，最多 1800 字符；仅发图片或文件（且不 @ 人）时可省略。"
+          },
+          "mention_openids": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            },
+            "description": "可选：要 @ 的群成员 member_openid 列表（最多 5 人，自动去重保序；不能填 QQ 号或私聊 user_openid）。仅可在提供 text 时使用；可先通过 list_group_members 查看目标群已知成员。"
+          },
+          "mention_all": {
+            "type": "boolean",
+            "description": "可选：是否 @全体成员（默认 false）。仅可在提供 text 时使用；QQ 平台通常要求机器人为群管理员且单群每日限用 1 次。"
           },
           "request_key": {
             "type": "string",
@@ -173,6 +188,46 @@
           "bot_id",
           "group_openid",
           "request_key"
+        ]
+      }
+    },
+    {
+      "name": "list_group_members",
+      "description": "查看指定机器人某个 QQ 群内已观察到的成员列表（含 member_openid、备注名/观察昵称与最近活跃时间），用于配合 send_group_message 的 mention_openids 精确 @ 群成员。仅限主人或该机器人的私聊 Admin 调用（私聊 Admin 仅限本机器人已在设置中配置的群）；群问答任务禁止调用。注意：受 QQ 开放平台限制，仅包含曾在该群 @ 过机器人或设置过备注名的已知成员，不包含从未与机器人交互过的群成员。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "bot_id": {
+            "type": "string",
+            "enum": [
+              "bot1",
+              "bot2",
+              "bot3",
+              "bot4"
+            ],
+            "description": "目标机器人编号；主人必填，私聊 Admin 默认且仅限本机器人。"
+          },
+          "group_openid": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "目标群 OpenID（不是 QQ 数字群号）。"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 80,
+            "description": "可选：按成员备注名、昵称或 member_openid 子串筛选（不区分大小写）。"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "最多返回的成员数，默认 50。"
+          }
+        },
+        "required": [
+          "group_openid"
         ]
       }
     },
