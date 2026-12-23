@@ -8304,6 +8304,10 @@ var MAX_FILES_PER_GROUP = 200;
 var MAX_BYTES_PER_GROUP = 1024 * 1024 * 1024;
 var MAX_FILES_TOTAL = 1e3;
 var MAX_BYTES_TOTAL = 4 * 1024 * 1024 * 1024;
+var MAX_PERMANENT_FILES_PER_GROUP = 1e3;
+var MAX_PERMANENT_BYTES_PER_GROUP = 2 * 1024 * 1024 * 1024;
+var MAX_PERMANENT_FILES_TOTAL = 5e3;
+var MAX_PERMANENT_BYTES_TOTAL = 8 * 1024 * 1024 * 1024;
 var DAY_MS = 24 * 60 * 60 * 1e3;
 var RATE_WINDOW_MS = 60 * 1e3;
 var RATE_MAX_FAILURES = 30;
@@ -8316,6 +8320,7 @@ var BUSINESS_ERROR_CODES = /* @__PURE__ */ new Set([
   "LAN_PORT_FORBIDDEN",
   "LAN_FILE_NOT_FOUND",
   "LAN_STORAGE_ERROR",
+  "LAN_QUOTA_EXCEEDED",
   "STORAGE_UNSUPPORTED",
   "MEDIA_UNAVAILABLE",
   "HANDOFF_UNAVAILABLE",
@@ -8422,6 +8427,7 @@ function formatTime(ms) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 function formatRemaining(expiresAt, now) {
+  if (expiresAt === null || expiresAt === void 0) return "\u6C38\u4E45\u6709\u6548";
   const left = expiresAt - now;
   if (left <= 0) return "\u5373\u5C06\u8FC7\u671F";
   const hours = Math.ceil(left / (60 * 60 * 1e3));
@@ -8558,7 +8564,7 @@ ${f.note ? `<div class="file-note">${escapeHtml(f.note)}</div>` : ""}
 <input id="filter" type="search" placeholder="\u6309\u6587\u4EF6\u540D\u3001\u5907\u6CE8\u6216\u63D0\u53D6\u7801\u7B5B\u9009..." aria-label="\u7B5B\u9009\u6587\u4EF6">
 </div>
 <div id="list" class="file-list">${rowsHtml}</div>
-<footer>\u672C\u9875\u9762\u4EC5\u9650\u5F53\u524D QQ \u7FA4\u6210\u5458\u5728\u516C\u53F8\u5185\u7F51\u4F7F\u7528\uFF0C\u8BF7\u52FF\u5916\u4F20\u7FA4\u4E13\u5C5E\u94FE\u63A5\u3002\u8FC7\u671F\u6587\u4EF6\u5C06\u81EA\u52A8\u6E05\u7406\u3002</footer>
+<footer>\u672C\u9875\u9762\u4EC5\u9650\u5F53\u524D QQ \u7FA4\u6210\u5458\u5728\u516C\u53F8\u5185\u7F51\u4F7F\u7528\uFF0C\u8BF7\u52FF\u5916\u4F20\u7FA4\u4E13\u5C5E\u94FE\u63A5\u3002\u9650\u65F6\u6587\u4EF6\u5230\u671F\u540E\u5C06\u81EA\u52A8\u6E05\u7406\uFF0C\u6C38\u4E45\u6587\u4EF6\u5728\u672C\u5730\u6587\u4EF6\u672A\u5220\u9664\u524D\u6301\u7EED\u6709\u6548\u3002</footer>
 </section></main>
 <script>
 var input=document.getElementById('filter');
@@ -8577,10 +8583,20 @@ var LanFileServer = class {
     this.now = typeof options.now === "function" ? options.now : () => Date.now();
     this.getInterfaces = typeof options.networkInterfaces === "function" ? options.networkInterfaces : () => import_node_os.default.networkInterfaces();
     this.allowEphemeralPort = options.allowEphemeralPort === true;
+    const q = options.quotas && typeof options.quotas === "object" ? options.quotas : {};
+    this.maxTimedFilesPerGroup = Number.isInteger(q.maxTimedFilesPerGroup) && q.maxTimedFilesPerGroup > 0 ? q.maxTimedFilesPerGroup : MAX_FILES_PER_GROUP;
+    this.maxTimedBytesPerGroup = Number.isInteger(q.maxTimedBytesPerGroup) && q.maxTimedBytesPerGroup > 0 ? q.maxTimedBytesPerGroup : MAX_BYTES_PER_GROUP;
+    this.maxTimedFilesTotal = Number.isInteger(q.maxTimedFilesTotal) && q.maxTimedFilesTotal > 0 ? q.maxTimedFilesTotal : MAX_FILES_TOTAL;
+    this.maxTimedBytesTotal = Number.isInteger(q.maxTimedBytesTotal) && q.maxTimedBytesTotal > 0 ? q.maxTimedBytesTotal : MAX_BYTES_TOTAL;
+    this.maxPermanentFilesPerGroup = Number.isInteger(q.maxPermanentFilesPerGroup) && q.maxPermanentFilesPerGroup > 0 ? q.maxPermanentFilesPerGroup : MAX_PERMANENT_FILES_PER_GROUP;
+    this.maxPermanentBytesPerGroup = Number.isInteger(q.maxPermanentBytesPerGroup) && q.maxPermanentBytesPerGroup > 0 ? q.maxPermanentBytesPerGroup : MAX_PERMANENT_BYTES_PER_GROUP;
+    this.maxPermanentFilesTotal = Number.isInteger(q.maxPermanentFilesTotal) && q.maxPermanentFilesTotal > 0 ? q.maxPermanentFilesTotal : MAX_PERMANENT_FILES_TOTAL;
+    this.maxPermanentBytesTotal = Number.isInteger(q.maxPermanentBytesTotal) && q.maxPermanentBytesTotal > 0 ? q.maxPermanentBytesTotal : MAX_PERMANENT_BYTES_TOTAL;
     this.config = { enabled: true, port: DEFAULT_LAN_PORT, publicHost: "", retentionDays: DEFAULT_LAN_RETENTION_DAYS };
     this.allowedGroups = /* @__PURE__ */ new Map();
     this.index = { schema: 1, groups: {}, files: [] };
     this.indexLoaded = false;
+    this.orphanSweepBlocked = false;
     this.server = null;
     this.listeningPort = null;
     this.state = "disabled";
@@ -8592,17 +8608,42 @@ var LanFileServer = class {
     this.inFlightDiskKeys = /* @__PURE__ */ new Set();
     this.inFlightPickupCodes = /* @__PURE__ */ new Set();
   }
+  _hasExistingDownloadFiles() {
+    const groupsRoot = import_node_path.default.join(this.storageDir, "groups");
+    try {
+      for (const dirEntry of import_node_fs.default.readdirSync(groupsRoot, { withFileTypes: true })) {
+        if (!dirEntry.isDirectory() || !/^[a-f0-9]{32}$/.test(dirEntry.name)) continue;
+        const entries = import_node_fs.default.readdirSync(import_node_path.default.join(groupsRoot, dirEntry.name));
+        if (entries.some((name) => name.endsWith(".bin"))) return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
   ensureLoaded() {
     if (this.indexLoaded) return;
-    this.indexLoaded = true;
-    import_node_fs.default.mkdirSync(import_node_path.default.join(this.storageDir, "groups"), { recursive: true });
+    const groupsRoot = import_node_path.default.join(this.storageDir, "groups");
+    try {
+      import_node_fs.default.mkdirSync(groupsRoot, { recursive: true });
+    } catch {
+      throw fault2("LAN_STORAGE_ERROR", "\u5185\u7F51\u4E0B\u8F7D\u5B58\u50A8\u76EE\u5F55\u4E0D\u53EF\u8BBF\u95EE\uFF0C\u8BF7\u68C0\u67E5\u672C\u673A\u78C1\u76D8\u4E0E\u6743\u9650\u3002");
+    }
     const indexPath = import_node_path.default.join(this.storageDir, "index.json");
-    if (!import_node_fs.default.existsSync(indexPath)) {
-      this.index = { schema: 1, groups: {}, files: [] };
-      return;
+    let raw;
+    try {
+      raw = import_node_fs.default.readFileSync(indexPath, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        this.orphanSweepBlocked = this._hasExistingDownloadFiles();
+        this.index = { schema: 1, groups: {}, files: [], ...this.orphanSweepBlocked ? { orphanSweepBlocked: true } : {} };
+        this.indexLoaded = true;
+        return;
+      }
+      throw fault2("LAN_STORAGE_ERROR", "\u5185\u7F51\u4E0B\u8F7D\u7D22\u5F15\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u672C\u673A\u78C1\u76D8\u4E0E\u6743\u9650\u3002");
     }
     try {
-      const parsed = JSON.parse(import_node_fs.default.readFileSync(indexPath, "utf8"));
+      const parsed = JSON.parse(raw);
       if (parsed?.schema !== 1 || typeof parsed.groups !== "object" || !parsed.groups || !Array.isArray(parsed.files)) {
         throw new Error("Invalid index schema");
       }
@@ -8623,8 +8664,12 @@ var LanFileServer = class {
       }
       const files = [];
       const seenIds = /* @__PURE__ */ new Set();
+      let skippedFiles = 0;
       for (const f of parsed.files) {
-        if (!f || typeof f.id !== "string" || !FILE_ID_RE.test(f.id) || seenIds.has(f.id) || !BOT_IDS.includes(f.botId) || typeof f.groupOpenid !== "string" || !GROUP_ID_RE2.test(f.groupOpenid) || typeof f.pickupCode !== "string" || !PICKUP_RE.test(f.pickupCode) || typeof f.fileName !== "string" || !f.fileName || !Number.isSafeInteger(f.bytes) || f.bytes < 1 || f.bytes > MAX_FILE_BYTES || !Number.isSafeInteger(f.createdAt) || !Number.isSafeInteger(f.expiresAt)) continue;
+        if (!f || typeof f.id !== "string" || !FILE_ID_RE.test(f.id) || seenIds.has(f.id) || !BOT_IDS.includes(f.botId) || typeof f.groupOpenid !== "string" || !GROUP_ID_RE2.test(f.groupOpenid) || typeof f.pickupCode !== "string" || !PICKUP_RE.test(f.pickupCode) || typeof f.fileName !== "string" || !f.fileName || !Number.isSafeInteger(f.bytes) || f.bytes < 1 || f.bytes > MAX_FILE_BYTES || !Number.isSafeInteger(f.createdAt) || f.expiresAt !== null && !Number.isSafeInteger(f.expiresAt)) {
+          skippedFiles++;
+          continue;
+        }
         seenIds.add(f.id);
         files.push({
           id: f.id,
@@ -8644,14 +8689,19 @@ var LanFileServer = class {
           downloadCount: Number.isSafeInteger(f.downloadCount) && f.downloadCount >= 0 ? f.downloadCount : 0
         });
       }
-      this.index = { schema: 1, groups, files };
+      const blocked = parsed.orphanSweepBlocked === true || skippedFiles > 0;
+      this.orphanSweepBlocked = blocked;
+      this.index = { schema: 1, groups, files, ...blocked ? { orphanSweepBlocked: true } : {} };
+      this.indexLoaded = true;
     } catch {
       try {
         const backup = import_node_path.default.join(this.storageDir, `index.corrupt.${Date.now()}.json`);
         import_node_fs.default.renameSync(indexPath, backup);
       } catch {
       }
-      this.index = { schema: 1, groups: {}, files: [] };
+      this.orphanSweepBlocked = true;
+      this.index = { schema: 1, groups: {}, files: [], orphanSweepBlocked: true };
+      this.indexLoaded = true;
     }
   }
   saveIndex() {
@@ -8663,6 +8713,8 @@ var LanFileServer = class {
     import_node_fs.default.mkdirSync(import_node_path.default.join(this.storageDir, "groups"), { recursive: true });
     const indexPath = import_node_path.default.join(this.storageDir, "index.json");
     const tmpPath = import_node_path.default.join(this.storageDir, `index.${process.pid}.${++this.writeSeq}.tmp`);
+    if (this.orphanSweepBlocked) this.index.orphanSweepBlocked = true;
+    else delete this.index.orphanSweepBlocked;
     const payload = JSON.stringify(this.index);
     try {
       import_node_fs.default.writeFileSync(tmpPath, payload, "utf8");
@@ -8731,6 +8783,24 @@ var LanFileServer = class {
     if (import_node_path.default.dirname(resolved) !== groupDir) throw fault2("LAN_FILE_NOT_FOUND", "\u6587\u4EF6\u8DEF\u5F84\u65E0\u6548\u3002");
     return resolved;
   }
+  _statDiskFile(scopeHash, fileId) {
+    let target;
+    try {
+      target = this.fileDiskPath(scopeHash, fileId);
+    } catch {
+      return { state: "missing" };
+    }
+    try {
+      const stat = import_node_fs.default.lstatSync(target);
+      return stat.isFile() && !stat.isSymbolicLink() ? { state: "present" } : { state: "missing" };
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return { state: "missing" };
+      return { state: "error", code: err?.code || "UNKNOWN" };
+    }
+  }
+  _isActive(file, now) {
+    return file.expiresAt === null || file.expiresAt > now;
+  }
   unlinkFileSafe(scopeHash, fileId) {
     try {
       const target = this.fileDiskPath(scopeHash, fileId);
@@ -8764,11 +8834,19 @@ var LanFileServer = class {
     return run;
   }
   async _applyConfig(params = {}) {
-    this.ensureLoaded();
     const enabled = params.enabled !== false;
     const port = Number.isInteger(params.port) && (params.port >= 1024 && params.port <= 65535 || this.allowEphemeralPort && params.port === 0) ? params.port : DEFAULT_LAN_PORT;
     const publicHost = typeof params.publicHost === "string" ? params.publicHost.trim().slice(0, 253) : "";
-    const retentionDays = Number.isInteger(params.retentionDays) && params.retentionDays >= 1 && params.retentionDays <= 30 ? params.retentionDays : DEFAULT_LAN_RETENTION_DAYS;
+    const retentionDays = Number.isInteger(params.retentionDays) && params.retentionDays >= 0 && params.retentionDays <= 30 ? params.retentionDays : DEFAULT_LAN_RETENTION_DAYS;
+    this.config = { enabled, port, publicHost, retentionDays };
+    try {
+      this.ensureLoaded();
+    } catch (err) {
+      await this._stopServer();
+      this.state = enabled ? "error" : "disabled";
+      this.errorCode = enabled ? BUSINESS_ERROR_CODES.has(err?.code) ? err.code : "LAN_STORAGE_ERROR" : "";
+      return this.statusSnapshot();
+    }
     const nextGroups = /* @__PURE__ */ new Map();
     let indexDirty = false;
     for (const g of Array.isArray(params.groups) ? params.groups : []) {
@@ -8946,11 +9024,23 @@ var LanFileServer = class {
     let stat;
     try {
       stat = import_node_fs.default.lstatSync(diskPath);
-    } catch {
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        const idx = this.index.files.findIndex((f) => f.id === file.id);
+        if (idx >= 0) {
+          this.index.files.splice(idx, 1);
+          this.scheduleSave();
+        }
+      }
       this._sendHtml(res, 404, renderNotFoundPage("\u6587\u4EF6\u4E0D\u53EF\u7528", "\u6587\u4EF6\u5DF2\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u6E05\u7406\u3002"), headOnly);
       return;
     }
     if (!stat.isFile() || stat.isSymbolicLink()) {
+      const idx = this.index.files.findIndex((f) => f.id === file.id);
+      if (idx >= 0) {
+        this.index.files.splice(idx, 1);
+        this.scheduleSave();
+      }
       this._sendHtml(res, 404, renderNotFoundPage("\u6587\u4EF6\u4E0D\u53EF\u7528", "\u6587\u4EF6\u5DF2\u4E0D\u53EF\u8BFB\u53D6\u3002"), headOnly);
       return;
     }
@@ -9011,6 +9101,13 @@ var LanFileServer = class {
       else this._sendHtml(res, 429, renderNotFoundPage("\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41", "\u77ED\u65F6\u95F4\u5185\u5931\u8D25\u6B21\u6570\u8FC7\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002"), headOnly);
       return;
     }
+    try {
+      this.ensureLoaded();
+    } catch {
+      if (wantsJson) this._sendJson(res, 503, { ok: false, error: "LAN_STORAGE_ERROR" }, headOnly);
+      else this._sendHtml(res, 503, renderNotFoundPage("\u670D\u52A1\u6682\u4E0D\u53EF\u7528", "\u5185\u7F51\u4E0B\u8F7D\u7D22\u5F15\u6682\u4E0D\u53EF\u8BFB\u53D6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002"), headOnly);
+      return;
+    }
     this.pruneExpired({ ignoreSaveError: true });
     const now = this.now();
     const pickupMatch = /^\/c\/([^/]+)\/?$/.exec(pathname);
@@ -9027,7 +9124,7 @@ var LanFileServer = class {
         respond404("\u63D0\u53D6\u7801\u65E0\u6548", "\u8BF7\u68C0\u67E5 8 \u4F4D\u63D0\u53D6\u7801\u662F\u5426\u8F93\u5165\u5B8C\u6574\u3002");
         return;
       }
-      const file = this.index.files.find((f) => f.pickupCode === code && f.expiresAt > now);
+      const file = this.index.files.find((f) => f.pickupCode === code && this._isActive(f, now));
       if (!file || !this.isGroupAccessible(file.botId, file.groupOpenid)) {
         respond404("\u6587\u4EF6\u4E0D\u5B58\u5728\u6216\u5DF2\u8FC7\u671F", "\u63D0\u53D6\u7801\u65E0\u6548\u3001\u6587\u4EF6\u5DF2\u8FC7\u671F\uFF0C\u6216\u6240\u5728\u7FA4\u5DF2\u5173\u95ED\u5185\u7F51\u4E0B\u8F7D\u3002");
         return;
@@ -9049,7 +9146,12 @@ var LanFileServer = class {
         respond404("\u9875\u9762\u4E0D\u53EF\u7528", "\u7FA4\u4E0B\u8F7D\u94FE\u63A5\u65E0\u6548\u3001\u5DF2\u91CD\u7F6E\uFF0C\u6216\u8BE5\u7FA4\u672A\u5F00\u542F\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u3002");
         return;
       }
-      const files = this.index.files.filter((f) => f.botId === group.botId && f.groupOpenid === group.groupOpenid && f.expiresAt > now).sort((a, b) => b.createdAt - a.createdAt);
+      this._pruneRecords({
+        ignoreSaveError: true,
+        checkDisk: true,
+        groupFilter: (f) => f.botId === group.botId && f.groupOpenid === group.groupOpenid
+      });
+      const files = this.index.files.filter((f) => f.botId === group.botId && f.groupOpenid === group.groupOpenid && this._isActive(f, now)).sort((a, b) => b.createdAt - a.createdAt);
       const policy = this.allowedGroups.get(scopeKeyOf(group.botId, group.groupOpenid));
       const label = (policy?.label || group.label || "").trim();
       const groupTitle = label || `QQ \u7FA4 \u2026${group.groupOpenid.slice(-6)}`;
@@ -9072,7 +9174,12 @@ var LanFileServer = class {
         this._sendJson(res, 404, { ok: false, error: "NOT_FOUND" }, headOnly);
         return;
       }
-      const files = this.index.files.filter((f) => f.botId === group.botId && f.groupOpenid === group.groupOpenid && f.expiresAt > now).sort((a, b) => b.createdAt - a.createdAt).map((f) => ({
+      this._pruneRecords({
+        ignoreSaveError: true,
+        checkDisk: true,
+        groupFilter: (f) => f.botId === group.botId && f.groupOpenid === group.groupOpenid
+      });
+      const files = this.index.files.filter((f) => f.botId === group.botId && f.groupOpenid === group.groupOpenid && this._isActive(f, now)).sort((a, b) => b.createdAt - a.createdAt).map((f) => ({
         id: f.id,
         fileName: f.fileName,
         bytes: f.bytes,
@@ -9080,6 +9187,7 @@ var LanFileServer = class {
         pickupCode: formatPickupCode(f.pickupCode),
         createdAt: f.createdAt,
         expiresAt: f.expiresAt,
+        permanent: f.expiresAt === null,
         downloadCount: f.downloadCount || 0,
         downloadPath: `/g/${encodeURIComponent(group.token)}/f/${encodeURIComponent(f.id)}/${encodeURIComponent(f.fileName)}`
       }));
@@ -9102,7 +9210,7 @@ var LanFileServer = class {
         return;
       }
       const file = this.index.files.find(
-        (f) => f.id === fileId && f.botId === group.botId && f.groupOpenid === group.groupOpenid && f.expiresAt > now
+        (f) => f.id === fileId && f.botId === group.botId && f.groupOpenid === group.groupOpenid && this._isActive(f, now)
       );
       if (!file) {
         respond404("\u6587\u4EF6\u4E0D\u53EF\u7528", "\u672A\u627E\u5230\u8BE5\u6587\u4EF6\uFF0C\u53EF\u80FD\u5DF2\u8FC7\u671F\u6216\u5DF2\u88AB\u5220\u9664\u3002");
@@ -9125,15 +9233,40 @@ var LanFileServer = class {
     }
     throw fault2("LAN_STORAGE_ERROR", "\u65E0\u6CD5\u751F\u6210\u552F\u4E00\u63D0\u53D6\u7801\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002");
   }
-  _enforceQuotas(botId, groupOpenid) {
+  _assertPermanentCapacity(botId, groupOpenid, incomingCount, incomingBytes) {
+    let groupCount = 0, groupBytes = 0, totalCount = 0, totalBytes = 0;
+    for (const f of this.index.files) {
+      if (f.expiresAt !== null) continue;
+      totalCount++;
+      totalBytes += f.bytes;
+      if (f.botId === botId && f.groupOpenid === groupOpenid) {
+        groupCount++;
+        groupBytes += f.bytes;
+      }
+    }
+    if (groupCount + incomingCount > this.maxPermanentFilesPerGroup || groupBytes + incomingBytes > this.maxPermanentBytesPerGroup || totalCount + incomingCount > this.maxPermanentFilesTotal || totalBytes + incomingBytes > this.maxPermanentBytesTotal) {
+      throw fault2("LAN_QUOTA_EXCEEDED", "\u672C\u7FA4\u6216\u5168\u5C40\u6C38\u4E45\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\u5DF2\u8FBE\u5BB9\u91CF\u4E0A\u9650\uFF0C\u8BF7\u5148\u5220\u9664\u65E7\u6587\u4EF6\u540E\u518D\u53D1\u5E03\u3002");
+    }
+  }
+  _assertWritableScope(botId, groupOpenid, { requireRegistered = false } = {}) {
+    if (!this.config.enabled) throw fault2("LAN_DOWNLOAD_DISABLED", "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u5DF2\u5173\u95ED\uFF0C\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u542F\u7528\u3002");
+    if (this.state !== "running") throw fault2(this.errorCode || "LAN_SERVER_UNAVAILABLE", "\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u670D\u52A1\u672A\u5728\u8FD0\u884C\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u7684\u7AEF\u53E3\u4E0E\u670D\u52A1\u72B6\u6001\u3002");
+    const policy = this.allowedGroups.get(scopeKeyOf(botId, groupOpenid));
+    if (requireRegistered ? !policy || policy.allowed !== true : policy && policy.allowed === false) {
+      throw fault2("GROUP_LAN_DOWNLOAD_DISABLED", "\u76EE\u6807\u7FA4\u5DF2\u5173\u95ED\u5185\u7F51\u6587\u4EF6\u4E0B\u8F7D\u3002");
+    }
+    return policy;
+  }
+  _enforceQuotas(botId, groupOpenid, protectedIds = /* @__PURE__ */ new Set()) {
     let changed = false;
     const evictFrom = (filterFn, maxCount, maxBytes) => {
-      const matching = this.index.files.filter(filterFn).sort((a, b) => a.createdAt - b.createdAt);
+      const matching = this.index.files.filter((f) => f.expiresAt !== null && filterFn(f)).sort((a, b) => a.createdAt - b.createdAt);
       let count = matching.length;
       let totalBytes = matching.reduce((sum, f) => sum + f.bytes, 0);
       const dropIds = /* @__PURE__ */ new Set();
       for (const f of matching) {
         if (count <= maxCount && totalBytes <= maxBytes) break;
+        if (protectedIds.has(f.id)) continue;
         dropIds.add(f.id);
         count--;
         totalBytes -= f.bytes;
@@ -9144,22 +9277,33 @@ var LanFileServer = class {
         changed = true;
       }
     };
-    evictFrom((f) => f.botId === botId && f.groupOpenid === groupOpenid, MAX_FILES_PER_GROUP, MAX_BYTES_PER_GROUP);
-    evictFrom(() => true, MAX_FILES_TOTAL, MAX_BYTES_TOTAL);
+    evictFrom((f) => f.botId === botId && f.groupOpenid === groupOpenid, this.maxTimedFilesPerGroup, this.maxTimedBytesPerGroup);
+    evictFrom(() => true, this.maxTimedFilesTotal, this.maxTimedBytesTotal);
     return changed;
   }
-  pruneExpired({ ignoreSaveError = false } = {}) {
+  _pruneRecords({ ignoreSaveError = false, checkDisk = false, groupFilter = null } = {}) {
     this.ensureLoaded();
     const now = this.now();
     const kept = [];
     let removed = 0;
+    let ioErrors = 0;
     for (const f of this.index.files) {
-      if (f.expiresAt <= now) {
+      if (f.expiresAt !== null && f.expiresAt <= now) {
         this.unlinkFileSafe(f.scopeHash, f.id);
         removed++;
-      } else {
-        kept.push(f);
+        continue;
       }
+      if (checkDisk && (!groupFilter || groupFilter(f))) {
+        const st = this._statDiskFile(f.scopeHash, f.id);
+        if (st.state === "missing") {
+          removed++;
+          continue;
+        }
+        if (st.state === "error") {
+          ioErrors++;
+        }
+      }
+      kept.push(f);
     }
     if (removed > 0) {
       this.index.files = kept;
@@ -9173,11 +9317,21 @@ var LanFileServer = class {
         this.saveIndex();
       }
     }
-    return removed;
+    return { removed, ioErrors };
+  }
+  pruneExpired({ ignoreSaveError = false, checkDisk = false, groupFilter = null } = {}) {
+    return this._pruneRecords({ ignoreSaveError, checkDisk, groupFilter }).removed;
   }
   sweep() {
-    this.ensureLoaded();
-    const expired = this.pruneExpired({ ignoreSaveError: true });
+    try {
+      this.ensureLoaded();
+    } catch {
+      return { expired: 0, orphans: 0 };
+    }
+    const { removed: expired, ioErrors } = this._pruneRecords({ ignoreSaveError: true, checkDisk: true });
+    if (ioErrors > 0 || this.orphanSweepBlocked) {
+      return { expired, orphans: 0 };
+    }
     const validKeys = new Set(this.index.files.map((f) => `${f.scopeHash}/${f.id}.bin`));
     for (const key of this.inFlightDiskKeys) validKeys.add(key);
     let orphans = 0;
@@ -9218,9 +9372,9 @@ var LanFileServer = class {
       this.allowedGroups.set(scopeKeyOf(botId, groupOpenid), { botId, groupOpenid, label: groupLabel, allowed: true });
     }
     const group = this.ensureGroupRecord(botId, groupOpenid, groupLabel || policy?.label || "");
-    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 30 ? Math.min(retentionDays, 30) : this.config.retentionDays;
+    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 0 && retentionDays <= 30 ? retentionDays : this.config.retentionDays;
     const now = this.now();
-    const expiresAt = now + effectiveDays * DAY_MS;
+    const expiresAt = effectiveDays === 0 ? null : now + effectiveDays * DAY_MS;
     const cleanNote = safeNote(note);
     const groupDir = import_node_path.default.join(this.storageDir, "groups", group.scopeHash);
     const created = [];
@@ -9228,6 +9382,10 @@ var LanFileServer = class {
     const trackedDiskKeys = [];
     const trackedCodes = [];
     try {
+      if (effectiveDays === 0) {
+        const incomingBytes = items.reduce((sum, item) => sum + (Buffer.isBuffer(item?.buffer) ? item.buffer.length : 0), 0);
+        this._assertPermanentCapacity(botId, groupOpenid, items.length, incomingBytes);
+      }
       import_node_fs.default.mkdirSync(groupDir, { recursive: true });
       for (const item of items) {
         if (!item || !Buffer.isBuffer(item.buffer) || item.buffer.length < 1 || item.buffer.length > MAX_FILE_BYTES) {
@@ -9275,11 +9433,24 @@ var LanFileServer = class {
           expiresAt,
           downloadCount: 0
         };
-        this.index.files.push(record);
         created.push(record);
       }
+      this._assertWritableScope(botId, groupOpenid, { requireRegistered: true });
+      if (effectiveDays === 0) {
+        const batchBytes = created.reduce((sum, r) => sum + r.bytes, 0);
+        this._assertPermanentCapacity(botId, groupOpenid, created.length, batchBytes);
+      }
+      for (const rec of created) {
+        if (this._statDiskFile(rec.scopeHash, rec.id).state !== "present") {
+          throw fault2("LAN_STORAGE_ERROR", "\u53D1\u5E03\u671F\u95F4\u672C\u5730\u6587\u4EF6\u4E22\u5931\u6216\u4E0D\u53EF\u8BFB\u53D6\uFF0C\u5DF2\u56DE\u6EDA\u672C\u6B21\u53D1\u5E03\u3002");
+        }
+      }
+      const createdIds = new Set(created.map((r) => r.id));
+      for (const rec of created) this.index.files.push(rec);
       this.pruneExpired();
-      this._enforceQuotas(botId, groupOpenid);
+      if (effectiveDays !== 0) {
+        this._enforceQuotas(botId, groupOpenid, createdIds);
+      }
       this.saveIndex();
     } catch (err) {
       const createdIds = new Set(created.map((r) => r.id));
@@ -9319,9 +9490,9 @@ var LanFileServer = class {
       this.allowedGroups.set(scopeKeyOf(botId, groupOpenid), { botId, groupOpenid, label: groupLabel, allowed: true });
     }
     const group = this.ensureGroupRecord(botId, groupOpenid, groupLabel || policy?.label || "");
-    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 30 ? Math.min(retentionDays, 30) : this.config.retentionDays;
+    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 0 && retentionDays <= 30 ? retentionDays : this.config.retentionDays;
     const now = this.now();
-    const expiresAt = now + effectiveDays * DAY_MS;
+    const expiresAt = effectiveDays === 0 ? null : now + effectiveDays * DAY_MS;
     const cleanNote = safeNote(note);
     const groupDir = import_node_path.default.join(this.storageDir, "groups", group.scopeHash);
     const created = [];
@@ -9329,6 +9500,14 @@ var LanFileServer = class {
     const trackedDiskKeys = [];
     const trackedCodes = [];
     try {
+      const knownHandoffBytes = (catalog.handoffs || []).reduce(
+        (sum, h) => sum + (Number.isSafeInteger(h?.size) && h.size > 0 ? h.size : 0),
+        0
+      );
+      if (effectiveDays === 0) {
+        this._assertPermanentCapacity(botId, groupOpenid, catalog.count, knownHandoffBytes);
+      }
+      let writtenBytes = 0;
       import_node_fs.default.mkdirSync(groupDir, { recursive: true });
       await readCatalogItems({
         catalog,
@@ -9337,6 +9516,10 @@ var LanFileServer = class {
         visit: async (source) => {
           if (!Buffer.isBuffer(source.buffer) || source.buffer.length < 1 || source.buffer.length > MAX_FILE_BYTES) {
             throw fault2("INVALID_MEDIA", "\u6587\u4EF6\u5185\u5BB9\u4E3A\u7A7A\u6216\u8D85\u8FC7 64 MiB \u4E0A\u9650\u3002");
+          }
+          if (effectiveDays === 0) {
+            const projectedBytes = Math.max(knownHandoffBytes, writtenBytes + source.buffer.length);
+            this._assertPermanentCapacity(botId, groupOpenid, Math.max(catalog.count, created.length + 1), projectedBytes);
           }
           const fileId = (0, import_node_crypto3.randomBytes)(12).toString("hex");
           const pickupCode = this._generatePickupCode();
@@ -9362,6 +9545,7 @@ var LanFileServer = class {
             }
           }
           writtenDiskPaths.push(diskPath);
+          writtenBytes += source.buffer.length;
           created.push({
             id: fileId,
             pickupCode,
@@ -9381,9 +9565,22 @@ var LanFileServer = class {
           });
         }
       });
+      this._assertWritableScope(botId, groupOpenid, { requireRegistered: true });
+      if (effectiveDays === 0) {
+        const batchBytes = created.reduce((sum, r) => sum + r.bytes, 0);
+        this._assertPermanentCapacity(botId, groupOpenid, created.length, batchBytes);
+      }
+      for (const rec of created) {
+        if (this._statDiskFile(rec.scopeHash, rec.id).state !== "present") {
+          throw fault2("LAN_STORAGE_ERROR", "\u53D1\u5E03\u671F\u95F4\u672C\u5730\u6587\u4EF6\u4E22\u5931\u6216\u4E0D\u53EF\u8BFB\u53D6\uFF0C\u5DF2\u56DE\u6EDA\u672C\u6B21\u53D1\u5E03\u3002");
+        }
+      }
+      const createdIds = new Set(created.map((r) => r.id));
       for (const rec of created) this.index.files.push(rec);
       this.pruneExpired();
-      this._enforceQuotas(botId, groupOpenid);
+      if (effectiveDays !== 0) {
+        this._enforceQuotas(botId, groupOpenid, createdIds);
+      }
       this.saveIndex();
     } catch (err) {
       const createdIds = new Set(created.map((r) => r.id));
@@ -9414,6 +9611,7 @@ var LanFileServer = class {
       group_portal_url: groupPortalUrl,
       display_host: net.displayHost,
       retention_days: effectiveDays,
+      permanent: effectiveDays === 0,
       files: created.map((f) => ({
         file_id: f.id,
         file_name: f.fileName,
@@ -9423,22 +9621,28 @@ var LanFileServer = class {
         download_url: this.downloadUrlFor(group.token, f),
         note: f.note || "",
         created_at: f.createdAt,
-        expires_at: f.expiresAt
+        expires_at: f.expiresAt,
+        permanent: f.expiresAt === null
       }))
     };
   }
-  listGroupFiles({ botId, groupOpenid, limit = 50 }) {
+  listGroupFiles({ botId, groupOpenid, limit = 50, offset = 0 }) {
     this.ensureLoaded();
-    this.pruneExpired();
     if (!BOT_IDS.includes(botId) || typeof groupOpenid !== "string" || !GROUP_ID_RE2.test(groupOpenid)) {
       throw fault2("INVALID_MEDIA", "\u76EE\u6807\u673A\u5668\u4EBA\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
     }
+    this._pruneRecords({
+      checkDisk: true,
+      groupFilter: (f) => f.botId === botId && f.groupOpenid === groupOpenid
+    });
     const now = this.now();
     const policy = this.allowedGroups.get(scopeKeyOf(botId, groupOpenid));
     const allowed = policy ? policy.allowed === true : true;
     const group = this.ensureGroupRecord(botId, groupOpenid, policy?.label || "");
     const capped = Number.isInteger(limit) && limit >= 1 && limit <= 200 ? limit : 50;
-    const all = this.index.files.filter((f) => f.botId === botId && f.groupOpenid === groupOpenid && f.expiresAt > now).sort((a, b) => b.createdAt - a.createdAt);
+    const safeOffset = Number.isInteger(offset) && offset >= 0 ? offset : 0;
+    const all = this.index.files.filter((f) => f.botId === botId && f.groupOpenid === groupOpenid && this._isActive(f, now)).sort((a, b) => b.createdAt - a.createdAt);
+    const page = all.slice(safeOffset, safeOffset + capped);
     const net = this.baseUrlInfo();
     const groupPortalUrl = this.state === "running" && allowed ? this.portalUrlFor(group.token) : "";
     return {
@@ -9453,7 +9657,10 @@ var LanFileServer = class {
       display_host: this.state === "running" ? net.displayHost : "",
       total_count: all.length,
       total_bytes: all.reduce((sum, f) => sum + f.bytes, 0),
-      files: all.slice(0, capped).map((f) => ({
+      offset: safeOffset,
+      limit: capped,
+      has_more: safeOffset + page.length < all.length,
+      files: page.map((f) => ({
         file_id: f.id,
         file_name: f.fileName,
         bytes: f.bytes,
@@ -9463,6 +9670,7 @@ var LanFileServer = class {
         note: f.note || "",
         created_at: f.createdAt,
         expires_at: f.expiresAt,
+        permanent: f.expiresAt === null,
         download_count: f.downloadCount || 0
       }))
     };
@@ -9531,22 +9739,29 @@ var LanFileServer = class {
     };
   }
   statusSnapshot(scopeFilter = null) {
-    this.ensureLoaded();
-    this.pruneExpired({ ignoreSaveError: true });
+    let indexReady = true;
+    try {
+      this.ensureLoaded();
+      this.pruneExpired({ ignoreSaveError: true });
+    } catch {
+      indexReady = false;
+    }
     const now = this.now();
     const net = this.baseUrlInfo();
     const counts = /* @__PURE__ */ new Map();
     let totalFiles = 0, totalBytes = 0;
-    for (const f of this.index.files) {
-      if (f.expiresAt <= now) continue;
-      const key = scopeKeyOf(f.botId, f.groupOpenid);
-      if (scopeFilter && !scopeFilter(f.botId, f.groupOpenid)) continue;
-      totalFiles++;
-      totalBytes += f.bytes;
-      const entry = counts.get(key) || { fileCount: 0, totalBytes: 0 };
-      entry.fileCount++;
-      entry.totalBytes += f.bytes;
-      counts.set(key, entry);
+    if (indexReady) {
+      for (const f of this.index.files) {
+        if (!this._isActive(f, now)) continue;
+        const key = scopeKeyOf(f.botId, f.groupOpenid);
+        if (scopeFilter && !scopeFilter(f.botId, f.groupOpenid)) continue;
+        totalFiles++;
+        totalBytes += f.bytes;
+        const entry = counts.get(key) || { fileCount: 0, totalBytes: 0 };
+        entry.fileCount++;
+        entry.totalBytes += f.bytes;
+        counts.set(key, entry);
+      }
     }
     const groups = {};
     for (const [key, policy] of this.allowedGroups.entries()) {
@@ -9702,7 +9917,7 @@ import_node_readline.default.createInterface({ input: process.stdin }).on("line"
       output({ jsonrpc: "2.0", id: request2.id, error: { code: -32601, message: "Method not found" } });
       return;
     }
-    const code = ["QQ_SECRET_REQUIRED", "QQ_NOT_CONNECTED", "PERMISSION_DENIED", "INVALID_REPLY", "REPLY_CONFLICT", "QQ_SEND_UNCERTAIN", "BOT_CONFIG_INVALID", "BOT_APP_DUPLICATE", "INVALID_GROUP_MESSAGE", "GROUP_MESSAGE_CONFLICT", "FINAL_STATE_REQUIRED", "FINAL_CONFLICT", "FINAL_INBOX_FULL", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED", "LAN_DOWNLOAD_DISABLED", "GROUP_LAN_DOWNLOAD_DISABLED", "LAN_SERVER_UNAVAILABLE", "LAN_PORT_IN_USE", "LAN_PORT_FORBIDDEN", "LAN_FILE_NOT_FOUND", "LAN_STORAGE_ERROR", "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE", "MEDIA_TOO_LARGE", "INVALID_MEDIA", "QQ_UPLOAD_FAILED", "QQ_UPLOAD_DAILY_LIMIT"].includes(error.code) || /^(IMAGE_[A-Z_]+|QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(error.code || "") ? error.code : "QQ_REQUEST_FAILED";
+    const code = ["QQ_SECRET_REQUIRED", "QQ_NOT_CONNECTED", "PERMISSION_DENIED", "INVALID_REPLY", "REPLY_CONFLICT", "QQ_SEND_UNCERTAIN", "BOT_CONFIG_INVALID", "BOT_APP_DUPLICATE", "INVALID_GROUP_MESSAGE", "GROUP_MESSAGE_CONFLICT", "FINAL_STATE_REQUIRED", "FINAL_CONFLICT", "FINAL_INBOX_FULL", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED", "LAN_DOWNLOAD_DISABLED", "GROUP_LAN_DOWNLOAD_DISABLED", "LAN_SERVER_UNAVAILABLE", "LAN_PORT_IN_USE", "LAN_PORT_FORBIDDEN", "LAN_FILE_NOT_FOUND", "LAN_STORAGE_ERROR", "LAN_QUOTA_EXCEEDED", "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE", "MEDIA_TOO_LARGE", "INVALID_MEDIA", "QQ_UPLOAD_FAILED", "QQ_UPLOAD_DAILY_LIMIT"].includes(error.code) || /^(IMAGE_[A-Z_]+|QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(error.code || "") ? error.code : "QQ_REQUEST_FAILED";
     output({ jsonrpc: "2.0", id: request2.id, error: { code: -32e3, message: code } });
   }
 });

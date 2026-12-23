@@ -193,7 +193,7 @@ function knownGroupsForBot(botId){
 }
 function groupLabelsForBot(botId){return Object.fromEntries(knownGroupsForBot(botId).map(g=>[g.groupOpenid,g.label||'']));}
 function formatFileSize(bytes){const n=Number(bytes)||0;if(n<1024)return n+' B';if(n<1024*1024)return (n/1024).toFixed(1)+' KB';return (n/(1024*1024)).toFixed(2)+' MB';}
-function formatRemainingDays(expiresAt,now=Date.now()){const left=expiresAt-now;if(left<=0)return '即将过期';const hours=Math.ceil(left/(60*60*1000));if(hours<24)return '剩余 '+hours+' 小时';return '剩余 '+Math.ceil(left/(24*60*60*1000))+' 天';}
+function formatRemainingDays(expiresAt,now=Date.now()){if(expiresAt===null||expiresAt===undefined)return '永久有效';const left=expiresAt-now;if(left<=0)return '即将过期';const hours=Math.ceil(left/(60*60*1000));if(hours<24)return '剩余 '+hours+' 小时';return '剩余 '+Math.ceil(left/(24*60*60*1000))+' 天';}
 function isGroupLanEnabled(botId,groupId){
   if(controller.config.lanDownload?.enabled===false)return false;
   const bot=controller.config.bots.find(b=>b.id===botId);
@@ -224,7 +224,7 @@ function syncLanConfig(){
       const res=await cindy.node.request({method:'lan/configure',params:lanConfigPayload(),timeoutMs:30000});
       if(res?.ok&&res.result&&typeof res.result.state==='string'){
         lanStatus=res.result;
-        lanNeedsSync=false;
+        lanNeedsSync=controller.config.lanDownload?.enabled!==false&&res.result.state==='error'&&res.result.code==='LAN_STORAGE_ERROR';
         channel.postMessage({type:'snapshot',snapshot:snapshot()});
       }else{
         lanNeedsSync=true;
@@ -530,7 +530,7 @@ async function publishLanFileTool(args,sessionId,callId){
       }
     }
     if(args.note!==undefined&&(typeof args.note!=='string'||args.note.length>120))throw fault('INVALID_MEDIA','文件备注不能超过 120 字。');
-    if(args.retention_days!==undefined&&(!Number.isInteger(args.retention_days)||args.retention_days<1||args.retention_days>30))throw fault('INVALID_MEDIA','retention_days 须为 1 到 30 之间的整数。');
+    if(args.retention_days!==undefined&&(!Number.isInteger(args.retention_days)||args.retention_days<0||args.retention_days>30))throw fault('INVALID_MEDIA','retention_days 须为 0 到 30 之间的整数（0 表示永久有效）。');
     catalog=outboundCatalog(args);
     if(!catalog.count)throw fault('INVALID_MEDIA','请通过 ghost_call 顶层 attachments 交接至少一个要发布的文件（最多 4 项，单个最大 64 MiB）。');
     if(controller.config.lanDownload?.enabled===false)throw fault('LAN_DOWNLOAD_DISABLED',mediaErrorMessage('LAN_DOWNLOAD_DISABLED'));
@@ -564,7 +564,7 @@ async function publishLanFileTool(args,sessionId,callId){
     channel.postMessage({type:'lan-updated',botId,groupId});
     return {
       ...res.result,
-      qq_reply_tip:'文件已发布到本群专属隔离的内网下载区。请使用 reply_to_qq（或 send_group_message）直接把每个文件的完整单文件直链 files[].download_url（单独成行，含本群隔离 token，请提醒勿转发跨群）连同文件名、大小与有效期发给玩家，打开链接即可直接下载，不要只发提取码让玩家手动输入（多文件超 1800 字时按完整条目分段发送；也可提示群内发 /files 随时重查本群直链列表）。若群 Markdown 通道触发 QQ 外链拦截 40054010，插件会自动尝试纯文本通道（不带 @）降级一次；若仍返回 QQ_API_40054010，插件会直接终止且不主动补发，请立即停止发送不要用同 request_id 重试，并在 Cindy 说明失败原因（玩家可在群内发 /files 自动回退提取码清单）。',
+      qq_reply_tip:'文件已发布到本群专属隔离的内网下载区。请使用 reply_to_qq（或 send_group_message）直接把每个文件的完整单文件直链 files[].download_url（单独成行，含本群隔离 token，请提醒勿转发跨群）连同文件名、大小与有效期（expires_at 为 null 时注明“永久有效，本地文件未删除前持续有效”）发给玩家，打开链接即可直接下载，不要只发提取码让玩家手动输入（多文件超 1800 字时按完整条目分段发送；也可提示群内发 /files 随时重查本群直链列表）。若群 Markdown 通道触发 QQ 外链拦截 40054010，插件会自动尝试纯文本通道（不带 @）降级一次；若仍返回 QQ_API_40054010，插件会直接终止且不主动补发，请立即停止发送不要用同 request_id 重试，并在 Cindy 说明失败原因（玩家可在群内发 /files 自动回退提取码清单）。',
     };
   }catch(error){
     await cleanupHandoffRefs(args);
@@ -574,6 +574,8 @@ async function publishLanFileTool(args,sessionId,callId){
 async function listLanFilesTool(args,sessionId){
   const limit=args.limit===undefined?50:args.limit;
   if(!Number.isInteger(limit)||limit<1||limit>200)throw fault('INVALID_LAN_QUERY','limit 须为 1 到 200 之间的整数。');
+  const offset=args.offset===undefined?0:args.offset;
+  if(!Number.isInteger(offset)||offset<0)throw fault('INVALID_LAN_QUERY','offset 须为不小于 0 的整数。');
   if(controller.config.lanDownload?.enabled!==false&&(lanNeedsSync||!lanStatus?.running))await syncLanConfig();
   if(args.request_id!==undefined){
     if(typeof args.request_id!=='string'||!args.request_id.trim())throw fault('INVALID_LAN_QUERY','request_id 无效。');
@@ -584,7 +586,7 @@ async function listLanFilesTool(args,sessionId){
     if((args.bot_id!==undefined&&args.bot_id!==botId)||(args.group_openid!==undefined&&args.group_openid!==groupId)){
       throw fault('QUESTION_FORBIDDEN','群问答任务仅可查看原问题所在群的内网文件，禁止跨群查看。');
     }
-    const res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:groupId,limit},timeoutMs:15000});
+    const res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:groupId,limit,offset},timeoutMs:15000});
     if(!res?.ok){const code=mediaErrorCode(res?.message);throw fault(code,mediaErrorMessage(code));}
     return res.result;
   }
@@ -598,14 +600,14 @@ async function listLanFilesTool(args,sessionId){
     if(botId!==scope.botId)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能查看本机器人的内网文件。');
     if(groupId){
       if(!controller.configuredGroup(scope.botId,groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能查看本机器人已在设置中配置的群。');
-      const res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:groupId,limit},timeoutMs:15000});
+      const res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:groupId,limit,offset},timeoutMs:15000});
       if(!res?.ok){const code=mediaErrorCode(res?.message);throw fault(code,mediaErrorMessage(code));}
       return res.result;
     }
     const botCfg=controller.config.bots.find(b=>b.id===botId);
     const groups=[];
     for(const g of botCfg?.groups||[]){
-      const res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:g.groupOpenid,limit},timeoutMs:15000});
+      const res=await cindy.node.request({method:'lan/list',params:{botId,groupOpenid:g.groupOpenid,limit,offset},timeoutMs:15000});
       if(res?.ok&&res.result)groups.push(res.result);
     }
     return {bot_id:botId,lan:scopedLanStatus(scope),groups};
@@ -614,13 +616,13 @@ async function listLanFilesTool(args,sessionId){
     if(!BOT_IDS.includes(args.bot_id))throw fault('BOT_CONFIG_INVALID','机器人编号无效。');
     if(groupId){
       if(!controller.knowsGroup(args.bot_id,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人。');
-      const res=await cindy.node.request({method:'lan/list',params:{botId:args.bot_id,groupOpenid:groupId,limit},timeoutMs:15000});
+      const res=await cindy.node.request({method:'lan/list',params:{botId:args.bot_id,groupOpenid:groupId,limit,offset},timeoutMs:15000});
       if(!res?.ok){const code=mediaErrorCode(res?.message);throw fault(code,mediaErrorMessage(code));}
       return res.result;
     }
     const groups=[];
     for(const g of knownGroupsForBot(args.bot_id)){
-      const res=await cindy.node.request({method:'lan/list',params:{botId:args.bot_id,groupOpenid:g.groupOpenid,limit},timeoutMs:15000});
+      const res=await cindy.node.request({method:'lan/list',params:{botId:args.bot_id,groupOpenid:g.groupOpenid,limit,offset},timeoutMs:15000});
       if(res?.ok&&res.result)groups.push(res.result);
     }
     return {bot_id:args.bot_id,lan:lanStatus,groups};
@@ -778,7 +780,9 @@ channel.onmessage = async event => {
           else if (msg.action === "clear-bot") { await controller.clearBot(msg.botId); await syncLanConfig(); data = snapshot(); }
           else if (msg.action === "lan-list-files") {
             if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== 'string' || !CHAT_ID_RE.test(msg.groupId)) throw fault('INVALID_LAN_QUERY', '群标识无效。');
-            const res = await cindy.node.request({ method: 'lan/list', params: { botId: msg.botId, groupOpenid: msg.groupId, limit: 200 }, timeoutMs: 15000 });
+            const limit = Number.isInteger(msg.limit) && msg.limit >= 1 && msg.limit <= 200 ? msg.limit : 200;
+            const offset = Number.isInteger(msg.offset) && msg.offset >= 0 ? msg.offset : 0;
+            const res = await cindy.node.request({ method: 'lan/list', params: { botId: msg.botId, groupOpenid: msg.groupId, limit, offset }, timeoutMs: 15000 });
             if (!res?.ok) { const code = mediaErrorCode(res?.message); throw fault(code, mediaErrorMessage(code)); }
             data = res.result;
           }

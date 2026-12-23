@@ -15,7 +15,7 @@
     const port = raw.port === void 0 ? DEFAULT_LAN_PORT : raw.port;
     if (!Number.isInteger(port) || port < 1024 || port > 65535) invalid("\u5185\u7F51\u4E0B\u8F7D\u7AEF\u53E3\u987B\u4E3A 1024 \u5230 65535 \u4E4B\u95F4\u7684\u6574\u6570\u3002");
     const retentionDays = raw.retentionDays === void 0 ? DEFAULT_LAN_RETENTION_DAYS : raw.retentionDays;
-    if (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 30) invalid("\u6587\u4EF6\u4FDD\u7559\u5929\u6570\u987B\u4E3A 1 \u5230 30 \u4E4B\u95F4\u7684\u6574\u6570\u3002");
+    if (!Number.isInteger(retentionDays) || retentionDays < 0 || retentionDays > 30) invalid("\u6587\u4EF6\u4FDD\u7559\u5929\u6570\u987B\u4E3A 0 \u5230 30 \u4E4B\u95F4\u7684\u6574\u6570\uFF080 \u8868\u793A\u6C38\u4E45\u6709\u6548\uFF09\u3002");
     if (raw.publicHost !== void 0 && typeof raw.publicHost !== "string") invalid("\u5BF9\u5916\u8BBF\u95EE\u5730\u5740\u65E0\u6548\u3002");
     const publicHost = typeof raw.publicHost === "string" ? raw.publicHost.trim() : "";
     if (publicHost.length > 253 || /[\s/\\?#@\u0000-\u001f\u007f]/.test(publicHost) || publicHost.includes(":") && !/^[0-9a-fA-F:]+$/.test(publicHost)) {
@@ -213,6 +213,7 @@
     "LAN_PORT_FORBIDDEN",
     "LAN_FILE_NOT_FOUND",
     "LAN_STORAGE_ERROR",
+    "LAN_QUOTA_EXCEEDED",
     "STORAGE_UNSUPPORTED",
     "MEDIA_UNAVAILABLE",
     "HANDOFF_UNAVAILABLE",
@@ -253,6 +254,8 @@
         return "\u672A\u627E\u5230\u8BE5\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\uFF0C\u53EF\u80FD\u5DF2\u8FC7\u671F\u3001\u5DF2\u5220\u9664\u6216\u4E0D\u5C5E\u4E8E\u76EE\u6807\u7FA4\u3002";
       case "LAN_STORAGE_ERROR":
         return "\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\u5199\u5165\u6216\u8BFB\u53D6\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u672C\u673A\u78C1\u76D8\u7A7A\u95F4\u4E0E\u6743\u9650\u3002";
+      case "LAN_QUOTA_EXCEEDED":
+        return "\u672C\u7FA4\u6216\u5168\u5C40\u6C38\u4E45\u5185\u7F51\u4E0B\u8F7D\u6587\u4EF6\u5DF2\u8FBE\u5BB9\u91CF\u4E0A\u9650\uFF0C\u8BF7\u5148\u5220\u9664\u65E7\u6587\u4EF6\u540E\u518D\u53D1\u5E03\u3002";
       case "STORAGE_UNSUPPORTED":
         return "\u5F53\u524D Cindy \u5BBF\u4E3B\u4E0D\u652F\u6301\u5B58\u50A8\u8BFB\u53D6\uFF0C\u56FE\u7247\u6216\u6587\u4EF6\u672A\u53D1\u9001\u3002";
       case "MEDIA_UNAVAILABLE":
@@ -403,7 +406,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.16.2";
+  var PLUGIN_VERSION = "1.16.3";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
   function parseGroupLocalCommand(commandText) {
@@ -2563,6 +2566,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     return (n / (1024 * 1024)).toFixed(2) + " MB";
   }
   function formatRemainingDays(expiresAt, now = Date.now()) {
+    if (expiresAt === null || expiresAt === void 0) return "\u6C38\u4E45\u6709\u6548";
     const left = expiresAt - now;
     if (left <= 0) return "\u5373\u5C06\u8FC7\u671F";
     const hours = Math.ceil(left / (60 * 60 * 1e3));
@@ -2601,7 +2605,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
         const res = await cindy.node.request({ method: "lan/configure", params: lanConfigPayload(), timeoutMs: 3e4 });
         if (res?.ok && res.result && typeof res.result.state === "string") {
           lanStatus = res.result;
-          lanNeedsSync = false;
+          lanNeedsSync = controller.config.lanDownload?.enabled !== false && res.result.state === "error" && res.result.code === "LAN_STORAGE_ERROR";
           channel.postMessage({ type: "snapshot", snapshot: snapshot() });
         } else {
           lanNeedsSync = true;
@@ -2986,7 +2990,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
         }
       }
       if (args.note !== void 0 && (typeof args.note !== "string" || args.note.length > 120)) throw fault2("INVALID_MEDIA", "\u6587\u4EF6\u5907\u6CE8\u4E0D\u80FD\u8D85\u8FC7 120 \u5B57\u3002");
-      if (args.retention_days !== void 0 && (!Number.isInteger(args.retention_days) || args.retention_days < 1 || args.retention_days > 30)) throw fault2("INVALID_MEDIA", "retention_days \u987B\u4E3A 1 \u5230 30 \u4E4B\u95F4\u7684\u6574\u6570\u3002");
+      if (args.retention_days !== void 0 && (!Number.isInteger(args.retention_days) || args.retention_days < 0 || args.retention_days > 30)) throw fault2("INVALID_MEDIA", "retention_days \u987B\u4E3A 0 \u5230 30 \u4E4B\u95F4\u7684\u6574\u6570\uFF080 \u8868\u793A\u6C38\u4E45\u6709\u6548\uFF09\u3002");
       catalog = outboundCatalog(args);
       if (!catalog.count) throw fault2("INVALID_MEDIA", "\u8BF7\u901A\u8FC7 ghost_call \u9876\u5C42 attachments \u4EA4\u63A5\u81F3\u5C11\u4E00\u4E2A\u8981\u53D1\u5E03\u7684\u6587\u4EF6\uFF08\u6700\u591A 4 \u9879\uFF0C\u5355\u4E2A\u6700\u5927 64 MiB\uFF09\u3002");
       if (controller.config.lanDownload?.enabled === false) throw fault2("LAN_DOWNLOAD_DISABLED", mediaErrorMessage("LAN_DOWNLOAD_DISABLED"));
@@ -3023,7 +3027,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       channel.postMessage({ type: "lan-updated", botId, groupId });
       return {
         ...res.result,
-        qq_reply_tip: "\u6587\u4EF6\u5DF2\u53D1\u5E03\u5230\u672C\u7FA4\u4E13\u5C5E\u9694\u79BB\u7684\u5185\u7F51\u4E0B\u8F7D\u533A\u3002\u8BF7\u4F7F\u7528 reply_to_qq\uFF08\u6216 send_group_message\uFF09\u76F4\u63A5\u628A\u6BCF\u4E2A\u6587\u4EF6\u7684\u5B8C\u6574\u5355\u6587\u4EF6\u76F4\u94FE files[].download_url\uFF08\u5355\u72EC\u6210\u884C\uFF0C\u542B\u672C\u7FA4\u9694\u79BB token\uFF0C\u8BF7\u63D0\u9192\u52FF\u8F6C\u53D1\u8DE8\u7FA4\uFF09\u8FDE\u540C\u6587\u4EF6\u540D\u3001\u5927\u5C0F\u4E0E\u6709\u6548\u671F\u53D1\u7ED9\u73A9\u5BB6\uFF0C\u6253\u5F00\u94FE\u63A5\u5373\u53EF\u76F4\u63A5\u4E0B\u8F7D\uFF0C\u4E0D\u8981\u53EA\u53D1\u63D0\u53D6\u7801\u8BA9\u73A9\u5BB6\u624B\u52A8\u8F93\u5165\uFF08\u591A\u6587\u4EF6\u8D85 1800 \u5B57\u65F6\u6309\u5B8C\u6574\u6761\u76EE\u5206\u6BB5\u53D1\u9001\uFF1B\u4E5F\u53EF\u63D0\u793A\u7FA4\u5185\u53D1 /files \u968F\u65F6\u91CD\u67E5\u672C\u7FA4\u76F4\u94FE\u5217\u8868\uFF09\u3002\u82E5\u7FA4 Markdown \u901A\u9053\u89E6\u53D1 QQ \u5916\u94FE\u62E6\u622A 40054010\uFF0C\u63D2\u4EF6\u4F1A\u81EA\u52A8\u5C1D\u8BD5\u7EAF\u6587\u672C\u901A\u9053\uFF08\u4E0D\u5E26 @\uFF09\u964D\u7EA7\u4E00\u6B21\uFF1B\u82E5\u4ECD\u8FD4\u56DE QQ_API_40054010\uFF0C\u63D2\u4EF6\u4F1A\u76F4\u63A5\u7EC8\u6B62\u4E14\u4E0D\u4E3B\u52A8\u8865\u53D1\uFF0C\u8BF7\u7ACB\u5373\u505C\u6B62\u53D1\u9001\u4E0D\u8981\u7528\u540C request_id \u91CD\u8BD5\uFF0C\u5E76\u5728 Cindy \u8BF4\u660E\u5931\u8D25\u539F\u56E0\uFF08\u73A9\u5BB6\u53EF\u5728\u7FA4\u5185\u53D1 /files \u81EA\u52A8\u56DE\u9000\u63D0\u53D6\u7801\u6E05\u5355\uFF09\u3002"
+        qq_reply_tip: "\u6587\u4EF6\u5DF2\u53D1\u5E03\u5230\u672C\u7FA4\u4E13\u5C5E\u9694\u79BB\u7684\u5185\u7F51\u4E0B\u8F7D\u533A\u3002\u8BF7\u4F7F\u7528 reply_to_qq\uFF08\u6216 send_group_message\uFF09\u76F4\u63A5\u628A\u6BCF\u4E2A\u6587\u4EF6\u7684\u5B8C\u6574\u5355\u6587\u4EF6\u76F4\u94FE files[].download_url\uFF08\u5355\u72EC\u6210\u884C\uFF0C\u542B\u672C\u7FA4\u9694\u79BB token\uFF0C\u8BF7\u63D0\u9192\u52FF\u8F6C\u53D1\u8DE8\u7FA4\uFF09\u8FDE\u540C\u6587\u4EF6\u540D\u3001\u5927\u5C0F\u4E0E\u6709\u6548\u671F\uFF08expires_at \u4E3A null \u65F6\u6CE8\u660E\u201C\u6C38\u4E45\u6709\u6548\uFF0C\u672C\u5730\u6587\u4EF6\u672A\u5220\u9664\u524D\u6301\u7EED\u6709\u6548\u201D\uFF09\u53D1\u7ED9\u73A9\u5BB6\uFF0C\u6253\u5F00\u94FE\u63A5\u5373\u53EF\u76F4\u63A5\u4E0B\u8F7D\uFF0C\u4E0D\u8981\u53EA\u53D1\u63D0\u53D6\u7801\u8BA9\u73A9\u5BB6\u624B\u52A8\u8F93\u5165\uFF08\u591A\u6587\u4EF6\u8D85 1800 \u5B57\u65F6\u6309\u5B8C\u6574\u6761\u76EE\u5206\u6BB5\u53D1\u9001\uFF1B\u4E5F\u53EF\u63D0\u793A\u7FA4\u5185\u53D1 /files \u968F\u65F6\u91CD\u67E5\u672C\u7FA4\u76F4\u94FE\u5217\u8868\uFF09\u3002\u82E5\u7FA4 Markdown \u901A\u9053\u89E6\u53D1 QQ \u5916\u94FE\u62E6\u622A 40054010\uFF0C\u63D2\u4EF6\u4F1A\u81EA\u52A8\u5C1D\u8BD5\u7EAF\u6587\u672C\u901A\u9053\uFF08\u4E0D\u5E26 @\uFF09\u964D\u7EA7\u4E00\u6B21\uFF1B\u82E5\u4ECD\u8FD4\u56DE QQ_API_40054010\uFF0C\u63D2\u4EF6\u4F1A\u76F4\u63A5\u7EC8\u6B62\u4E14\u4E0D\u4E3B\u52A8\u8865\u53D1\uFF0C\u8BF7\u7ACB\u5373\u505C\u6B62\u53D1\u9001\u4E0D\u8981\u7528\u540C request_id \u91CD\u8BD5\uFF0C\u5E76\u5728 Cindy \u8BF4\u660E\u5931\u8D25\u539F\u56E0\uFF08\u73A9\u5BB6\u53EF\u5728\u7FA4\u5185\u53D1 /files \u81EA\u52A8\u56DE\u9000\u63D0\u53D6\u7801\u6E05\u5355\uFF09\u3002"
       };
     } catch (error2) {
       await cleanupHandoffRefs(args);
@@ -3033,6 +3037,8 @@ ${list}`.slice(0, MAX_QQ_TEXT);
   async function listLanFilesTool(args, sessionId) {
     const limit = args.limit === void 0 ? 50 : args.limit;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw fault2("INVALID_LAN_QUERY", "limit \u987B\u4E3A 1 \u5230 200 \u4E4B\u95F4\u7684\u6574\u6570\u3002");
+    const offset = args.offset === void 0 ? 0 : args.offset;
+    if (!Number.isInteger(offset) || offset < 0) throw fault2("INVALID_LAN_QUERY", "offset \u987B\u4E3A\u4E0D\u5C0F\u4E8E 0 \u7684\u6574\u6570\u3002");
     if (controller.config.lanDownload?.enabled !== false && (lanNeedsSync || !lanStatus?.running)) await syncLanConfig();
     if (args.request_id !== void 0) {
       if (typeof args.request_id !== "string" || !args.request_id.trim()) throw fault2("INVALID_LAN_QUERY", "request_id \u65E0\u6548\u3002");
@@ -3043,7 +3049,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (args.bot_id !== void 0 && args.bot_id !== botId || args.group_openid !== void 0 && args.group_openid !== groupId2) {
         throw fault2("QUESTION_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u4EC5\u53EF\u67E5\u770B\u539F\u95EE\u9898\u6240\u5728\u7FA4\u7684\u5185\u7F51\u6587\u4EF6\uFF0C\u7981\u6B62\u8DE8\u7FA4\u67E5\u770B\u3002");
       }
-      const res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: groupId2, limit }, timeoutMs: 15e3 });
+      const res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: groupId2, limit, offset }, timeoutMs: 15e3 });
       if (!res?.ok) {
         const code = mediaErrorCode(res?.message);
         throw fault2(code, mediaErrorMessage(code));
@@ -3060,7 +3066,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (botId !== scope.botId) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u67E5\u770B\u672C\u673A\u5668\u4EBA\u7684\u5185\u7F51\u6587\u4EF6\u3002");
       if (groupId) {
         if (!controller.configuredGroup(scope.botId, groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u67E5\u770B\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
-        const res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: groupId, limit }, timeoutMs: 15e3 });
+        const res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: groupId, limit, offset }, timeoutMs: 15e3 });
         if (!res?.ok) {
           const code = mediaErrorCode(res?.message);
           throw fault2(code, mediaErrorMessage(code));
@@ -3070,7 +3076,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       const botCfg = controller.config.bots.find((b) => b.id === botId);
       const groups = [];
       for (const g of botCfg?.groups || []) {
-        const res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: g.groupOpenid, limit }, timeoutMs: 15e3 });
+        const res = await cindy.node.request({ method: "lan/list", params: { botId, groupOpenid: g.groupOpenid, limit, offset }, timeoutMs: 15e3 });
         if (res?.ok && res.result) groups.push(res.result);
       }
       return { bot_id: botId, lan: scopedLanStatus(scope), groups };
@@ -3079,7 +3085,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (!BOT_IDS.includes(args.bot_id)) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
       if (groupId) {
         if (!controller.knowsGroup(args.bot_id, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\u3002");
-        const res = await cindy.node.request({ method: "lan/list", params: { botId: args.bot_id, groupOpenid: groupId, limit }, timeoutMs: 15e3 });
+        const res = await cindy.node.request({ method: "lan/list", params: { botId: args.bot_id, groupOpenid: groupId, limit, offset }, timeoutMs: 15e3 });
         if (!res?.ok) {
           const code = mediaErrorCode(res?.message);
           throw fault2(code, mediaErrorMessage(code));
@@ -3088,7 +3094,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       }
       const groups = [];
       for (const g of knownGroupsForBot(args.bot_id)) {
-        const res = await cindy.node.request({ method: "lan/list", params: { botId: args.bot_id, groupOpenid: g.groupOpenid, limit }, timeoutMs: 15e3 });
+        const res = await cindy.node.request({ method: "lan/list", params: { botId: args.bot_id, groupOpenid: g.groupOpenid, limit, offset }, timeoutMs: 15e3 });
         if (res?.ok && res.result) groups.push(res.result);
       }
       return { bot_id: args.bot_id, lan: lanStatus, groups };
@@ -3337,7 +3343,9 @@ ${list}`.slice(0, MAX_QQ_TEXT);
               data = snapshot();
             } else if (msg.action === "lan-list-files") {
               if (!BOT_IDS.includes(msg.botId) || typeof msg.groupId !== "string" || !CHAT_ID_RE2.test(msg.groupId)) throw fault2("INVALID_LAN_QUERY", "\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
-              const res = await cindy.node.request({ method: "lan/list", params: { botId: msg.botId, groupOpenid: msg.groupId, limit: 200 }, timeoutMs: 15e3 });
+              const limit = Number.isInteger(msg.limit) && msg.limit >= 1 && msg.limit <= 200 ? msg.limit : 200;
+              const offset = Number.isInteger(msg.offset) && msg.offset >= 0 ? msg.offset : 0;
+              const res = await cindy.node.request({ method: "lan/list", params: { botId: msg.botId, groupOpenid: msg.groupId, limit, offset }, timeoutMs: 15e3 });
               if (!res?.ok) {
                 const code = mediaErrorCode(res?.message);
                 throw fault2(code, mediaErrorMessage(code));

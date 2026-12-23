@@ -114,7 +114,7 @@ const MEDIA_CODES = new Set([
   "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED",
   "LAN_DOWNLOAD_DISABLED", "GROUP_LAN_DOWNLOAD_DISABLED",
   "LAN_SERVER_UNAVAILABLE", "LAN_PORT_IN_USE", "LAN_PORT_FORBIDDEN",
-  "LAN_FILE_NOT_FOUND", "LAN_STORAGE_ERROR",
+  "LAN_FILE_NOT_FOUND", "LAN_STORAGE_ERROR", "LAN_QUOTA_EXCEEDED",
   "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE",
   "MEDIA_TOO_LARGE", "INVALID_MEDIA", "QQ_UPLOAD_FAILED", "QQ_UPLOAD_DAILY_LIMIT",
   "PERMISSION_DENIED", "QQ_NOT_CONNECTED",
@@ -141,6 +141,7 @@ export function mediaErrorMessage(code) {
     case "LAN_PORT_FORBIDDEN": return "无权监听该内网端口，请在插件设置中更换为 1024–65535 之间的端口。";
     case "LAN_FILE_NOT_FOUND": return "未找到该内网下载文件，可能已过期、已删除或不属于目标群。";
     case "LAN_STORAGE_ERROR": return "内网下载文件写入或读取失败，请检查本机磁盘空间与权限。";
+    case "LAN_QUOTA_EXCEEDED": return "本群或全局永久内网下载文件已达容量上限，请先删除旧文件后再发布。";
     case "STORAGE_UNSUPPORTED": return "当前 Cindy 宿主不支持存储读取，图片或文件未发送。";
     case "MEDIA_UNAVAILABLE": return "交接的图片或文件已不可读取，请重新发送。";
     case "HANDOFF_UNAVAILABLE": return "交接的文件已过期或已清理，请重新发送。";

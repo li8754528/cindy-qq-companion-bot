@@ -11,7 +11,7 @@ export function lanDownloadFrom(raw) {
   const port = raw.port === undefined ? DEFAULT_LAN_PORT : raw.port;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) invalid('内网下载端口须为 1024 到 65535 之间的整数。');
   const retentionDays = raw.retentionDays === undefined ? DEFAULT_LAN_RETENTION_DAYS : raw.retentionDays;
-  if (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 30) invalid('文件保留天数须为 1 到 30 之间的整数。');
+  if (!Number.isInteger(retentionDays) || retentionDays < 0 || retentionDays > 30) invalid('文件保留天数须为 0 到 30 之间的整数（0 表示永久有效）。');
   if (raw.publicHost !== undefined && typeof raw.publicHost !== 'string') invalid('对外访问地址无效。');
   const publicHost = typeof raw.publicHost === 'string' ? raw.publicHost.trim() : '';
   if (publicHost.length > 253 || /[\s/\\?#@\u0000-\u001f\u007f]/.test(publicHost) || (publicHost.includes(':') && !/^[0-9a-fA-F:]+$/.test(publicHost))) {

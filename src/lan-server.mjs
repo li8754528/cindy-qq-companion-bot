@@ -19,9 +19,13 @@ const PICKUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 unambiguous ch
 const PICKUP_RE = /^[A-Z0-9]{8}$/;
 
 export const MAX_FILES_PER_GROUP = 200;
-export const MAX_BYTES_PER_GROUP = 1024 * 1024 * 1024; // 1 GiB per group
+export const MAX_BYTES_PER_GROUP = 1024 * 1024 * 1024; // 1 GiB per group (timed files)
 export const MAX_FILES_TOTAL = 1000;
-export const MAX_BYTES_TOTAL = 4 * 1024 * 1024 * 1024; // 4 GiB total
+export const MAX_BYTES_TOTAL = 4 * 1024 * 1024 * 1024; // 4 GiB total (timed files)
+export const MAX_PERMANENT_FILES_PER_GROUP = 1000;
+export const MAX_PERMANENT_BYTES_PER_GROUP = 2 * 1024 * 1024 * 1024; // 2 GiB per group (permanent files)
+export const MAX_PERMANENT_FILES_TOTAL = 5000;
+export const MAX_PERMANENT_BYTES_TOTAL = 8 * 1024 * 1024 * 1024; // 8 GiB total (permanent files)
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RATE_WINDOW_MS = 60 * 1000;
 const RATE_MAX_FAILURES = 30;
@@ -29,7 +33,7 @@ const MAX_NOTE_LENGTH = 120;
 const BUSINESS_ERROR_CODES = new Set([
   "LAN_DOWNLOAD_DISABLED", "GROUP_LAN_DOWNLOAD_DISABLED",
   "LAN_SERVER_UNAVAILABLE", "LAN_PORT_IN_USE", "LAN_PORT_FORBIDDEN",
-  "LAN_FILE_NOT_FOUND", "LAN_STORAGE_ERROR",
+  "LAN_FILE_NOT_FOUND", "LAN_STORAGE_ERROR", "LAN_QUOTA_EXCEEDED",
   "STORAGE_UNSUPPORTED", "MEDIA_UNAVAILABLE", "HANDOFF_UNAVAILABLE",
   "MEDIA_TOO_LARGE", "INVALID_MEDIA", "PERMISSION_DENIED",
 ]);
@@ -149,6 +153,7 @@ function formatTime(ms) {
 }
 
 function formatRemaining(expiresAt, now) {
+  if (expiresAt === null || expiresAt === undefined) return "永久有效";
   const left = expiresAt - now;
   if (left <= 0) return "即将过期";
   const hours = Math.ceil(left / (60 * 60 * 1000));
@@ -298,7 +303,7 @@ ${f.note ? `<div class="file-note">${escapeHtml(f.note)}</div>` : ""}
 <input id="filter" type="search" placeholder="按文件名、备注或提取码筛选..." aria-label="筛选文件">
 </div>
 <div id="list" class="file-list">${rowsHtml}</div>
-<footer>本页面仅限当前 QQ 群成员在公司内网使用，请勿外传群专属链接。过期文件将自动清理。</footer>
+<footer>本页面仅限当前 QQ 群成员在公司内网使用，请勿外传群专属链接。限时文件到期后将自动清理，永久文件在本地文件未删除前持续有效。</footer>
 </section></main>
 <script>
 var input=document.getElementById('filter');
@@ -318,10 +323,20 @@ export class LanFileServer {
     this.now = typeof options.now === "function" ? options.now : () => Date.now();
     this.getInterfaces = typeof options.networkInterfaces === "function" ? options.networkInterfaces : () => os.networkInterfaces();
     this.allowEphemeralPort = options.allowEphemeralPort === true;
+    const q = options.quotas && typeof options.quotas === "object" ? options.quotas : {};
+    this.maxTimedFilesPerGroup = Number.isInteger(q.maxTimedFilesPerGroup) && q.maxTimedFilesPerGroup > 0 ? q.maxTimedFilesPerGroup : MAX_FILES_PER_GROUP;
+    this.maxTimedBytesPerGroup = Number.isInteger(q.maxTimedBytesPerGroup) && q.maxTimedBytesPerGroup > 0 ? q.maxTimedBytesPerGroup : MAX_BYTES_PER_GROUP;
+    this.maxTimedFilesTotal = Number.isInteger(q.maxTimedFilesTotal) && q.maxTimedFilesTotal > 0 ? q.maxTimedFilesTotal : MAX_FILES_TOTAL;
+    this.maxTimedBytesTotal = Number.isInteger(q.maxTimedBytesTotal) && q.maxTimedBytesTotal > 0 ? q.maxTimedBytesTotal : MAX_BYTES_TOTAL;
+    this.maxPermanentFilesPerGroup = Number.isInteger(q.maxPermanentFilesPerGroup) && q.maxPermanentFilesPerGroup > 0 ? q.maxPermanentFilesPerGroup : MAX_PERMANENT_FILES_PER_GROUP;
+    this.maxPermanentBytesPerGroup = Number.isInteger(q.maxPermanentBytesPerGroup) && q.maxPermanentBytesPerGroup > 0 ? q.maxPermanentBytesPerGroup : MAX_PERMANENT_BYTES_PER_GROUP;
+    this.maxPermanentFilesTotal = Number.isInteger(q.maxPermanentFilesTotal) && q.maxPermanentFilesTotal > 0 ? q.maxPermanentFilesTotal : MAX_PERMANENT_FILES_TOTAL;
+    this.maxPermanentBytesTotal = Number.isInteger(q.maxPermanentBytesTotal) && q.maxPermanentBytesTotal > 0 ? q.maxPermanentBytesTotal : MAX_PERMANENT_BYTES_TOTAL;
     this.config = { enabled: true, port: DEFAULT_LAN_PORT, publicHost: "", retentionDays: DEFAULT_LAN_RETENTION_DAYS };
     this.allowedGroups = new Map();
     this.index = { schema: 1, groups: {}, files: [] };
     this.indexLoaded = false;
+    this.orphanSweepBlocked = false;
     this.server = null;
     this.listeningPort = null;
     this.state = "disabled"; // 'disabled' | 'running' | 'error'
@@ -336,17 +351,45 @@ export class LanFileServer {
     this.inFlightPickupCodes = new Set();
   }
 
+  _hasExistingDownloadFiles() {
+    const groupsRoot = path.join(this.storageDir, "groups");
+    try {
+      for (const dirEntry of fs.readdirSync(groupsRoot, { withFileTypes: true })) {
+        if (!dirEntry.isDirectory() || !/^[a-f0-9]{32}$/.test(dirEntry.name)) continue;
+        const entries = fs.readdirSync(path.join(groupsRoot, dirEntry.name));
+        if (entries.some(name => name.endsWith(".bin"))) return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
   ensureLoaded() {
     if (this.indexLoaded) return;
-    this.indexLoaded = true;
-    fs.mkdirSync(path.join(this.storageDir, "groups"), { recursive: true });
+    const groupsRoot = path.join(this.storageDir, "groups");
+    try {
+      fs.mkdirSync(groupsRoot, { recursive: true });
+    } catch {
+      throw fault("LAN_STORAGE_ERROR", "内网下载存储目录不可访问，请检查本机磁盘与权限。");
+    }
     const indexPath = path.join(this.storageDir, "index.json");
-    if (!fs.existsSync(indexPath)) {
-      this.index = { schema: 1, groups: {}, files: [] };
-      return;
+    let raw;
+    try {
+      raw = fs.readFileSync(indexPath, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        this.orphanSweepBlocked = this._hasExistingDownloadFiles();
+        this.index = { schema: 1, groups: {}, files: [], ...(this.orphanSweepBlocked ? { orphanSweepBlocked: true } : {}) };
+        this.indexLoaded = true;
+        return;
+      }
+      // Transient I/O or permission errors (e.g. EIO/EACCES) must NOT mark the
+      // index loaded or overwrite index.json; a later call will retry cleanly.
+      throw fault("LAN_STORAGE_ERROR", "内网下载索引读取失败，请检查本机磁盘与权限。");
     }
     try {
-      const parsed = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+      const parsed = JSON.parse(raw);
       if (parsed?.schema !== 1 || typeof parsed.groups !== "object" || !parsed.groups || !Array.isArray(parsed.files)) {
         throw new Error("Invalid index schema");
       }
@@ -368,13 +411,17 @@ export class LanFileServer {
       }
       const files = [];
       const seenIds = new Set();
+      let skippedFiles = 0;
       for (const f of parsed.files) {
         if (!f || typeof f.id !== "string" || !FILE_ID_RE.test(f.id) || seenIds.has(f.id)
           || !BOT_IDS.includes(f.botId) || typeof f.groupOpenid !== "string" || !GROUP_ID_RE.test(f.groupOpenid)
           || typeof f.pickupCode !== "string" || !PICKUP_RE.test(f.pickupCode)
           || typeof f.fileName !== "string" || !f.fileName
           || !Number.isSafeInteger(f.bytes) || f.bytes < 1 || f.bytes > MAX_FILE_BYTES
-          || !Number.isSafeInteger(f.createdAt) || !Number.isSafeInteger(f.expiresAt)) continue;
+          || !Number.isSafeInteger(f.createdAt) || (f.expiresAt !== null && !Number.isSafeInteger(f.expiresAt))) {
+          skippedFiles++;
+          continue;
+        }
         seenIds.add(f.id);
         files.push({
           id: f.id,
@@ -394,13 +441,18 @@ export class LanFileServer {
           downloadCount: Number.isSafeInteger(f.downloadCount) && f.downloadCount >= 0 ? f.downloadCount : 0,
         });
       }
-      this.index = { schema: 1, groups, files };
+      const blocked = parsed.orphanSweepBlocked === true || skippedFiles > 0;
+      this.orphanSweepBlocked = blocked;
+      this.index = { schema: 1, groups, files, ...(blocked ? { orphanSweepBlocked: true } : {}) };
+      this.indexLoaded = true;
     } catch {
       try {
         const backup = path.join(this.storageDir, `index.corrupt.${Date.now()}.json`);
         fs.renameSync(indexPath, backup);
       } catch { /* ignore backup error */ }
-      this.index = { schema: 1, groups: {}, files: [] };
+      this.orphanSweepBlocked = true;
+      this.index = { schema: 1, groups: {}, files: [], orphanSweepBlocked: true };
+      this.indexLoaded = true;
     }
   }
 
@@ -410,6 +462,8 @@ export class LanFileServer {
     fs.mkdirSync(path.join(this.storageDir, "groups"), { recursive: true });
     const indexPath = path.join(this.storageDir, "index.json");
     const tmpPath = path.join(this.storageDir, `index.${process.pid}.${++this.writeSeq}.tmp`);
+    if (this.orphanSweepBlocked) this.index.orphanSweepBlocked = true;
+    else delete this.index.orphanSweepBlocked;
     const payload = JSON.stringify(this.index);
     try {
       fs.writeFileSync(tmpPath, payload, "utf8");
@@ -473,6 +527,23 @@ export class LanFileServer {
     return resolved;
   }
 
+  _statDiskFile(scopeHash, fileId) {
+    let target;
+    try { target = this.fileDiskPath(scopeHash, fileId); }
+    catch { return { state: "missing" }; }
+    try {
+      const stat = fs.lstatSync(target);
+      return stat.isFile() && !stat.isSymbolicLink() ? { state: "present" } : { state: "missing" };
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return { state: "missing" };
+      return { state: "error", code: err?.code || "UNKNOWN" };
+    }
+  }
+
+  _isActive(file, now) {
+    return file.expiresAt === null || file.expiresAt > now;
+  }
+
   unlinkFileSafe(scopeHash, fileId) {
     try {
       const target = this.fileDiskPath(scopeHash, fileId);
@@ -510,15 +581,23 @@ export class LanFileServer {
   }
 
   async _applyConfig(params = {}) {
-    this.ensureLoaded();
     const enabled = params.enabled !== false;
     const port = Number.isInteger(params.port) && (params.port >= 1024 && params.port <= 65535 || (this.allowEphemeralPort && params.port === 0))
       ? params.port
       : DEFAULT_LAN_PORT;
     const publicHost = typeof params.publicHost === "string" ? params.publicHost.trim().slice(0, 253) : "";
-    const retentionDays = Number.isInteger(params.retentionDays) && params.retentionDays >= 1 && params.retentionDays <= 30
+    const retentionDays = Number.isInteger(params.retentionDays) && params.retentionDays >= 0 && params.retentionDays <= 30
       ? params.retentionDays
       : DEFAULT_LAN_RETENTION_DAYS;
+    this.config = { enabled, port, publicHost, retentionDays };
+    try {
+      this.ensureLoaded();
+    } catch (err) {
+      await this._stopServer();
+      this.state = enabled ? "error" : "disabled";
+      this.errorCode = enabled ? (BUSINESS_ERROR_CODES.has(err?.code) ? err.code : "LAN_STORAGE_ERROR") : "";
+      return this.statusSnapshot();
+    }
 
     const nextGroups = new Map();
     let indexDirty = false;
@@ -689,8 +768,23 @@ export class LanFileServer {
     catch { this._sendHtml(res, 404, renderNotFoundPage("文件不可用", "未找到该文件，可能已过期或已被清理。"), headOnly); return; }
     let stat;
     try { stat = fs.lstatSync(diskPath); }
-    catch { this._sendHtml(res, 404, renderNotFoundPage("文件不可用", "文件已不存在或已被清理。"), headOnly); return; }
+    catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        const idx = this.index.files.findIndex(f => f.id === file.id);
+        if (idx >= 0) {
+          this.index.files.splice(idx, 1);
+          this.scheduleSave();
+        }
+      }
+      this._sendHtml(res, 404, renderNotFoundPage("文件不可用", "文件已不存在或已被清理。"), headOnly);
+      return;
+    }
     if (!stat.isFile() || stat.isSymbolicLink()) {
+      const idx = this.index.files.findIndex(f => f.id === file.id);
+      if (idx >= 0) {
+        this.index.files.splice(idx, 1);
+        this.scheduleSave();
+      }
       this._sendHtml(res, 404, renderNotFoundPage("文件不可用", "文件已不可读取。"), headOnly);
       return;
     }
@@ -750,6 +844,13 @@ export class LanFileServer {
       return;
     }
 
+    try {
+      this.ensureLoaded();
+    } catch {
+      if (wantsJson) this._sendJson(res, 503, { ok: false, error: "LAN_STORAGE_ERROR" }, headOnly);
+      else this._sendHtml(res, 503, renderNotFoundPage("服务暂不可用", "内网下载索引暂不可读取，请稍后重试。"), headOnly);
+      return;
+    }
     this.pruneExpired({ ignoreSaveError: true });
     const now = this.now();
 
@@ -760,7 +861,7 @@ export class LanFileServer {
       try { decoded = decodeURIComponent(pickupMatch[1]); } catch { respond404("提取码无效", "提取码格式不正确。"); return; }
       const code = normalizePickupCode(decoded);
       if (!PICKUP_RE.test(code)) { respond404("提取码无效", "请检查 8 位提取码是否输入完整。"); return; }
-      const file = this.index.files.find(f => f.pickupCode === code && f.expiresAt > now);
+      const file = this.index.files.find(f => f.pickupCode === code && this._isActive(f, now));
       if (!file || !this.isGroupAccessible(file.botId, file.groupOpenid)) {
         respond404("文件不存在或已过期", "提取码无效、文件已过期，或所在群已关闭内网下载。");
         return;
@@ -779,8 +880,13 @@ export class LanFileServer {
         respond404("页面不可用", "群下载链接无效、已重置，或该群未开启内网文件下载。");
         return;
       }
+      this._pruneRecords({
+        ignoreSaveError: true,
+        checkDisk: true,
+        groupFilter: f => f.botId === group.botId && f.groupOpenid === group.groupOpenid,
+      });
       const files = this.index.files
-        .filter(f => f.botId === group.botId && f.groupOpenid === group.groupOpenid && f.expiresAt > now)
+        .filter(f => f.botId === group.botId && f.groupOpenid === group.groupOpenid && this._isActive(f, now))
         .sort((a, b) => b.createdAt - a.createdAt);
       const policy = this.allowedGroups.get(scopeKeyOf(group.botId, group.groupOpenid));
       const label = (policy?.label || group.label || "").trim();
@@ -800,8 +906,13 @@ export class LanFileServer {
         this._sendJson(res, 404, { ok: false, error: "NOT_FOUND" }, headOnly);
         return;
       }
+      this._pruneRecords({
+        ignoreSaveError: true,
+        checkDisk: true,
+        groupFilter: f => f.botId === group.botId && f.groupOpenid === group.groupOpenid,
+      });
       const files = this.index.files
-        .filter(f => f.botId === group.botId && f.groupOpenid === group.groupOpenid && f.expiresAt > now)
+        .filter(f => f.botId === group.botId && f.groupOpenid === group.groupOpenid && this._isActive(f, now))
         .sort((a, b) => b.createdAt - a.createdAt)
         .map(f => ({
           id: f.id,
@@ -811,6 +922,7 @@ export class LanFileServer {
           pickupCode: formatPickupCode(f.pickupCode),
           createdAt: f.createdAt,
           expiresAt: f.expiresAt,
+          permanent: f.expiresAt === null,
           downloadCount: f.downloadCount || 0,
           downloadPath: `/g/${encodeURIComponent(group.token)}/f/${encodeURIComponent(f.id)}/${encodeURIComponent(f.fileName)}`,
         }));
@@ -836,7 +948,7 @@ export class LanFileServer {
       }
       // Strict cross-group isolation check: file MUST belong to this exact (botId, groupOpenid).
       const file = this.index.files.find(
-        f => f.id === fileId && f.botId === group.botId && f.groupOpenid === group.groupOpenid && f.expiresAt > now,
+        f => f.id === fileId && f.botId === group.botId && f.groupOpenid === group.groupOpenid && this._isActive(f, now),
       );
       if (!file) {
         respond404("文件不可用", "未找到该文件，可能已过期或已被删除。");
@@ -862,15 +974,49 @@ export class LanFileServer {
     throw fault("LAN_STORAGE_ERROR", "无法生成唯一提取码，请稍后重试。");
   }
 
-  _enforceQuotas(botId, groupOpenid) {
+  _assertPermanentCapacity(botId, groupOpenid, incomingCount, incomingBytes) {
+    let groupCount = 0, groupBytes = 0, totalCount = 0, totalBytes = 0;
+    for (const f of this.index.files) {
+      if (f.expiresAt !== null) continue;
+      totalCount++;
+      totalBytes += f.bytes;
+      if (f.botId === botId && f.groupOpenid === groupOpenid) {
+        groupCount++;
+        groupBytes += f.bytes;
+      }
+    }
+    if (groupCount + incomingCount > this.maxPermanentFilesPerGroup
+      || groupBytes + incomingBytes > this.maxPermanentBytesPerGroup
+      || totalCount + incomingCount > this.maxPermanentFilesTotal
+      || totalBytes + incomingBytes > this.maxPermanentBytesTotal) {
+      throw fault("LAN_QUOTA_EXCEEDED", "本群或全局永久内网下载文件已达容量上限，请先删除旧文件后再发布。");
+    }
+  }
+
+  _assertWritableScope(botId, groupOpenid, { requireRegistered = false } = {}) {
+    if (!this.config.enabled) throw fault("LAN_DOWNLOAD_DISABLED", "内网文件下载服务已关闭，请在插件设置中启用。");
+    if (this.state !== "running") throw fault(this.errorCode || "LAN_SERVER_UNAVAILABLE", "内网文件下载服务未在运行，请检查插件设置中的端口与服务状态。");
+    const policy = this.allowedGroups.get(scopeKeyOf(botId, groupOpenid));
+    if (requireRegistered ? (!policy || policy.allowed !== true) : (policy && policy.allowed === false)) {
+      throw fault("GROUP_LAN_DOWNLOAD_DISABLED", "目标群已关闭内网文件下载。");
+    }
+    return policy;
+  }
+
+  _enforceQuotas(botId, groupOpenid, protectedIds = new Set()) {
     let changed = false;
     const evictFrom = (filterFn, maxCount, maxBytes) => {
-      const matching = this.index.files.filter(filterFn).sort((a, b) => a.createdAt - b.createdAt);
+      // Timed-file quotas only count and evict timed files; permanent files have
+      // their own capacity guard and are never auto-evicted or counted here.
+      const matching = this.index.files
+        .filter(f => f.expiresAt !== null && filterFn(f))
+        .sort((a, b) => a.createdAt - b.createdAt);
       let count = matching.length;
       let totalBytes = matching.reduce((sum, f) => sum + f.bytes, 0);
       const dropIds = new Set();
       for (const f of matching) {
         if (count <= maxCount && totalBytes <= maxBytes) break;
+        if (protectedIds.has(f.id)) continue;
         dropIds.add(f.id);
         count--;
         totalBytes -= f.bytes;
@@ -881,23 +1027,34 @@ export class LanFileServer {
         changed = true;
       }
     };
-    evictFrom(f => f.botId === botId && f.groupOpenid === groupOpenid, MAX_FILES_PER_GROUP, MAX_BYTES_PER_GROUP);
-    evictFrom(() => true, MAX_FILES_TOTAL, MAX_BYTES_TOTAL);
+    evictFrom(f => f.botId === botId && f.groupOpenid === groupOpenid, this.maxTimedFilesPerGroup, this.maxTimedBytesPerGroup);
+    evictFrom(() => true, this.maxTimedFilesTotal, this.maxTimedBytesTotal);
     return changed;
   }
 
-  pruneExpired({ ignoreSaveError = false } = {}) {
+  _pruneRecords({ ignoreSaveError = false, checkDisk = false, groupFilter = null } = {}) {
     this.ensureLoaded();
     const now = this.now();
     const kept = [];
     let removed = 0;
+    let ioErrors = 0;
     for (const f of this.index.files) {
-      if (f.expiresAt <= now) {
+      if (f.expiresAt !== null && f.expiresAt <= now) {
         this.unlinkFileSafe(f.scopeHash, f.id);
         removed++;
-      } else {
-        kept.push(f);
+        continue;
       }
+      if (checkDisk && (!groupFilter || groupFilter(f))) {
+        const st = this._statDiskFile(f.scopeHash, f.id);
+        if (st.state === "missing") {
+          removed++;
+          continue;
+        }
+        if (st.state === "error") {
+          ioErrors++;
+        }
+      }
+      kept.push(f);
     }
     if (removed > 0) {
       this.index.files = kept;
@@ -907,12 +1064,24 @@ export class LanFileServer {
         this.saveIndex();
       }
     }
-    return removed;
+    return { removed, ioErrors };
+  }
+
+  pruneExpired({ ignoreSaveError = false, checkDisk = false, groupFilter = null } = {}) {
+    return this._pruneRecords({ ignoreSaveError, checkDisk, groupFilter }).removed;
   }
 
   sweep() {
-    this.ensureLoaded();
-    const expired = this.pruneExpired({ ignoreSaveError: true });
+    try {
+      this.ensureLoaded();
+    } catch {
+      return { expired: 0, orphans: 0 };
+    }
+    const { removed: expired, ioErrors } = this._pruneRecords({ ignoreSaveError: true, checkDisk: true });
+    if (ioErrors > 0 || this.orphanSweepBlocked) {
+      // Never run orphan deletion after transient stat errors or index recovery.
+      return { expired, orphans: 0 };
+    }
     const validKeys = new Set(this.index.files.map(f => `${f.scopeHash}/${f.id}.bin`));
     for (const key of this.inFlightDiskKeys) validKeys.add(key);
     let orphans = 0;
@@ -951,11 +1120,11 @@ export class LanFileServer {
       this.allowedGroups.set(scopeKeyOf(botId, groupOpenid), { botId, groupOpenid, label: groupLabel, allowed: true });
     }
     const group = this.ensureGroupRecord(botId, groupOpenid, groupLabel || policy?.label || "");
-    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 30
-      ? Math.min(retentionDays, 30)
+    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 0 && retentionDays <= 30
+      ? retentionDays
       : this.config.retentionDays;
     const now = this.now();
-    const expiresAt = now + effectiveDays * DAY_MS;
+    const expiresAt = effectiveDays === 0 ? null : now + effectiveDays * DAY_MS;
     const cleanNote = safeNote(note);
     const groupDir = path.join(this.storageDir, "groups", group.scopeHash);
 
@@ -964,6 +1133,10 @@ export class LanFileServer {
     const trackedDiskKeys = [];
     const trackedCodes = [];
     try {
+      if (effectiveDays === 0) {
+        const incomingBytes = items.reduce((sum, item) => sum + (Buffer.isBuffer(item?.buffer) ? item.buffer.length : 0), 0);
+        this._assertPermanentCapacity(botId, groupOpenid, items.length, incomingBytes);
+      }
       fs.mkdirSync(groupDir, { recursive: true });
       for (const item of items) {
         if (!item || !Buffer.isBuffer(item.buffer) || item.buffer.length < 1 || item.buffer.length > MAX_FILE_BYTES) {
@@ -1009,11 +1182,25 @@ export class LanFileServer {
           expiresAt,
           downloadCount: 0,
         };
-        this.index.files.push(record);
         created.push(record);
       }
+      // Re-verify scope, permanent capacity, and disk presence of every newly written file before commit.
+      this._assertWritableScope(botId, groupOpenid, { requireRegistered: true });
+      if (effectiveDays === 0) {
+        const batchBytes = created.reduce((sum, r) => sum + r.bytes, 0);
+        this._assertPermanentCapacity(botId, groupOpenid, created.length, batchBytes);
+      }
+      for (const rec of created) {
+        if (this._statDiskFile(rec.scopeHash, rec.id).state !== "present") {
+          throw fault("LAN_STORAGE_ERROR", "发布期间本地文件丢失或不可读取，已回滚本次发布。");
+        }
+      }
+      const createdIds = new Set(created.map(r => r.id));
+      for (const rec of created) this.index.files.push(rec);
       this.pruneExpired();
-      this._enforceQuotas(botId, groupOpenid);
+      if (effectiveDays !== 0) {
+        this._enforceQuotas(botId, groupOpenid, createdIds);
+      }
       this.saveIndex();
     } catch (err) {
       const createdIds = new Set(created.map(r => r.id));
@@ -1050,11 +1237,11 @@ export class LanFileServer {
       this.allowedGroups.set(scopeKeyOf(botId, groupOpenid), { botId, groupOpenid, label: groupLabel, allowed: true });
     }
     const group = this.ensureGroupRecord(botId, groupOpenid, groupLabel || policy?.label || "");
-    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 30
-      ? Math.min(retentionDays, 30)
+    const effectiveDays = Number.isInteger(retentionDays) && retentionDays >= 0 && retentionDays <= 30
+      ? retentionDays
       : this.config.retentionDays;
     const now = this.now();
-    const expiresAt = now + effectiveDays * DAY_MS;
+    const expiresAt = effectiveDays === 0 ? null : now + effectiveDays * DAY_MS;
     const cleanNote = safeNote(note);
     const groupDir = path.join(this.storageDir, "groups", group.scopeHash);
 
@@ -1063,6 +1250,15 @@ export class LanFileServer {
     const trackedDiskKeys = [];
     const trackedCodes = [];
     try {
+      const knownHandoffBytes = (catalog.handoffs || []).reduce(
+        (sum, h) => sum + (Number.isSafeInteger(h?.size) && h.size > 0 ? h.size : 0),
+        0,
+      );
+      if (effectiveDays === 0) {
+        // Pre-check permanent file count & known handoff bytes before streaming from Cindy storage.
+        this._assertPermanentCapacity(botId, groupOpenid, catalog.count, knownHandoffBytes);
+      }
+      let writtenBytes = 0;
       fs.mkdirSync(groupDir, { recursive: true });
       await readCatalogItems({
         catalog,
@@ -1071,6 +1267,10 @@ export class LanFileServer {
         visit: async source => {
           if (!Buffer.isBuffer(source.buffer) || source.buffer.length < 1 || source.buffer.length > MAX_FILE_BYTES) {
             throw fault("INVALID_MEDIA", "文件内容为空或超过 64 MiB 上限。");
+          }
+          if (effectiveDays === 0) {
+            const projectedBytes = Math.max(knownHandoffBytes, writtenBytes + source.buffer.length);
+            this._assertPermanentCapacity(botId, groupOpenid, Math.max(catalog.count, created.length + 1), projectedBytes);
           }
           const fileId = randomBytes(12).toString("hex");
           const pickupCode = this._generatePickupCode();
@@ -1092,6 +1292,7 @@ export class LanFileServer {
             try { fs.unlinkSync(tmpPath); } catch {}
           }
           writtenDiskPaths.push(diskPath);
+          writtenBytes += source.buffer.length;
           created.push({
             id: fileId,
             pickupCode,
@@ -1111,9 +1312,23 @@ export class LanFileServer {
           });
         },
       });
+      // Re-verify global/group policy (must remain registered & allowed), permanent capacity, and disk presence before commit.
+      this._assertWritableScope(botId, groupOpenid, { requireRegistered: true });
+      if (effectiveDays === 0) {
+        const batchBytes = created.reduce((sum, r) => sum + r.bytes, 0);
+        this._assertPermanentCapacity(botId, groupOpenid, created.length, batchBytes);
+      }
+      for (const rec of created) {
+        if (this._statDiskFile(rec.scopeHash, rec.id).state !== "present") {
+          throw fault("LAN_STORAGE_ERROR", "发布期间本地文件丢失或不可读取，已回滚本次发布。");
+        }
+      }
+      const createdIds = new Set(created.map(r => r.id));
       for (const rec of created) this.index.files.push(rec);
       this.pruneExpired();
-      this._enforceQuotas(botId, groupOpenid);
+      if (effectiveDays !== 0) {
+        this._enforceQuotas(botId, groupOpenid, createdIds);
+      }
       this.saveIndex();
     } catch (err) {
       const createdIds = new Set(created.map(r => r.id));
@@ -1140,6 +1355,7 @@ export class LanFileServer {
       group_portal_url: groupPortalUrl,
       display_host: net.displayHost,
       retention_days: effectiveDays,
+      permanent: effectiveDays === 0,
       files: created.map(f => ({
         file_id: f.id,
         file_name: f.fileName,
@@ -1150,24 +1366,30 @@ export class LanFileServer {
         note: f.note || "",
         created_at: f.createdAt,
         expires_at: f.expiresAt,
+        permanent: f.expiresAt === null,
       })),
     };
   }
 
-  listGroupFiles({ botId, groupOpenid, limit = 50 }) {
+  listGroupFiles({ botId, groupOpenid, limit = 50, offset = 0 }) {
     this.ensureLoaded();
-    this.pruneExpired();
     if (!BOT_IDS.includes(botId) || typeof groupOpenid !== "string" || !GROUP_ID_RE.test(groupOpenid)) {
       throw fault("INVALID_MEDIA", "目标机器人或群标识无效。");
     }
+    this._pruneRecords({
+      checkDisk: true,
+      groupFilter: f => f.botId === botId && f.groupOpenid === groupOpenid,
+    });
     const now = this.now();
     const policy = this.allowedGroups.get(scopeKeyOf(botId, groupOpenid));
     const allowed = policy ? policy.allowed === true : true;
     const group = this.ensureGroupRecord(botId, groupOpenid, policy?.label || "");
     const capped = Number.isInteger(limit) && limit >= 1 && limit <= 200 ? limit : 50;
+    const safeOffset = Number.isInteger(offset) && offset >= 0 ? offset : 0;
     const all = this.index.files
-      .filter(f => f.botId === botId && f.groupOpenid === groupOpenid && f.expiresAt > now)
+      .filter(f => f.botId === botId && f.groupOpenid === groupOpenid && this._isActive(f, now))
       .sort((a, b) => b.createdAt - a.createdAt);
+    const page = all.slice(safeOffset, safeOffset + capped);
     const net = this.baseUrlInfo();
     const groupPortalUrl = this.state === "running" && allowed ? this.portalUrlFor(group.token) : "";
     return {
@@ -1182,7 +1404,10 @@ export class LanFileServer {
       display_host: this.state === "running" ? net.displayHost : "",
       total_count: all.length,
       total_bytes: all.reduce((sum, f) => sum + f.bytes, 0),
-      files: all.slice(0, capped).map(f => ({
+      offset: safeOffset,
+      limit: capped,
+      has_more: safeOffset + page.length < all.length,
+      files: page.map(f => ({
         file_id: f.id,
         file_name: f.fileName,
         bytes: f.bytes,
@@ -1192,6 +1417,7 @@ export class LanFileServer {
         note: f.note || "",
         created_at: f.createdAt,
         expires_at: f.expiresAt,
+        permanent: f.expiresAt === null,
         download_count: f.downloadCount || 0,
       })),
     };
@@ -1266,22 +1492,29 @@ export class LanFileServer {
   }
 
   statusSnapshot(scopeFilter = null) {
-    this.ensureLoaded();
-    this.pruneExpired({ ignoreSaveError: true });
+    let indexReady = true;
+    try {
+      this.ensureLoaded();
+      this.pruneExpired({ ignoreSaveError: true });
+    } catch {
+      indexReady = false;
+    }
     const now = this.now();
     const net = this.baseUrlInfo();
     const counts = new Map();
     let totalFiles = 0, totalBytes = 0;
-    for (const f of this.index.files) {
-      if (f.expiresAt <= now) continue;
-      const key = scopeKeyOf(f.botId, f.groupOpenid);
-      if (scopeFilter && !scopeFilter(f.botId, f.groupOpenid)) continue;
-      totalFiles++;
-      totalBytes += f.bytes;
-      const entry = counts.get(key) || { fileCount: 0, totalBytes: 0 };
-      entry.fileCount++;
-      entry.totalBytes += f.bytes;
-      counts.set(key, entry);
+    if (indexReady) {
+      for (const f of this.index.files) {
+        if (!this._isActive(f, now)) continue;
+        const key = scopeKeyOf(f.botId, f.groupOpenid);
+        if (scopeFilter && !scopeFilter(f.botId, f.groupOpenid)) continue;
+        totalFiles++;
+        totalBytes += f.bytes;
+        const entry = counts.get(key) || { fileCount: 0, totalBytes: 0 };
+        entry.fileCount++;
+        entry.totalBytes += f.bytes;
+        counts.set(key, entry);
+      }
     }
     const groups = {};
     for (const [key, policy] of this.allowedGroups.entries()) {
