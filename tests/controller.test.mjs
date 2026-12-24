@@ -13,3 +13,24 @@ test('old timestamp replay stays rejected after known terminal identities expire
 test('active intent write failure after proven passive rejection does not send active and cannot re-enter',async()=>{const h=await runtime();const a=await h.receive('a');h.failures.node=()=>({ok:true,result:{sent:false,outcome:'rejected',code:'QQ_API_40034005'}});h.failures.fs=req=>req.op==='write'&&req.content.includes('"state":"proactive_sending"');assert.equal((await h.reply(a)).ok,false);assert.deepEqual(sends(h).map(c=>c.req.method),['qq/reply']);await h.reply(a);assert.equal(sends(h).length,1);});
 test('known success with lost receipt persistence is not sent again after restart',async()=>{const h=await runtime();const a=await h.receive('a');let intent;h.failures.node=()=>{intent=new Map(h.disk);return {ok:true,result:{sent:true,messageId:'ack'}};};h.failures.fs=req=>req.op==='write'&&req.content.includes('"state":"replied"');assert.equal((await h.reply(a)).ok,false);const next=await runtime({disk:intent,tasks:h.tasks,receipts:h.receipts});assert.equal((await next.reply(a)).ok,false);assert.equal(sends(next).length,0);});
 test('empty reference index is omitted and cannot prevent the ordinary final reply',async()=>{const h=await runtime();const a=await h.receive('a','question',{msgIdx:' '});assert.equal((await h.reply(a)).ok,true);assert.equal(sends(h)[0].req.params.msgIdx,undefined);assert.equal(sends(h).length,1);});
+test('long QQ messageIds up to 512 chars are accepted, replied to, and survive restart; >512 or blank are rejected',async()=>{
+  const h=await runtime();
+  const real161='ROBOT1.0_wZGT997C.GISyyMb7u6-9EISd0opAVTn5NwchNUsnxhFefSBLRJ1DA4ebGOlEHNsmMpVvvj82mEfJxpV6qPE95soIUXkUbWCNewxTQJ4fKjYn4ZfYOotQb7acA1.HfaCz5TXArtDezeUpqDsxmCaZw!!';
+  const max512='ROBOT1.0_'+'a'.repeat(503);
+  assert.equal(real161.length,161);
+  assert.equal(max512.length,512);
+  const first=await h.receive(real161,'hello-161');
+  assert.ok(first&&first.id);
+  assert.equal((await h.reply(first,'ok-161')).ok,true);
+  assert.equal(sends(h)[0].req.params.messageId,real161);
+  const second=await h.receive(max512,'hello-512');
+  assert.ok(second&&second.id);
+  const restarted=await runtime({disk:new Map(h.disk),tasks:h.tasks,receipts:h.receipts});
+  assert.equal((await restarted.reply(second,'ok-512')).ok,true);
+  assert.equal(sends(restarted)[0].req.params.messageId,max512);
+  const before=(await restarted.tool('get_status',{session_context:{session_id:'owner'}})).result.bots[0].gateway.counts.filteredByReason.invalid_identifiers||0;
+  await restarted.receive('x'.repeat(513),'too-long');
+  await restarted.receive('   ','blank-id');
+  const after=(await restarted.tool('get_status',{session_context:{session_id:'owner'}})).result.bots[0].gateway.counts.filteredByReason.invalid_identifiers||0;
+  assert.equal(after-before,2);
+});

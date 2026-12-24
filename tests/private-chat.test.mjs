@@ -181,9 +181,14 @@ test('private chat accepts real QQ messageId format while still rejecting invali
 
   const countBefore=(await ownerStatus(h)).bots[0].gateway.counts.filteredByReason.invalid_identifiers||0;
   await dm(h,'   ','blank-id',{senderId:realSenderId});
-  await dm(h,'x'.repeat(161),'overlong-id',{senderId:realSenderId});
+  await dm(h,'x'.repeat(513),'overlong-id',{senderId:realSenderId});
   await dm(h,'valid-msg-id','bad-sender',{senderId:'../bad.id'});
   const countAfter=(await ownerStatus(h)).bots[0].gateway.counts.filteredByReason.invalid_identifiers||0;
   assert.equal(countAfter-countBefore,3);
   assert.equal(h.calls.filter(c=>c.kind==='project').length,1);
+
+  const longC2cId='ROBOT1.0_'+'a'.repeat(152);
+  assert.equal(longC2cId.length,161);
+  await dm(h,longC2cId,'long-id-followup',{senderId:realSenderId});
+  assert.equal(h.calls.filter(c=>c.kind==='target-task').length,1);
 });

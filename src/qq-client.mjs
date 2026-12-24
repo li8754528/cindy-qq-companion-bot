@@ -111,6 +111,8 @@ function createSdkLogger(bridge, isCurrent) {
 }
 const GROUP_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
 const REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const MESSAGE_ID_MAX = 512;
+const validMessageId = value => typeof value === 'string' && value.trim().length > 0 && value.length <= MESSAGE_ID_MAX;
 const QQ_AT_TAG_RE = /<\/?qqbot-at-[a-z0-9_-]*\b/i;
 const cleanMentionName = value => typeof value === 'string'
   ? value.replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 30)
@@ -194,7 +196,7 @@ export class QQClientBridge {
       if (hasAttachments) {
         try { images = imageMetadata(msg.attachments); } catch (error) { attachmentCode = error.code || "IMAGE_FORMAT_UNSUPPORTED"; }
       }
-      if (images.length && [msg.messageId, targetId, msg.senderId].every(x => typeof x === "string" && x.length > 0 && x.length <= 160)) {
+      if (images.length && validMessageId(msg.messageId) && [targetId, msg.senderId].every(x => typeof x === "string" && x.length > 0 && x.length <= 160)) {
         const id = chatType === 'group' ? JSON.stringify([params.appId,targetId,msg.messageId]) : JSON.stringify([params.appId,'c2c',targetId,msg.messageId]);
         const requestId='qq:'+createHash('sha256').update(JSON.stringify(chatType === 'group' ? [this.botId,params.appId,this.sandbox,targetId,msg.messageId] : [this.botId,params.appId,this.sandbox,'c2c',targetId,msg.messageId])).digest('hex');
         if (!this.inboundImages.has(id)) this.inboundImages.set(id, { images, requestId, chatType, targetId, groupId: chatType === "group" ? msg.groupOpenid : undefined, senderId: msg.senderId, messageId: msg.messageId, at: Date.now() });
@@ -404,7 +406,7 @@ export class QQClientBridge {
     const {appId,sandbox,epoch,groupId,messageId,msgIdx,senderId}=params;
     if(!this.client||this.appId!==appId||this.connectionState!=='connected'||epoch!==this.epoch||!!sandbox!==!!this.sandbox)
       throw fault('QQ_NOT_CONNECTED','原机器人连接已失效，未发送。');
-    if(![groupId,messageId,senderId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)
+    if(!validMessageId(messageId)||![groupId,senderId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)
       ||(msgIdx!==undefined&&(typeof msgIdx!=='string'||!msgIdx.trim()||msgIdx.length>256))
       ||(!msgIdx&&!/^[a-zA-Z0-9_-]+$/.test(senderId)))throw fault('INVALID_REPLY','回执目标无效。');
     if(params.text!==undefined&&(typeof params.text!=='string'||params.text.trim().length>1800))throw fault('INVALID_REPLY','回执文案无效。');
@@ -427,7 +429,7 @@ export class QQClientBridge {
     if (!this.client || this.appId !== appId || this.connectionState !== 'connected' || epoch !== this.epoch || !!sandbox !== !!this.sandbox) {
       throw fault('QQ_NOT_CONNECTED', '原机器人连接已失效，未发送。');
     }
-    if (![targetId, messageId, senderId].every(x => typeof x === 'string' && x.length > 0 && x.length <= 160)
+    if (!validMessageId(messageId) || ![targetId, senderId].every(x => typeof x === 'string' && x.length > 0 && x.length <= 160)
       || !text || text.length > 1800 || fallbackText.length > 1800
       || (msgIdx !== undefined && (typeof msgIdx !== 'string' || !msgIdx.trim() || msgIdx.length > 256))
       || (!c2c && !msgIdx && !/^[a-zA-Z0-9_-]+$/.test(senderId))) {
@@ -484,7 +486,7 @@ export class QQClientBridge {
     const targetId=c2c?params.senderId:params.groupId;
     const requireTargetMention=params.requireTargetMention===true;
     if(!this.client||this.appId!==params.appId||this.connectionState!=='connected'||params.epoch!==this.epoch||!!params.sandbox!==!!this.sandbox)throw fault('QQ_NOT_CONNECTED','原机器人连接已失效，未发送。');
-    if(![targetId,params.messageId,params.requestId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)||params.text!==undefined&&typeof params.text!=='string'||(params.text??'').length>1800||params.msgIdx!==undefined&&(typeof params.msgIdx!=='string'||!params.msgIdx||params.msgIdx.length>256))throw fault('INVALID_REPLY','原请求或最终答案无效。');
+    if(!validMessageId(params.messageId)||![targetId,params.requestId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)||params.text!==undefined&&typeof params.text!=='string'||(params.text??'').length>1800||params.msgIdx!==undefined&&(typeof params.msgIdx!=='string'||!params.msgIdx||params.msgIdx.length>256))throw fault('INVALID_REPLY','原请求或最终答案无效。');
     if(requireTargetMention&&(typeof params.senderId!=='string'||params.senderId.length>160||!/^[a-zA-Z0-9_-]+$/.test(params.senderId)))throw fault('INVALID_REPLY','/btw 回复目标成员时缺少有效的目标成员标识，未发送。');
     const text=params.text??'';
     const media=normalizeMedia(params.media,'INVALID_REPLY');

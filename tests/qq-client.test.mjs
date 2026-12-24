@@ -47,3 +47,26 @@ test('C2C events forward the trusted user identity and never invent a group id',
   assert.equal(event.params.msgIdx, 'REFIDX_dm');
   assert.ok(!JSON.stringify(h.events).includes('DO_NOT_LEAK'));
 });
+
+test('acknowledge, commandReply, reply and inbound image caching accept messageIds up to 512 chars and reject >512', async () => {
+  const real161 = 'ROBOT1.0_wZGT997C.GISyyMb7u6-9EISd0opAVTn5NwchNUsnxhFefSBLRJ1DA4ebGOlEHNsmMpVvvj82mEfJxpV6qPE95soIUXkUbWCNewxTQJ4fKjYn4ZfYOotQb7acA1.HfaCz5TXArtDezeUpqDsxmCaZw!!';
+  const max512 = 'ROBOT1.0_' + 'b'.repeat(503);
+  const over513 = 'ROBOT1.0_' + 'c'.repeat(504);
+  assert.equal(real161.length, 161);
+  assert.equal(max512.length, 512);
+  assert.equal(over513.length, 513);
+
+  const h = await fixture(async () => ({ id: 'sent-long', ext_info: { ref_idx: 'ref-1' } }));
+  assert.equal((await h.bridge.acknowledge({ appId: '12345', sandbox: false, epoch: 'epoch', groupId: 'group', messageId: real161, msgIdx: 'REF', senderId: 'member' })).sent, true);
+  assert.equal((await h.bridge.commandReply({ appId: '12345', sandbox: false, epoch: 'epoch', chatType: 'group', groupId: 'group', messageId: max512, msgIdx: 'REF', senderId: 'member', text: 'cmd' })).sent, true);
+  assert.equal((await h.bridge.reply({ ...h.params, messageId: max512, requestId: 'req-long', senderId: 'member' })).sent, true);
+
+  await assert.rejects(h.bridge.acknowledge({ appId: '12345', sandbox: false, epoch: 'epoch', groupId: 'group', messageId: over513, msgIdx: 'REF', senderId: 'member' }), { code: 'INVALID_REPLY' });
+  await assert.rejects(h.bridge.commandReply({ appId: '12345', sandbox: false, epoch: 'epoch', chatType: 'group', groupId: 'group', messageId: over513, msgIdx: 'REF', senderId: 'member', text: 'cmd' }), { code: 'INVALID_REPLY' });
+  await assert.rejects(h.bridge.reply({ ...h.params, messageId: over513, requestId: 'req-over', senderId: 'member' }), { code: 'INVALID_REPLY' });
+
+  h.bot.emit('message', {}, { kind: 'group', rawEventType: 'GROUP_AT_MESSAGE_CREATE', groupOpenid: 'group', senderId: 'member', messageId: real161, content: 'img', timestamp: '2026-12-24T09:29:07Z', attachments: [{ content_type: 'image/png', url: 'https://multimedia.nt.qq.com.cn/download?a=1', filename: 'a.png', size: 10 }] });
+  assert.equal(h.bridge.inboundImages.size, 1);
+  h.bot.emit('message', {}, { kind: 'group', rawEventType: 'GROUP_AT_MESSAGE_CREATE', groupOpenid: 'group', senderId: 'member', messageId: over513, content: 'img', timestamp: '2026-12-24T09:29:08Z', attachments: [{ content_type: 'image/png', url: 'https://multimedia.nt.qq.com.cn/download?a=2', filename: 'b.png', size: 10 }] });
+  assert.equal(h.bridge.inboundImages.size, 1);
+});

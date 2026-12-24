@@ -623,6 +623,8 @@
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
   var STATES = /* @__PURE__ */ new Set([...DONE, "queued", "sending", "waiting", "replying", "reply_rejected", "proactive_sending"]);
   var identifier = (x) => typeof x === "string" && x.length > 0 && x.length <= 256;
+  var MESSAGE_ID_MAX = 512;
+  var messageIdValid = (x) => typeof x === "string" && x.trim().length > 0 && x.length <= MESSAGE_ID_MAX;
   var CHAT_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
   var groupKey = (g) => JSON.stringify(g?.quiet ? [g.projectId, g.route, true, g.quietPermission, g.quietGrant || ""] : [g?.projectId, g?.route]);
   var privateKey = (p) => JSON.stringify([p?.enabled === true, p?.projectId || "", p?.route || null, p?.quiet === true, p?.quietPermission || "follow", p?.quietGrant || ""]);
@@ -632,7 +634,7 @@
     for (const j of d.jobs) {
       if (!j || !identifier(j.id) || !STATES.has(j.state) || !Number.isSafeInteger(j.createdAt) || j.createdAt < 0 || j.taskId !== void 0 && !identifier(j.taskId) || j.errorDetail !== void 0 && (typeof j.errorDetail !== "string" || j.errorDetail.length > 300) || j.finalFingerprint !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalFingerprint) || j.finalCatalogKey !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalCatalogKey) || j.finalText !== void 0 && (typeof j.finalText !== "string" || !j.finalText.trim() || j.finalText.length > 1800) || j.finalMediaCount !== void 0 && (!Number.isSafeInteger(j.finalMediaCount) || j.finalMediaCount < 0 || j.finalMediaCount > 4) || j.memberObserved !== void 0 && typeof j.memberObserved !== "boolean" || j.commandCommitted !== void 0 && typeof j.commandCommitted !== "boolean" || j.btw !== void 0 && typeof j.btw !== "boolean" || j.actorSenderId !== void 0 && !identifier(j.actorSenderId)) throw fault2("STATE_INVALID", "\u53D1\u9001\u72B6\u6001\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
       if (j.btw === true && (j.chatType !== "group" || !identifier(j.actorSenderId))) throw fault2("STATE_INVALID", "\u8BF7\u6C42\u8EAB\u4EFD\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
-      if (!j.legacy && (!identifier(j.appId) || !["group", "c2c"].includes(j.chatType) || !identifier(j.senderId) || !identifier(j.messageId) || j.chatType === "group" && !identifier(j.groupId) || j.chatType === "c2c" && j.groupId !== void 0 || typeof j.finalEligible !== "boolean" || j.finalEligible && (!identifier(j.taskId) || !identifier(j.talkId)))) throw fault2("STATE_INVALID", "\u539F\u8BF7\u6C42\u7ED1\u5B9A\u635F\u574F\u3002");
+      if (!j.legacy && (!identifier(j.appId) || !["group", "c2c"].includes(j.chatType) || !identifier(j.senderId) || !messageIdValid(j.messageId) || j.chatType === "group" && !identifier(j.groupId) || j.chatType === "c2c" && j.groupId !== void 0 || typeof j.finalEligible !== "boolean" || j.finalEligible && (!identifier(j.taskId) || !identifier(j.talkId)))) throw fault2("STATE_INVALID", "\u539F\u8BF7\u6C42\u7ED1\u5B9A\u635F\u574F\u3002");
       if (SEND_STATES.has(j.state) && (!j.finalFingerprint || !sendContent(j))) throw fault2("STATE_INVALID", "\u53D1\u9001\u610F\u56FE\u4E0D\u5B8C\u6574\uFF0C\u672A\u91CD\u653E\u3002");
     }
     for (const h of d.histories) if (!identifier(h.id) || typeof h.key !== "string" || h.key.length > 16e3 || !Number.isSafeInteger(h.updatedAt) || h.updatedAt < 0 || h.taskId !== void 0 && !identifier(h.taskId) || h.chatType !== void 0 && !["group", "c2c"].includes(h.chatType) || h.chatType === "c2c" && !identifier(h.senderId) || h.chatType !== "c2c" && h.groupId !== void 0 && !identifier(h.groupId)) throw fault2("STATE_INVALID", "\u6210\u5458\u4F1A\u8BDD\u6620\u5C04\u635F\u574F\u3002");
@@ -1099,7 +1101,7 @@
         this.changed();
         return;
       }
-      if (![m.messageId, m.groupId, m.senderId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160)) {
+      if (!messageIdValid(m.messageId) || ![m.groupId, m.senderId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160)) {
         this.recordLocalFilter(m.rawEventType, "invalid_identifiers");
         this.changed();
         return;
@@ -1305,7 +1307,7 @@
         this.changed();
         return;
       }
-      if (typeof m.messageId !== "string" || !m.messageId.trim() || m.messageId.length > 160 || typeof m.senderId !== "string" || !CHAT_ID_RE.test(m.senderId)) {
+      if (!messageIdValid(m.messageId) || typeof m.senderId !== "string" || !CHAT_ID_RE.test(m.senderId)) {
         this.recordLocalFilter(m.rawEventType, "invalid_identifiers");
         this.changed();
         return;
