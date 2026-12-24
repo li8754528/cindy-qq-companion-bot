@@ -94,6 +94,11 @@
       adminOpenids
     };
   }
+  function groupBtwAdmin(group, senderId) {
+    if (!group || typeof senderId !== "string" || !OPENID_RE.test(senderId)) return false;
+    const admins = Array.isArray(group.btwAdminOpenids) ? group.btwAdminOpenids : [];
+    return admins.length > 0 && admins.includes(senderId);
+  }
   function groupsFrom(raw) {
     const groups = Array.isArray(raw) ? raw : [];
     if (groups.length > 40) invalid("\u6BCF\u4E2A\u673A\u5668\u4EBA\u6700\u591A\u914D\u7F6E 40 \u4E2A\u7FA4\u3002");
@@ -107,7 +112,19 @@
       if (g.quiet !== void 0 && typeof g.quiet !== "boolean") invalid("\u9759\u9ED8\u8FD0\u884C\u8BBE\u7F6E\u65E0\u6548\u3002");
       if (g.quietPermission !== void 0 && !["follow", "ask", "auto", "bypassPermissions"].includes(g.quietPermission)) invalid("\u9759\u9ED8\u4EFB\u52A1\u6743\u9650\u65E0\u6548\u3002");
       if (g.quietGrant !== void 0 && (typeof g.quietGrant !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(g.quietGrant))) invalid("\u9759\u9ED8\u4EFB\u52A1\u6388\u6743\u65E0\u6548\u3002");
-      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true, allowLanDownload: g.allowLanDownload !== false, quiet: g.quiet === true, quietPermission: g.quietPermission || "follow", ...g.quietGrant ? { quietGrant: g.quietGrant } : {} };
+      const rawBtwAdmins = g.btwAdminOpenids === void 0 ? [] : g.btwAdminOpenids;
+      if (!Array.isArray(rawBtwAdmins) || rawBtwAdmins.length > 40) invalid("\u7FA4 /btw \u7BA1\u7406\u5458\u767D\u540D\u5355\u6700\u591A 40 \u4E2A\u3002");
+      const btwSeen = /* @__PURE__ */ new Set(), btwAdminOpenids = [];
+      for (const item of rawBtwAdmins) {
+        if (typeof item !== "string") invalid("\u7FA4 /btw \u7BA1\u7406\u5458 member_openid \u65E0\u6548\u3002");
+        const id = item.trim();
+        if (!OPENID_RE.test(id)) invalid("\u7FA4 /btw \u7BA1\u7406\u5458 member_openid \u683C\u5F0F\u65E0\u6548\u3002");
+        if (!btwSeen.has(id)) {
+          btwSeen.add(id);
+          btwAdminOpenids.push(id);
+        }
+      }
+      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true, allowLanDownload: g.allowLanDownload !== false, quiet: g.quiet === true, quietPermission: g.quietPermission || "follow", ...g.quietGrant ? { quietGrant: g.quietGrant } : {}, btwAdminOpenids };
     });
   }
   function fleetConfig(raw = {}, options = {}) {
@@ -406,8 +423,9 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.17.0";
+  var PLUGIN_VERSION = "1.18.1";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
+  var BTW_COMMAND_RE = /^\/btw(?:\s|$)/i;
   var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
   function parseGroupLocalCommand(commandText) {
     const text = typeof commandText === "string" ? commandText.trim() : "";
@@ -437,6 +455,170 @@
     if (m) return { kind: "set-member-name", rawArgs: (m[1] || "").trim() };
     return null;
   }
+  var BTW_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
+  var cleanBtwName = (value) => typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 30) : "";
+  var btwBoundary = (text, index) => index >= text.length || /[\s:：]/.test(text[index]);
+  var stripBtwSeparator = (text) => text.replace(/^\s*[:：]?\s*/, "").trim();
+  function normalizeBtwMember(m) {
+    if (!m || typeof m !== "object") return null;
+    const id = typeof m.member_openid === "string" ? m.member_openid : typeof m.memberOpenid === "string" ? m.memberOpenid : "";
+    if (!BTW_ID_RE.test(id)) return null;
+    const alias = cleanBtwName(m.alias), observed = cleanBtwName(m.observed_name ?? m.observed), name = cleanBtwName(m.name) || alias || observed;
+    return { member_openid: id, name, alias, observed_name: observed };
+  }
+  function btwAmbiguous(candidates) {
+    const unique = [], seen = /* @__PURE__ */ new Set();
+    for (const c of candidates) if (c && !seen.has(c.member_openid)) {
+      seen.add(c.member_openid);
+      unique.push(c);
+    }
+    const shown = unique.slice(0, 5).map((c) => `${c.name || c.alias || c.observed_name || c.member_openid}\uFF08${c.member_openid}\uFF09`).join("\u3001");
+    return { ok: false, code: "BTW_TARGET_AMBIGUOUS", message: `\u76EE\u6807\u5339\u914D\u5230\u591A\u540D\u6210\u5458\uFF1A${shown}${unique.length > 5 ? ` \u7B49 ${unique.length} \u4EBA` : ""}\u3002\u8BF7\u4F7F\u7528\u5B8C\u6574 member_openid \u6216 @ \u6307\u5B9A\u3002`, candidates: unique.map((c) => ({ name: c.name || c.alias || c.observed_name || "", member_openid: c.member_openid })) };
+  }
+  function cleanBtwMentions(raw, eventAppId) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw.slice(0, 20)) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rawOpenid = typeof item.memberOpenid === "string" ? item.memberOpenid : typeof item.member_openid === "string" ? item.member_openid : "";
+      const memberOpenid = BTW_ID_RE.test(rawOpenid) ? rawOpenid : "";
+      const rawId = typeof item.id === "string" ? item.id : typeof item.id === "number" && Number.isSafeInteger(item.id) ? String(item.id) : "";
+      const id = BTW_ID_RE.test(rawId) ? rawId : "";
+      const name = cleanBtwName(item.name);
+      const isBot = item.isBot === true || item.bot === true, isYou = item.isYou === true || item.is_you === true;
+      if (isBot || isYou) continue;
+      if (memberOpenid && memberOpenid === eventAppId || id && id === eventAppId) continue;
+      if (!memberOpenid && !id && !name) continue;
+      out.push({ ...memberOpenid ? { memberOpenid } : {}, ...id ? { id } : {}, ...name ? { name } : {}, isBot: false, isYou: false });
+    }
+    return out;
+  }
+  function resolveBtwExact(members, targetName) {
+    const lower = targetName.toLowerCase();
+    const levels = [
+      (m) => m.member_openid === targetName,
+      (m) => !!m.alias && m.alias.toLowerCase() === lower,
+      (m) => !!m.observed_name && m.observed_name.toLowerCase() === lower
+    ];
+    for (const matches of levels) {
+      const found = members.filter(matches);
+      if (!found.length) continue;
+      const unique = [], seen = /* @__PURE__ */ new Set();
+      for (const m of found) if (!seen.has(m.member_openid)) {
+        seen.add(m.member_openid);
+        unique.push(m);
+      }
+      if (unique.length > 1) return btwAmbiguous(unique);
+      return { ok: true, target: unique[0] };
+    }
+    return { ok: false, code: "BTW_TARGET_NOT_FOUND", message: `\u672A\u627E\u5230\u76EE\u6807\u6210\u5458\u300C${targetName.slice(0, 30)}\u300D\u3002\u8BF7\u4F7F\u7528 @ \u6216\u672C\u7FA4\u5DF2\u77E5\u6210\u5458\u6635\u79F0/\u5907\u6CE8\u3002` };
+  }
+  function resolveBtwPrefix(members, rest, offset) {
+    const search = rest.slice(offset);
+    let bestLen = 0;
+    const matches = [];
+    for (const m of members) {
+      for (const [priority, value] of [[0, m.member_openid], [1, m.alias], [2, m.observed_name]]) {
+        if (!value) continue;
+        const len = value.length;
+        if (!len || search.length < len || search.slice(0, len).toLowerCase() !== value.toLowerCase() || !btwBoundary(search, len)) continue;
+        if (len > bestLen) {
+          bestLen = len;
+          matches.length = 0;
+        }
+        if (len === bestLen) matches.push({ priority, member: m });
+      }
+    }
+    if (!bestLen) return null;
+    const bestPriority = Math.min(...matches.map((x) => x.priority));
+    const unique = [], seen = /* @__PURE__ */ new Set();
+    for (const x of matches) if (x.priority === bestPriority && !seen.has(x.member.member_openid)) {
+      seen.add(x.member.member_openid);
+      unique.push(x.member);
+    }
+    if (unique.length > 1) return btwAmbiguous(unique);
+    return { ok: true, target: unique[0], consumed: offset + bestLen };
+  }
+  function parseQuotedBtwTarget(rest) {
+    let i = 0;
+    if (rest[i] === "@") {
+      i++;
+      while (rest[i] === " ") i++;
+    }
+    const quote = rest[i];
+    if (quote !== '"' && quote !== "'") return null;
+    const end = rest.indexOf(quote, i + 1);
+    if (end < 0) return { ok: false, code: "BTW_INVALID", message: '\u76EE\u6807\u6635\u79F0\u5F15\u53F7\u672A\u95ED\u5408\uFF1B\u7528\u6CD5\uFF1A/btw "\u6635\u79F0" \u5185\u5BB9\u3002' };
+    let name = rest.slice(i + 1, end).trim();
+    if (name.startsWith("@")) name = name.slice(1).trim();
+    if (!name) return { ok: false, code: "BTW_INVALID", message: "\u8BF7\u63D0\u4F9B\u76EE\u6807\u6210\u5458\u6635\u79F0\u6216 member_openid\u3002" };
+    if (!btwBoundary(rest, end + 1)) return { ok: false, code: "BTW_INVALID", message: "\u76EE\u6807\u6635\u79F0\u540E\u9700\u4F7F\u7528\u7A7A\u683C\u6216\u5192\u53F7\u5206\u9694\u6B63\u6587\u3002" };
+    return { ok: true, targetName: name, body: stripBtwSeparator(rest.slice(end + 1)) };
+  }
+  function resolveBtwCommand({ commandText, mentions = [], members = [], eventAppId = "", hasImage = false } = {}) {
+    if (typeof commandText !== "string" || !BTW_COMMAND_RE.test(commandText)) return { ok: false, code: "BTW_INVALID", message: "\u4E0D\u662F\u6709\u6548\u7684 /btw \u6307\u4EE4\u3002" };
+    const rest = commandText.slice(4).trimStart();
+    if (!rest || /^@\s*$/.test(rest)) return { ok: false, code: "BTW_INVALID", message: "\u7528\u6CD5\uFF1A/btw @\u6210\u5458 \u6216\u7FA4\u6635\u79F0 \u5185\u5BB9\uFF08\u53EF\u9644\u56FE\u7247\uFF09\u3002" };
+    const cleanMembers = members.map(normalizeBtwMember).filter(Boolean);
+    const cleanMentions = cleanBtwMentions(mentions, eventAppId);
+    const notFound = (target) => ({ ok: false, code: "BTW_TARGET_NOT_FOUND", message: `\u672A\u627E\u5230\u76EE\u6807\u6210\u5458\u300C${(target.name || "").slice(0, 30)}\u300D\u3002\u8BF7\u4F7F\u7528 @ \u6216\u672C\u7FA4\u5DF2\u77E5\u6210\u5458\u6635\u79F0/\u5907\u6CE8\u3002` });
+    const finish = (target, body) => {
+      const trimmed = stripBtwSeparator(body).trim();
+      if (!trimmed && !hasImage) return { ok: false, code: "BTW_INVALID", message: "/btw \u9700\u8981\u63D0\u4F9B\u6B63\u6587\u5185\u5BB9\u6216\u56FE\u7247\u3002" };
+      return { ok: true, target, body: trimmed };
+    };
+    const marker = /^<@!?([A-Za-z0-9_-]{1,160})>/.exec(rest);
+    if (marker) {
+      const token = marker[1];
+      if (token === eventAppId) return notFound({ name: token });
+      const mention = cleanMentions.find((m) => m.memberOpenid === token || m.id === token);
+      const row = cleanMembers.find((m) => m.member_openid === token) || mention && cleanMembers.find((m) => m.member_openid === (mention.memberOpenid || mention.id));
+      if (!mention && !row) return notFound({ name: token });
+      const target = row ? { ...row } : { member_openid: mention.memberOpenid || mention.id, name: mention.name || "", alias: "", observed_name: "" };
+      if (!BTW_ID_RE.test(target.member_openid) || target.member_openid === eventAppId) return notFound({ name: token });
+      return finish(target, rest.slice(marker[0].length));
+    }
+    if (rest.startsWith("@") && cleanMentions.length) {
+      const matches = [];
+      for (const mn of cleanMentions) {
+        const targetId = mn.memberOpenid || mn.id;
+        if (!targetId || targetId === eventAppId) continue;
+        for (const token of new Set([mn.name, mn.memberOpenid, mn.id].filter(Boolean))) {
+          const prefix2 = "@" + token;
+          if (rest.length >= prefix2.length && rest.slice(0, prefix2.length).toLowerCase() === prefix2.toLowerCase() && btwBoundary(rest, prefix2.length)) matches.push({ len: token.length, prefixLen: prefix2.length, mention: mn, targetId });
+        }
+      }
+      if (matches.length) {
+        const maxLen = Math.max(...matches.map((x) => x.len));
+        const best = matches.filter((x) => x.len === maxLen);
+        const unique = [], seen = /* @__PURE__ */ new Set();
+        for (const x of best) if (!seen.has(x.targetId)) {
+          seen.add(x.targetId);
+          unique.push(x);
+        }
+        if (unique.length > 1) return btwAmbiguous(unique.map((x) => {
+          const row2 = cleanMembers.find((m) => m.member_openid === x.targetId);
+          return row2 || { member_openid: x.targetId, name: x.mention.name || "", alias: "", observed_name: "" };
+        }));
+        const chosen = unique[0], row = cleanMembers.find((m) => m.member_openid === chosen.targetId);
+        const target = row ? { ...row } : { member_openid: chosen.targetId, name: chosen.mention.name || "", alias: "", observed_name: "" };
+        return finish(target, rest.slice(chosen.prefixLen));
+      }
+    }
+    const quoted = parseQuotedBtwTarget(rest);
+    if (quoted) {
+      if (!quoted.ok) return quoted;
+      const exact = resolveBtwExact(cleanMembers, quoted.targetName);
+      if (!exact.ok) return exact;
+      if (exact.target.member_openid === eventAppId) return notFound({ name: quoted.targetName });
+      return finish(exact.target, quoted.body);
+    }
+    const offset = rest.startsWith("@") ? 1 : 0;
+    const prefix = resolveBtwPrefix(cleanMembers, rest, offset);
+    if (!prefix || !prefix.ok) return prefix || { ok: false, code: "BTW_TARGET_NOT_FOUND", message: `\u672A\u627E\u5230\u76EE\u6807\u6210\u5458\u300C${rest.slice(0, 30)}\u300D\u3002\u8BF7\u4F7F\u7528 @ \u6216\u672C\u7FA4\u5DF2\u77E5\u6210\u5458\u6635\u79F0/\u5907\u6CE8\u3002` };
+    if (prefix.target.member_openid === eventAppId) return notFound({ name: prefix.target.member_openid });
+    return finish(prefix.target, rest.slice(prefix.consumed));
+  }
   var DONE = /* @__PURE__ */ new Set(["replied", "failed", "cancelled", "expired", "no_reply", "uncertain"]);
   var SEND_STATES = /* @__PURE__ */ new Set(["replying", "proactive_sending"]);
   var STATES = /* @__PURE__ */ new Set([...DONE, "queued", "sending", "waiting", "replying", "reply_rejected", "proactive_sending"]);
@@ -448,7 +630,8 @@
   function validateCurrentState(d) {
     if (!Array.isArray(d.histories) || d.histories.length > 80 || new Set(d.jobs.map((j) => j?.id)).size !== d.jobs.length) throw fault2("STATE_INVALID", "\u4F1A\u8BDD\u6216\u8BF7\u6C42\u8EAB\u4EFD\u635F\u574F\u3002");
     for (const j of d.jobs) {
-      if (!j || !identifier(j.id) || !STATES.has(j.state) || !Number.isSafeInteger(j.createdAt) || j.createdAt < 0 || j.taskId !== void 0 && !identifier(j.taskId) || j.errorDetail !== void 0 && (typeof j.errorDetail !== "string" || j.errorDetail.length > 300) || j.finalFingerprint !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalFingerprint) || j.finalCatalogKey !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalCatalogKey) || j.finalText !== void 0 && (typeof j.finalText !== "string" || !j.finalText.trim() || j.finalText.length > 1800) || j.finalMediaCount !== void 0 && (!Number.isSafeInteger(j.finalMediaCount) || j.finalMediaCount < 0 || j.finalMediaCount > 4) || j.memberObserved !== void 0 && typeof j.memberObserved !== "boolean" || j.commandCommitted !== void 0 && typeof j.commandCommitted !== "boolean") throw fault2("STATE_INVALID", "\u53D1\u9001\u72B6\u6001\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
+      if (!j || !identifier(j.id) || !STATES.has(j.state) || !Number.isSafeInteger(j.createdAt) || j.createdAt < 0 || j.taskId !== void 0 && !identifier(j.taskId) || j.errorDetail !== void 0 && (typeof j.errorDetail !== "string" || j.errorDetail.length > 300) || j.finalFingerprint !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalFingerprint) || j.finalCatalogKey !== void 0 && !/^[a-f0-9]{64}$/.test(j.finalCatalogKey) || j.finalText !== void 0 && (typeof j.finalText !== "string" || !j.finalText.trim() || j.finalText.length > 1800) || j.finalMediaCount !== void 0 && (!Number.isSafeInteger(j.finalMediaCount) || j.finalMediaCount < 0 || j.finalMediaCount > 4) || j.memberObserved !== void 0 && typeof j.memberObserved !== "boolean" || j.commandCommitted !== void 0 && typeof j.commandCommitted !== "boolean" || j.btw !== void 0 && typeof j.btw !== "boolean" || j.actorSenderId !== void 0 && !identifier(j.actorSenderId)) throw fault2("STATE_INVALID", "\u53D1\u9001\u72B6\u6001\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
+      if (j.btw === true && (j.chatType !== "group" || !identifier(j.actorSenderId))) throw fault2("STATE_INVALID", "\u8BF7\u6C42\u8EAB\u4EFD\u635F\u574F\uFF0C\u672A\u8986\u76D6\u6216\u91CD\u653E\u3002");
       if (!j.legacy && (!identifier(j.appId) || !["group", "c2c"].includes(j.chatType) || !identifier(j.senderId) || !identifier(j.messageId) || j.chatType === "group" && !identifier(j.groupId) || j.chatType === "c2c" && j.groupId !== void 0 || typeof j.finalEligible !== "boolean" || j.finalEligible && (!identifier(j.taskId) || !identifier(j.talkId)))) throw fault2("STATE_INVALID", "\u539F\u8BF7\u6C42\u7ED1\u5B9A\u635F\u574F\u3002");
       if (SEND_STATES.has(j.state) && (!j.finalFingerprint || !sendContent(j))) throw fault2("STATE_INVALID", "\u53D1\u9001\u610F\u56FE\u4E0D\u5B8C\u6574\uFF0C\u672A\u91CD\u653E\u3002");
     }
@@ -514,16 +697,16 @@
       this.host.logError?.({ botId: this.host.botId || "bot1", requestId: j.id, state: j.state, ...entry });
     }
     snapshot() {
-      return { version: PLUGIN_VERSION, connection: this.connection, connectionCode: this.connectionCode, config: this.cfg, groups: this.groups, conversationCount: this.histories.filter((h) => this.now() - h.updatedAt < this.cfg.idleMinutes * 6e4).length, gateway: mergeGatewaySnapshots(this.workerGateway, this.localGateway), jobs: this.jobs.filter((j) => j.finalEligible || j.state === "queued").concat(this.jobs.filter((j) => !j.finalEligible && j.state !== "queued").slice(-24)).reverse().map(({ id, chatType, groupId, senderId, imageCount, state, createdAt, code, errorDetail, slotReleased, finalEligible, taskId, runId, delivery, commandCommitted }) => {
+      return { version: PLUGIN_VERSION, connection: this.connection, connectionCode: this.connectionCode, config: this.cfg, groups: this.groups, conversationCount: this.histories.filter((h) => this.now() - h.updatedAt < this.cfg.idleMinutes * 6e4).length, gateway: mergeGatewaySnapshots(this.workerGateway, this.localGateway), jobs: this.jobs.filter((j) => j.finalEligible || j.state === "queued").concat(this.jobs.filter((j) => !j.finalEligible && j.state !== "queued").slice(-24)).reverse().map(({ id, chatType, groupId, senderId, imageCount, state, createdAt, code, errorDetail, slotReleased, finalEligible, taskId, runId, delivery, commandCommitted, btw, actorSenderId }) => {
         const type = chatType === "c2c" ? "c2c" : "group";
-        return { id, chatType: type, groupId: type === "group" ? groupId : void 0, userId: type === "c2c" ? senderId : void 0, targetId: type === "c2c" ? senderId : groupId, senderId, imageCount, state, createdAt, code, ...errorDetail ? { errorDetail } : {}, ...commandCommitted === true ? { commandCommitted: true } : {}, slotReleased, finalEligible, taskId, runId, delivery, mode: "member" };
+        return { id, chatType: type, groupId: type === "group" ? groupId : void 0, userId: type === "c2c" ? senderId : void 0, targetId: type === "c2c" ? senderId : groupId, senderId, imageCount, state, createdAt, code, ...errorDetail ? { errorDetail } : {}, ...commandCommitted === true ? { commandCommitted: true } : {}, ...btw === true ? { btw: true, actorSenderId } : {}, slotReleased, finalEligible, taskId, runId, delivery, mode: "member" };
       }) };
     }
     changed() {
       this.host.changed?.(this.snapshot());
     }
     save() {
-      const jobs = this.jobs.map(({ text, preview, questionContent, preparedMedia, priorSentItems, claim, commandDispatched, ...j }) => j);
+      const jobs = this.jobs.map(({ text, preview, questionContent, preparedMedia, priorSentItems, claim, commandDispatched, actorDisplayName, targetDisplayName, ...j }) => j);
       const data = JSON.parse(JSON.stringify({ schema: 6, jobs, groups: this.groups, histories: this.histories }));
       const run = this.writeChain.then(() => this.host.write(data));
       this.writeChain = run.catch(() => {
@@ -606,10 +789,22 @@
       return true;
     }
     matches(j) {
-      return this.cfg.enabled && j.appId === this.cfg.appId && !!j.sandbox === this.cfg.sandbox && (this.chatType(j) !== "c2c" || privateAdmin(this.cfg.privateChat, j.senderId));
+      if (!this.cfg.enabled || j.appId !== this.cfg.appId || !!j.sandbox !== this.cfg.sandbox) return false;
+      if (this.chatType(j) === "c2c") return privateAdmin(this.cfg.privateChat, j.senderId);
+      if (j.btw === true) return groupBtwAdmin(this.groupConfig(j.groupId), j.actorSenderId);
+      return true;
     }
     privateRevoked(j) {
       return this.chatType(j) === "c2c" && (!this.cfg.privateChat.enabled || !privateAdmin(this.cfg.privateChat, j.senderId));
+    }
+    btwRevoked(j) {
+      return j.btw === true && !groupBtwAdmin(this.groupConfig(j.groupId), j.actorSenderId);
+    }
+    revokedCode(j) {
+      return this.btwRevoked(j) ? "BTW_ADMIN_REVOKED" : this.chatType(j) === "c2c" ? this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED" : "CONFIG_CHANGED";
+    }
+    revokedMessage(j) {
+      return this.btwRevoked(j) ? "\u7BA1\u7406\u5458 /btw \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : this.chatType(j) === "c2c" ? this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u5DF2\u6682\u505C\u6216\u66F4\u6362\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002";
     }
     groupConfig(id) {
       return this.cfg.groups.find((g) => g.groupOpenid === id);
@@ -634,6 +829,17 @@
       }
       j.talkId = h.id;
       return h;
+    }
+    activeBtwTargetTalk(j) {
+      const key = this.conversationKey(j), now = this.now(), idleMs = this.cfg.idleMinutes * 6e4;
+      const h = this.histories.findLast((h2) => h2.key === key && typeof h2.taskId === "string" && !!h2.taskId && !this.jobs.some((x) => x.talkId === h2.id && x.nativeSubmissionUnknown) && (now - h2.updatedAt < idleMs || this.jobs.some((x) => x.talkId === h2.id && x.finalEligible)));
+      return h || null;
+    }
+    hasActiveTargetSession(j) {
+      const sameTarget = (x) => x !== j && this.chatType(x) === "group" && x.appId === j.appId && !!x.sandbox === !!j.sandbox && x.groupId === j.groupId && x.senderId === j.senderId && x.configKey === j.configKey && ["queued", "sending"].includes(x.state);
+      const pendingReset = this.jobs.some((x) => sameTarget(x) && x.newSession === true && !x.text && !x.imageCount);
+      if (!pendingReset && this.activeBtwTargetTalk(j)) return true;
+      return this.jobs.some((x) => sameTarget(x) && !(x.newSession === true && !x.text && !x.imageCount));
     }
     talkFor(j) {
       return this.histories.find((h) => h.id === j.talkId);
@@ -691,10 +897,12 @@
       const generation = ++this.runtimeGeneration;
       for (const j of this.jobs) if (!this.matches(j) && !DONE.has(j.state) && !j.commandDispatched) {
         j.state = "cancelled";
-        j.code = this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED";
+        j.code = this.revokedCode(j);
         j.finalEligible = false;
         delete j.finalText;
         delete j.text;
+        delete j.actorDisplayName;
+        delete j.targetDisplayName;
       }
       await this.save();
       if (generation !== this.runtimeGeneration) return this.snapshot();
@@ -733,6 +941,123 @@
       this.receiving = run.catch(() => {
       });
       return run;
+    }
+    async acceptGroupBtw(m, ctx) {
+      const { cfg, id, messageAt, commandText, imageCount, eventAppId, eventSandbox, cmdEpoch, stillCurrent, recordObserved, eventRawType } = ctx;
+      const groupStillConfigured = () => {
+        const latest = this.groupConfig(m.groupId);
+        return !!latest?.projectId && !!latest.route;
+      };
+      recordObserved();
+      const msgIdx = typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0;
+      const reject = async (code, message) => {
+        if (!stillCurrent() || !groupStillConfigured()) {
+          this.recordLocalFilter(eventRawType, "config_changed_mid_accept");
+          this.changed();
+          return;
+        }
+        const j = { id, chatType: "group", appId: eventAppId, sandbox: eventSandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx, createdAt: messageAt, imageCount: 0, state: "failed", code, delivery: "passive", finalEligible: false, memberObserved: true };
+        const text = typeof message === "string" ? message.trim().slice(0, 1800) : "";
+        if (!text) {
+          this.jobs.push(j);
+          await this.save();
+          this.changed();
+          return;
+        }
+        if (this.connection !== "connected" || !this.matches(j)) {
+          this.jobs.push(j);
+          await this.save();
+          this.changed();
+          return;
+        }
+        j.state = "replying";
+        j.finalText = text;
+        j.finalFingerprint = await digest(text);
+        if (!stillCurrent() || !groupStillConfigured()) {
+          this.recordLocalFilter(eventRawType, "config_changed_mid_accept");
+          this.changed();
+          return;
+        }
+        this.jobs.push(j);
+        await this.save();
+        this.changed();
+        if (!stillCurrent() || this.connection !== "connected" || !this.matches(j) || !groupStillConfigured()) {
+          j.state = "failed";
+          j.code = this.connection !== "connected" ? "QQ_NOT_CONNECTED" : "CONFIG_CHANGED";
+          delete j.finalText;
+          delete j.finalFingerprint;
+          await this.save();
+          this.changed();
+          return;
+        }
+        j.commandDispatched = true;
+        try {
+          const res = await this.host.node("qq/command-reply", { appId: j.appId, sandbox: j.sandbox, epoch: cmdEpoch, chatType: "group", groupId: j.groupId, senderId: j.senderId, messageId: j.messageId, msgIdx: j.msgIdx, text: j.finalText });
+          if (res?.sent === true) {
+            j.state = "replied";
+            if (typeof res.messageId === "string" && res.messageId) j.replyId = res.messageId;
+          } else if (res?.outcome === "rejected") {
+            j.state = "failed";
+            j.code = res.code || "QQ_COMMAND_REJECTED";
+          } else {
+            j.state = "uncertain";
+            j.code = res?.code || "QQ_SEND_UNCERTAIN";
+          }
+        } catch (e) {
+          j.state = ["QQ_NOT_CONNECTED", "INVALID_REPLY"].includes(e?.code) ? "failed" : "uncertain";
+          j.code = e?.code || "QQ_SEND_UNCERTAIN";
+        } finally {
+          delete j.commandDispatched;
+        }
+        delete j.finalText;
+        delete j.finalFingerprint;
+        await this.save();
+        this.changed();
+      };
+      if (!groupBtwAdmin(cfg, m.senderId)) {
+        await reject("BTW_FORBIDDEN", "\u4F60\u4E0D\u5728\u672C\u7FA4 /btw \u7BA1\u7406\u5458\u767D\u540D\u5355\u4E2D\uFF0C\u65E0\u6743\u5207\u5165\u5176\u4ED6\u6210\u5458\u4F1A\u8BDD\u3002");
+        return;
+      }
+      if (m.hasAttachments && (!imageCount || m.attachmentCode)) {
+        await reject(m.attachmentCode || "QUESTION_CONTENT_INVALID", "\u56FE\u7247\u9644\u4EF6\u65E0\u6548\u6216\u683C\u5F0F\u4E0D\u53D7\u652F\u6301\uFF0C/btw \u672A\u6267\u884C\u3002");
+        return;
+      }
+      if (typeof m.text === "string" && m.text.length > 12e3) {
+        await reject("BTW_INVALID", "/btw \u6D88\u606F\u8FC7\u957F\uFF0C\u672A\u6267\u884C\u3002");
+        return;
+      }
+      let members = [];
+      try {
+        if (typeof this.host.btwMembers === "function") members = await this.host.btwMembers({ botId: this.host.botId || "bot1", groupId: m.groupId, appId: eventAppId, sandbox: eventSandbox }) || [];
+      } catch {
+        members = [];
+      }
+      if (!stillCurrent() || !groupStillConfigured()) {
+        this.recordLocalFilter(eventRawType, "config_changed_mid_accept");
+        this.changed();
+        return;
+      }
+      const resolved = resolveBtwCommand({ commandText, mentions: Array.isArray(m.mentions) ? m.mentions : [], members, eventAppId, hasImage: imageCount > 0 });
+      if (!resolved.ok) {
+        await reject(resolved.code, resolved.message);
+        return;
+      }
+      const target = resolved.target, targetDisplay = target.name || target.alias || target.observed_name || "";
+      const actorRow = members.find((item) => item && item.member_openid === m.senderId);
+      const actorDisplay = cleanBtwName(m.senderName) || cleanBtwName(actorRow?.name) || "";
+      const job = { id, chatType: "group", appId: eventAppId, sandbox: eventSandbox, groupId: m.groupId, messageId: m.messageId, senderId: target.member_openid, msgIdx, createdAt: messageAt, imageCount, text: resolved.body, btw: true, actorSenderId: m.senderId, ...actorDisplay ? { actorDisplayName: actorDisplay } : {}, ...targetDisplay ? { targetDisplayName: targetDisplay } : {}, state: "queued", finalEligible: false, memberObserved: false, projectId: cfg.projectId, route: cfg.route, quiet: cfg.quiet, quietPermission: cfg.quietPermission, ...cfg.quietGrant ? { quietGrant: cfg.quietGrant } : {}, configKey: groupKey(cfg) };
+      if (!this.hasActiveTargetSession(job)) {
+        await reject("BTW_NO_ACTIVE_SESSION", "\u76EE\u6807\u6210\u5458\u5F53\u524D\u6CA1\u6709\u6D3B\u8DC3\u4F1A\u8BDD\uFF0C\u65E0\u6CD5\u5207\u5165\u3002");
+        return;
+      }
+      if (this.jobs.filter((x) => ["queued", "sending"].includes(x.state)).length >= 12) {
+        await reject("QUEUE_FULL", "\u5F53\u524D\u6392\u961F\u6D88\u606F\u8F83\u591A\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002");
+        return;
+      }
+      this.jobs.push(job);
+      await this.save();
+      this.changed();
+      await this.pump();
     }
     async accept(m) {
       if (!this.cfg.enabled) {
@@ -822,6 +1147,10 @@
       const mention = /^<@!?(\d+)>/.exec(rawText);
       const commandText = mention?.[1] === eventAppId ? rawText.slice(mention[0].length).trimStart() : rawText;
       const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
+      if (cfg?.projectId && cfg.route && BTW_COMMAND_RE.test(commandText)) {
+        await this.acceptGroupBtw(m, { cfg, id, messageAt, commandText, imageCount, eventAppId, eventSandbox, cmdEpoch, stillCurrent, recordObserved, eventRawType: m.rawEventType });
+        return;
+      }
       const localCmd = cfg?.projectId && cfg.route && !m.hasAttachments && !imageCount ? parseGroupLocalCommand(commandText) : null;
       if (localCmd && typeof this.host.handleGroupCommand === "function") {
         const code = localCmd.kind === "usage-forbidden" ? "USAGE_ADMIN_ONLY" : localCmd.kind === "set-self-name" ? "MEMBER_ALIAS_UPDATED" : localCmd.kind === "lan-files" ? "LAN_FILES_QUERY" : "USAGE_QUERY";
@@ -1134,24 +1463,28 @@
       await this.pump();
     }
     prompt(j) {
-      return this.chatType(j) === "c2c" ? JSON.stringify({ request_id: j.id, question: j.text, channel: "c2c", bot_id: this.host.botId || "bot1", sender_id: j.senderId, admin: true }) : JSON.stringify({ request_id: j.id, question: j.text });
+      if (this.chatType(j) === "c2c") return JSON.stringify({ request_id: j.id, question: j.text, channel: "c2c", bot_id: this.host.botId || "bot1", sender_id: j.senderId, admin: true });
+      if (j.btw === true) return JSON.stringify({ request_id: j.id, question: j.text, btw: true, interjected_by: j.actorDisplayName || "\u7FA4\u7BA1\u7406\u5458", reply_target: j.targetDisplayName || "\u539F\u7528\u6237", note: "\u8FD9\u662F\u4E00\u6761\u7BA1\u7406\u5458\u901A\u8FC7 /btw \u5207\u5165\u7684\u63D2\u8BDD\uFF0C\u4E0D\u662F\u539F\u7528\u6237\u672C\u4EBA\u53D1\u9001\uFF1B\u8BF7\u7ED3\u5408\u5F53\u524D\u4F1A\u8BDD\u4E0A\u4E0B\u6587\u56DE\u7B54\uFF0C\u56DE\u590D\u4ECD\u7136\u76F4\u63A5\u9762\u5411\u539F\u7528\u6237\u3002" });
+      return JSON.stringify({ request_id: j.id, question: j.text });
     }
     async pump() {
       if (this.pumping || !this.cfg.enabled || this.connection !== "connected") return;
       const j = this.jobs.find((j2) => j2.state === "queued");
       if (!j) return;
       this.pumping = true;
+      const revoked = () => fault2(this.revokedCode(j), this.revokedMessage(j));
       const guard = () => {
         if (!this.jobs.includes(j) || j.state === "cancelled" || j.state === "failed") throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
-        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.matches(j)) throw revoked();
         if (this.configKeyFor(j) !== j.configKey) throw fault2(this.chatType(j) === "c2c" ? "PRIVATE_CHAT_CONFIG_CHANGED" : "GROUP_CONFIG_CHANGED", this.chatType(j) === "c2c" ? "\u79C1\u804A\u9879\u76EE\u3001\u6A21\u578B\u6216\u5F00\u5173\u5DF2\u6539\u53D8\u3002" : "\u7FA4\u9879\u76EE\u3001\u6A21\u578B\u6216\u9759\u9ED8\u8BBE\u7F6E\u5DF2\u6539\u53D8\u3002");
       };
       try {
-        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.matches(j)) throw revoked();
         const current = this.configKeyFor(j);
         if (current !== j.configKey) throw fault2(this.chatType(j) === "c2c" ? "PRIVATE_CHAT_CONFIG_CHANGED" : "GROUP_CONFIG_CHANGED", this.chatType(j) === "c2c" ? "\u79C1\u804A\u9879\u76EE\u3001\u6A21\u578B\u6216\u5F00\u5173\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0\u53D1\u9001\u3002" : "\u7FA4\u9879\u76EE\u3001\u6A21\u578B\u6216\u9759\u9ED8\u8BBE\u7F6E\u5DF2\u6539\u53D8\uFF0C\u8BF7\u91CD\u65B0 @\u3002");
-        const resetOnly = j.newSession === true && !j.text && !j.imageCount;
-        if (j.newSession === true) {
+        const isBtw = j.btw === true;
+        const resetOnly = !isBtw && j.newSession === true && !j.text && !j.imageCount;
+        if (!isBtw && j.newSession === true) {
           const key = this.conversationKey(j);
           this.histories = this.histories.filter((h) => h.key !== key);
           if (resetOnly) {
@@ -1173,12 +1506,19 @@
             guard();
             if (attachments?.length !== j.imageCount) throw fault2("IMAGE_TRANSFER_INVALID", "\u56FE\u7247\u672A\u5B8C\u6574\u83B7\u53D6\u3002");
           }
-          const h = this.bindTalk(j);
+          let h;
+          if (isBtw) {
+            h = this.activeBtwTargetTalk(j);
+            if (!h) throw fault2("BTW_NO_ACTIVE_SESSION", "\u76EE\u6807\u6210\u5458\u5F53\u524D\u6CA1\u6709\u6D3B\u8DC3\u4F1A\u8BDD\uFF0C\u672A\u521B\u5EFA\u65B0\u4F1A\u8BDD\u3002");
+            j.talkId = h.id;
+          } else {
+            h = this.bindTalk(j);
+          }
           j.state = "sending";
           j.sendKey = j.id;
           await this.save();
           guard();
-          this.targetFlight = this.host.send({ taskId: h.taskId, projectId: j.projectId, route: j.route, quiet: j.quiet, quietPermission: j.quietPermission, quietGrant: j.quietGrant, requestKey: j.sendKey, text: this.prompt(j), botId: this.host.botId || "bot1", chatType: this.chatType(j), groupId: j.groupId, senderId: j.senderId, ...attachments ? { attachments } : {} }, guard);
+          this.targetFlight = this.host.send({ taskId: h.taskId, projectId: j.projectId, route: j.route, quiet: j.quiet, quietPermission: j.quietPermission, quietGrant: j.quietGrant, requestKey: j.sendKey, text: this.prompt(j), botId: this.host.botId || "bot1", chatType: this.chatType(j), groupId: j.groupId, senderId: j.senderId, ...isBtw ? { requireExistingTask: true } : {}, ...attachments ? { attachments } : {} }, guard);
           const receipt = await this.targetFlight;
           guard();
           if (receipt.accepted !== true || typeof receipt.taskId !== "string" || !receipt.taskId) throw fault2("DELIVERY_UNCERTAIN", "\u95EE\u9898\u53D7\u7406\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u672A\u91CD\u53D1\u3002");
@@ -1193,19 +1533,16 @@
           j.slotReleased = true;
           j.blockMember = false;
           delete j.text;
+          if (isBtw) {
+            delete j.actorDisplayName;
+            delete j.targetDisplayName;
+          }
           const epoch = this.connectionEpoch;
           j.ackReserved = j.chatType !== "c2c";
           await this.save();
           if (j.chatType !== "c2c" && j.state === "waiting" && !j.claim && this.matches(j) && this.connection === "connected" && this.connectionEpoch === epoch && this.configKeyFor(j) === j.configKey) {
-            void this.host.node("qq/ack", {
-              appId: j.appId,
-              sandbox: j.sandbox,
-              epoch,
-              groupId: j.groupId,
-              messageId: j.messageId,
-              msgIdx: j.msgIdx,
-              senderId: j.senderId
-            }).catch(() => {
+            const ack = isBtw ? { appId: j.appId, sandbox: j.sandbox, epoch, groupId: j.groupId, messageId: j.messageId, msgIdx: j.msgIdx, senderId: j.actorSenderId, text: "\u5DF2\u5207\u5165\u76EE\u6807\u6210\u5458\u4F1A\u8BDD\uFF0C\u6B63\u5728\u5904\u7406 \u{1F440}" } : { appId: j.appId, sandbox: j.sandbox, epoch, groupId: j.groupId, messageId: j.messageId, msgIdx: j.msgIdx, senderId: j.senderId };
+            void this.host.node("qq/ack", ack).catch(() => {
             });
           }
         }
@@ -1222,17 +1559,26 @@
           else delete j.errorDetail;
           j.finalEligible = false;
           delete j.text;
+          delete j.actorDisplayName;
+          delete j.targetDisplayName;
           await this.save();
           this.recordDeliveryFailure(j);
+          if (j.btw === true && !unknown && ["BTW_NO_ACTIVE_SESSION", "BTW_ADMIN_REVOKED"].includes(j.code)) {
+            const notice = j.code === "BTW_ADMIN_REVOKED" ? "\u7BA1\u7406\u5458 /btw \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u6D88\u606F\u672A\u53D1\u9001\u3002" : "\u76EE\u6807\u6210\u5458\u7684\u4F1A\u8BDD\u5DF2\u5931\u6548\uFF0C\u672A\u521B\u5EFA\u65B0\u4F1A\u8BDD\u3002";
+            try {
+              await this.host.node("qq/command-reply", { appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, chatType: "group", groupId: j.groupId, senderId: j.actorSenderId, messageId: j.messageId, msgIdx: j.msgIdx, text: notice });
+            } catch {
+            }
+          }
           if (unknown) {
             if (j.quiet) this.host.warnQuiet?.();
-          } else if (!["SESSION_RESET", "PRIVATE_ADMIN_REVOKED"].includes(j.code)) {
+          } else if (!["SESSION_RESET", "PRIVATE_ADMIN_REVOKED", "BTW_ADMIN_REVOKED", "BTW_NO_ACTIVE_SESSION"].includes(j.code)) {
             this.host.notifyBeforeSendFailure?.({
               botId: this.host.botId || "bot1",
               chatType: this.chatType(j),
               groupId: j.groupId,
               groupLabel: this.chatType(j) === "group" ? this.groupConfig(j.groupId)?.label || "" : "",
-              senderId: j.senderId,
+              senderId: j.btw === true ? j.actorSenderId || j.senderId : j.senderId,
               requestId: j.id,
               code: j.code,
               detail: j.errorDetail || "",
@@ -1252,7 +1598,11 @@
       });
       const j = this.jobs.find((j2) => j2.id === id);
       if (!j || j.legacy || !session || j.taskId !== session) throw fault2("QUESTION_FORBIDDEN", "\u4EC5\u63A5\u6536\u539F\u95EE\u9898\u7684\u4EFB\u52A1\u53EF\u5904\u7406\u672C\u8BF7\u6C42\u3002");
-      if (this.chatType(j) === "c2c" && !this.matches(j)) throw fault2("PRIVATE_ADMIN_REVOKED", "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\u6216\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u5904\u7406\u3002");
+      if (j.btw === true && this.btwRevoked(j)) throw fault2("BTW_ADMIN_REVOKED", "\u7BA1\u7406\u5458 /btw \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u5904\u7406\u3002");
+      if (!this.matches(j)) {
+        if (this.chatType(j) === "c2c") throw fault2("PRIVATE_ADMIN_REVOKED", "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\u6216\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u6539\u53D8\uFF0C\u672A\u5904\u7406\u3002");
+        if (j.btw === true) throw fault2(this.revokedCode(j), this.revokedMessage(j));
+      }
       return j;
     }
     async question(id, session) {
@@ -1261,7 +1611,7 @@
       const isGroup = this.chatType(j) === "group";
       const allowLan = isGroup ? lanDownloadAllowed(this.groupConfig(j.groupId)) : false;
       const common = { request_id: j.id, chat_type: this.chatType(j), sender_id: j.senderId, state: j.state, code: j.code, ...j.errorDetail ? { error_detail: j.errorDetail } : {}, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles, allow_lan_download: allowLan, ...isGroup && typeof this.host.lanEnabled === "function" ? { lan_download_enabled: allowLan && this.host.lanEnabled() } : {} };
-      return this.chatType(j) === "c2c" ? { ...common, user_openid: j.senderId } : { ...common, group_id: j.groupId };
+      return this.chatType(j) === "c2c" ? { ...common, user_openid: j.senderId } : { ...common, group_id: j.groupId, ...j.btw === true ? { btw: true, actor_sender_id: j.actorSenderId } : {} };
     }
     outboundPolicyFor(j) {
       return this.chatType(j) === "c2c" ? privateOutboundPolicy(this.cfg.privateChat) : outboundPolicy(this.groupConfig(j.groupId));
@@ -1302,13 +1652,14 @@
       if (j.claim) throw fault2("QUESTION_NOT_WAITING", "\u6B64\u8BF7\u6C42\u4E0D\u80FD\u91CD\u590D\u53D1\u9001\uFF0C\u8BF7\u67E5\u770B\u539F\u72B6\u6001\u3002");
       j.claim = true;
       try {
-        const final = typeof text === "string" ? text.trim() : "";
+        const rawFinal = typeof text === "string" ? text.trim() : "";
         const catalog = outboundCatalog(args || {});
-        if (!final && !catalog.count) throw fault2("INVALID_REPLY", "\u8BF7\u63D0\u4F9B\u6587\u5B57\uFF0C\u6216\u901A\u8FC7 attachments \u4EA4\u63A5\u81F3\u5C11\u4E00\u4E2A\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+        if (!rawFinal && !catalog.count) throw fault2("INVALID_REPLY", "\u8BF7\u63D0\u4F9B\u6587\u5B57\uFF0C\u6216\u901A\u8FC7 attachments \u4EA4\u63A5\u81F3\u5C11\u4E00\u4E2A\u56FE\u7247\u6216\u6587\u4EF6\u3002");
+        const final = !rawFinal && j.btw === true && catalog.count > 0 ? "\u4E3A\u4F60\u8865\u5145\u4EE5\u4E0B\u5185\u5BB9\uFF1A" : rawFinal;
         if (final.length > 1800) throw fault2("REPLY_TOO_LONG", "\u8BF7\u5C06\u6700\u7EC8\u7B54\u6848\u7F29\u77ED\u52301800\u5B57\u7B26\u4EE5\u5185\u3002");
         const continuation = j.state === "replied";
         if (!continuation && (!j.finalEligible || j.state !== "waiting")) throw fault2("QUESTION_NOT_WAITING", "\u6B64\u8BF7\u6C42\u4E0D\u80FD\u91CD\u590D\u53D1\u9001\uFF0C\u8BF7\u67E5\u770B\u539F\u72B6\u6001\u3002");
-        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u5DF2\u6682\u505C\u6216\u66F4\u6362\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.matches(j)) throw fault2(this.revokedCode(j), this.revokedMessage(j));
         if (continuation && !catalog.count && j.finalFingerprint === await digest(final)) return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
         const catalogKey = catalog.count ? await digest([final, catalog.identity]) : void 0;
         if (continuation && catalogKey && j.finalCatalogKey === catalogKey) {
@@ -1318,7 +1669,7 @@
         const policy = this.outboundPolicyFor(j);
         if (catalog.count) await this.assertOutboundAllowed(catalog, policy, j);
         const media = catalog.count ? await this.prepareOutbound(j, catalog, policy) : [];
-        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u5DF2\u6682\u505C\u6216\u66F4\u6362\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.matches(j)) throw fault2(this.revokedCode(j), this.revokedMessage(j));
         const fingerprint = media.length ? await digest([final, media.map((i) => [i.kind, i.sha256, i.fileName])]) : await digest(final);
         if (continuation && j.finalFingerprint === fingerprint) return { sent: true, duplicate: true, request_id: id, message_id: j.replyId, delivery: j.delivery };
         const startSeq = continuation ? (j.replySeq || 1) + 1 : j.ackReserved ? 2 : 1;
@@ -1356,19 +1707,19 @@
     async deliver(j, stage, fromIndex = 0) {
       const guard = () => {
         if (!this.jobs.includes(j)) throw fault2("CONFIG_CHANGED", "\u539F\u673A\u5668\u4EBA\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
-        if (!this.matches(j)) throw fault2(this.privateRevoked(j) ? "PRIVATE_ADMIN_REVOKED" : "CONFIG_CHANGED", this.privateRevoked(j) ? "\u79C1\u804A Admin \u6388\u6743\u5DF2\u64A4\u9500\uFF0C\u672A\u53D1\u9001\u3002" : "\u539F\u673A\u5668\u4EBA\u5DF2\u6539\u53D8\uFF0C\u672A\u53D1\u9001\u3002");
+        if (!this.matches(j)) throw fault2(this.revokedCode(j), this.revokedMessage(j));
       };
       const media = Array.isArray(j.preparedMedia) ? j.preparedMedia : [];
       const hasText = typeof j.finalText === "string" && j.finalText.length > 0;
       const count = (hasText ? 1 : 0) + media.length;
-      const startSeq = j.replySeq || 1, c2c = this.chatType(j) === "c2c";
+      const startSeq = j.replySeq || 1, c2c = this.chatType(j) === "c2c", requireTargetMention = j.btw === true;
       let result;
       try {
         guard();
-        result = await this.host.node(stage === "reply" ? "qq/reply" : "qq/final-active", { appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, requestId: j.id, chatType: this.chatType(j), scope: c2c ? "c2c" : "group", ...c2c ? { senderId: j.senderId } : { groupId: j.groupId }, messageId: j.messageId, senderId: j.senderId, replySeq: startSeq, msgIdx: j.replyId ? j.replyRef : j.msgIdx, text: hasText ? j.finalText : "", media, fromIndex });
+        result = await this.host.node(stage === "reply" ? "qq/reply" : "qq/final-active", { appId: j.appId, sandbox: j.sandbox, epoch: this.connectionEpoch, requestId: j.id, chatType: this.chatType(j), scope: c2c ? "c2c" : "group", ...c2c ? { senderId: j.senderId } : { groupId: j.groupId }, messageId: j.messageId, senderId: j.senderId, replySeq: startSeq, msgIdx: j.replyId ? j.replyRef : j.msgIdx, text: hasText ? j.finalText : "", media, fromIndex, ...requireTargetMention ? { requireTargetMention: true } : {} });
       } catch (e) {
         if (j.state === "cancelled") throw e;
-        j.state = ["CONFIG_CHANGED", "PRIVATE_ADMIN_REVOKED", "PRIVATE_CHAT_CONFIG_CHANGED", "QQ_NOT_CONNECTED", "INVALID_REPLY", "INVALID_MEDIA", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED", "FINAL_STATE_REQUIRED", "FINAL_INBOX_FULL", "PERMISSION_DENIED"].includes(e.code) ? "failed" : "uncertain";
+        j.state = ["CONFIG_CHANGED", "PRIVATE_ADMIN_REVOKED", "BTW_ADMIN_REVOKED", "PRIVATE_CHAT_CONFIG_CHANGED", "QQ_NOT_CONNECTED", "INVALID_REPLY", "INVALID_MEDIA", "GROUP_IMAGE_SEND_DISABLED", "GROUP_FILE_SEND_DISABLED", "C2C_IMAGE_SEND_DISABLED", "C2C_FILE_SEND_DISABLED", "FINAL_STATE_REQUIRED", "FINAL_INBOX_FULL", "PERMISSION_DENIED"].includes(e.code) ? "failed" : "uncertain";
         j.code = e.code || "QQ_SEND_UNCERTAIN";
         j.finalEligible = false;
         delete j.finalText;
@@ -1377,7 +1728,8 @@
         await this.save();
         throw fault2(j.code, "\u6700\u7EC8\u53D1\u9001\u672A\u786E\u8BA4\uFF0C\u8BF7\u67E5\u770B\u63D2\u4EF6\u72B6\u6001\u4E0E\u539F\u4F1A\u8BDD\uFF1B\u4E0D\u4F1A\u91CD\u53D1\u3002");
       }
-      if (result?.sent === true && typeof result.messageId === "string" && result.messageId.trim() && result.messageId.length <= 512) {
+      const targetMentionAccepted = !requireTargetMention || result?.mentionsApplied !== false;
+      if (result?.sent === true && targetMentionAccepted && typeof result.messageId === "string" && result.messageId.trim() && result.messageId.length <= 512) {
         const sentItems = [...Array.isArray(j.priorSentItems) ? j.priorSentItems : [], ...Array.isArray(result.sentItems) ? result.sentItems : []];
         const lastRef = sentItems.map((i) => i.refIdx).filter(Boolean).at(-1) ?? (typeof result.refIdx === "string" && result.refIdx ? result.refIdx : void 0);
         j.state = "replied";
@@ -1398,7 +1750,7 @@
         await this.save();
         return { sent: true, request_id: j.id, message_id: j.replyId, delivery: j.delivery, ...sentItems.length > 1 ? { message_ids: sentItems.map((i) => i.messageId) } : {}, ...sentItems.length ? { sent_items: sentItems.map((i) => ({ kind: i.kind, message_id: i.messageId })) } : {} };
       }
-      if (stage === "reply" && result?.outcome === "rejected" && result?.terminal !== true) {
+      if (stage === "reply" && result?.outcome === "rejected" && result?.terminal !== true && result?.sent !== true) {
         const remainingFrom = Number.isSafeInteger(result.remainingFrom) && result.remainingFrom >= 0 && result.remainingFrom < count ? result.remainingFrom : 0;
         j.priorSentItems = Array.isArray(result.sentItems) ? result.sentItems : [];
         j.state = "reply_rejected";
@@ -1446,6 +1798,16 @@
         j.finalEligible = false;
         delete j.finalText;
         delete j.text;
+        dirty = true;
+      }
+      for (const j of this.jobs) if (j.btw === true && !DONE.has(j.state) && !j.commandDispatched && this.btwRevoked(j)) {
+        j.state = "cancelled";
+        j.code = "BTW_ADMIN_REVOKED";
+        j.finalEligible = false;
+        delete j.finalText;
+        delete j.text;
+        delete j.actorDisplayName;
+        delete j.targetDisplayName;
         dirty = true;
       }
       for (const j of this.jobs.filter((j2) => j2.state === "waiting")) {
@@ -1666,8 +2028,8 @@
       const b = this.controllers.get(id), cfg = this.config.bots.find((x) => x.id === id);
       if (!b || !cfg) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
       const groups = /* @__PURE__ */ new Map();
-      for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || "", configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, allow_lan_download: g.allowLanDownload !== false, quiet: g.quiet === true });
-      for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: "", configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, allow_lan_download: true, quiet: false });
+      for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || "", configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, allow_lan_download: g.allowLanDownload !== false, quiet: g.quiet === true, btw_admin_openids: Array.isArray(g.btwAdminOpenids) ? [...g.btwAdminOpenids] : [] });
+      for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: "", configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, allow_lan_download: true, quiet: false, btw_admin_openids: [] });
       const pc = cfg.privateChat || {};
       return { id: cfg.id, name: cfg.name, connection: b.connection, connectionCode: b.connectionCode, config: { appId: cfg.appId, enabled: cfg.enabled, sandbox: cfg.sandbox, privateChat: { enabled: pc.enabled === true, project_configured: !!pc.projectId, route_configured: !!pc.route, model: pc.route?.model || "", effort: pc.route?.effort || "", admin_whitelist_count: Array.isArray(pc.adminOpenids) ? pc.adminOpenids.length : 0, allow_send_images: pc.allowSendImages !== false, allow_send_files: pc.allowSendFiles !== false } }, groups: [...groups.values()], conversation_count: b.histories.filter((h) => b.now() - h.updatedAt < cfg.idleMinutes * 6e4).length, jobs: { queued: b.jobs.filter((j) => j.state === "queued").length, waiting: b.jobs.filter((j) => j.state === "waiting").length, total: b.jobs.length } };
     }
@@ -2612,14 +2974,10 @@
     observeName(botId, groupId, senderId, rawName, identity = null) {
       return this.observeMember(botId, groupId, senderId, rawName, this.now(), true, identity);
     }
-    listGroupMembers(botId, groupId, options = {}) {
+    collectGroupMembers(botId, groupId, options = {}) {
       if (!ID_RE.test(botId || "") || !ID_RE.test(groupId || "")) {
         throw fault2("INVALID_MEMBER_QUERY", "\u673A\u5668\u4EBA\u6216\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
       }
-      const query = typeof options.query === "string" ? options.query.trim() : "";
-      const queryLower = query.toLowerCase();
-      const limit = Number.isInteger(options.limit) && options.limit > 0 && options.limit <= 200 ? options.limit : 50;
-      const groupLabel = typeof options.groupLabel === "string" ? options.groupLabel : "";
       const appId = typeof options.appId === "string" && APP_ID_RE.test(options.appId) ? options.appId : "";
       const sandbox = options.sandbox === true;
       const byId = /* @__PURE__ */ new Map();
@@ -2649,10 +3007,6 @@
         const alias = info.alias || "";
         const observed = info.observed || "";
         const name = alias || observed || "";
-        if (queryLower) {
-          const matched = sId.toLowerCase().includes(queryLower) || name.toLowerCase().includes(queryLower) || alias.toLowerCase().includes(queryLower) || observed.toLowerCase().includes(queryLower);
-          if (!matched) continue;
-        }
         rows.push({
           member_openid: sId,
           name,
@@ -2668,6 +3022,26 @@
         if (namedDiff !== 0) return namedDiff;
         return a.member_openid.localeCompare(b.member_openid);
       });
+      return rows;
+    }
+    listKnownGroupMembers(botId, groupId, options = {}) {
+      const rows = this.collectGroupMembers(botId, groupId, options);
+      const limit = Number.isInteger(options.limit) && options.limit > 0 && options.limit <= 5e3 ? options.limit : 5e3;
+      return rows.slice(0, limit);
+    }
+    listGroupMembers(botId, groupId, options = {}) {
+      const query = typeof options.query === "string" ? options.query.trim() : "";
+      const queryLower = query.toLowerCase();
+      const limit = Number.isInteger(options.limit) && options.limit > 0 && options.limit <= 200 ? options.limit : 50;
+      const groupLabel = typeof options.groupLabel === "string" ? options.groupLabel : "";
+      const rows = [];
+      for (const row of this.collectGroupMembers(botId, groupId, options)) {
+        if (queryLower) {
+          const matched = row.member_openid.toLowerCase().includes(queryLower) || row.name.toLowerCase().includes(queryLower) || row.alias.toLowerCase().includes(queryLower) || row.observed_name.toLowerCase().includes(queryLower);
+          if (!matched) continue;
+        }
+        rows.push(row);
+      }
       return {
         bot_id: botId,
         group_openid: groupId,
@@ -3081,6 +3455,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     assertCurrent();
     await defaultSupport();
     assertCurrent();
+    if (params.requireExistingTask && !params.taskId) throw fault2("BTW_NO_ACTIVE_SESSION", "\u76EE\u6807\u6210\u5458\u5F53\u524D\u6CA1\u6709\u6D3B\u8DC3\u4F1A\u8BDD\uFF0C\u672A\u521B\u5EFA\u65B0\u4F1A\u8BDD\u3002");
     let task;
     if (params.taskId) try {
       task = await getHostTask(params.taskId);
@@ -3090,6 +3465,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (error2?.code === "TASK_NOT_FOUND") task = null;
       else throw error2;
     }
+    if (params.requireExistingTask && !task) throw fault2("BTW_NO_ACTIVE_SESSION", "\u76EE\u6807\u6210\u5458\u7684\u4F1A\u8BDD\u5DF2\u5931\u6548\uFF0C\u672A\u521B\u5EFA\u65B0\u4F1A\u8BDD\u3002");
     if (task) {
       if (!routeMatchesTask(task, params.route)) {
         const caps = await cindy.tasks.capabilities();
@@ -3415,6 +3791,12 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     logError: logDeliveryError,
     observeMember: (groupId, senderId, name, seenAt, identity) => usageLedger.observeMember(id, groupId, senderId, name, seenAt, true, identity),
     observeName: (groupId, senderId, name) => usageLedger.observeName(id, groupId, senderId, name, botIdentityFor(id)),
+    btwMembers: async ({ groupId, appId, sandbox }) => {
+      const bridge = controller.controllers.get(id);
+      const identity = typeof appId === "string" && /^\d{4,30}$/.test(appId) ? { appId, sandbox: sandbox === true } : null;
+      const extraMembers = collectExtraGroupMembers(bridge, identity, groupId);
+      return usageLedger.listKnownGroupMembers(id, groupId, { ...identity ? { appId: identity.appId, sandbox: identity.sandbox } : {}, extraMembers });
+    },
     onGroupObserved: () => {
       void syncLanConfig();
     },
@@ -3534,15 +3916,30 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     }
   }
   var configWrite = Promise.resolve();
+  function normalizeBtwAdminOpenidsInput(value) {
+    if (!Array.isArray(value) || value.length > 40) throw fault2("INVALID_GROUP_SETTINGS", "btw_admin_openids \u987B\u4E3A\u6700\u591A 40 \u4E2A\u7FA4\u6210\u5458 member_openid \u7684\u6570\u7EC4\u3002");
+    const seen = /* @__PURE__ */ new Set(), out = [];
+    for (const item of value) {
+      if (typeof item !== "string") throw fault2("INVALID_GROUP_SETTINGS", "btw_admin_openids \u5305\u542B\u65E0\u6548\u7684 member_openid\u3002");
+      const id = item.trim();
+      if (!/^[A-Za-z0-9_-]{1,160}$/.test(id)) throw fault2("INVALID_GROUP_SETTINGS", "btw_admin_openids \u5305\u542B\u65E0\u6548\u7684 member_openid\u3002");
+      if (!seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  }
   async function updateGroupSettings(args, sessionId) {
     const scope = await callerScope(sessionId);
     if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u4E0D\u80FD\u4FEE\u6539\u673A\u5668\u4EBA\u914D\u7F6E\u3002");
     const botId = args.bot_id, groupId = args.group_openid;
     if (!BOT_IDS.includes(botId) || typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId)) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u6307\u5B9A\u6709\u6548\u7684\u673A\u5668\u4EBA\u548C\u7FA4\u6807\u8BC6\u3002");
-    const hasLabel = args.label !== void 0, hasImages = args.allow_send_images !== void 0, hasFiles = args.allow_send_files !== void 0, hasLan = args.allow_lan_download !== void 0;
-    if (!hasLabel && !hasImages && !hasFiles && !hasLan) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u81F3\u5C11\u63D0\u4F9B\u5907\u6CE8\u3001\u56FE\u7247\u5F00\u5173\u3001\u6587\u4EF6\u5F00\u5173\u6216\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u4E4B\u4E00\u3002");
+    const hasLabel = args.label !== void 0, hasImages = args.allow_send_images !== void 0, hasFiles = args.allow_send_files !== void 0, hasLan = args.allow_lan_download !== void 0, hasBtw = args.btw_admin_openids !== void 0;
+    if (!hasLabel && !hasImages && !hasFiles && !hasLan && !hasBtw) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u81F3\u5C11\u63D0\u4F9B\u5907\u6CE8\u3001\u56FE\u7247\u5F00\u5173\u3001\u6587\u4EF6\u5F00\u5173\u3001\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u6216 /btw \u7BA1\u7406\u5458\u5217\u8868\u4E4B\u4E00\u3002");
     if (hasLabel && (typeof args.label !== "string" || args.label.length > 60)) throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5907\u6CE8\u6700\u591A 60 \u5B57\u3002");
     if (hasImages && typeof args.allow_send_images !== "boolean" || hasFiles && typeof args.allow_send_files !== "boolean" || hasLan && typeof args.allow_lan_download !== "boolean") throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5F00\u5173\u5FC5\u987B\u662F\u5E03\u5C14\u503C\u3002");
+    const btwAdminOpenids = hasBtw ? normalizeBtwAdminOpenidsInput(args.btw_admin_openids) : void 0;
     if (scope.kind === "private-admin" && botId !== scope.botId) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
     if (scope.kind !== "private-admin" && !controller.knowsGroup(botId, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\uFF0C\u672A\u4FEE\u6539\u914D\u7F6E\u3002");
     const run = configWrite.then(async () => {
@@ -3556,10 +3953,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (scope.kind === "private-admin" && !bot.groups.some((g) => g.groupOpenid === groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
       let group = bot.groups.find((g) => g.groupOpenid === groupId);
       if (!group) {
-        group = { groupOpenid: groupId, label: "", projectId: "", route: null, allowSendImages: false, allowSendFiles: false, allowLanDownload: true, quiet: false, quietPermission: "follow" };
+        group = { groupOpenid: groupId, label: "", projectId: "", route: null, allowSendImages: false, allowSendFiles: false, allowLanDownload: true, quiet: false, quietPermission: "follow", btwAdminOpenids: [] };
         bot.groups = [...bot.groups, group];
       }
-      const next = { ...group, ...hasLabel ? { label: args.label.trim() } : {}, ...hasImages ? { allowSendImages: args.allow_send_images } : {}, ...hasFiles ? { allowSendFiles: args.allow_send_files } : {}, ...hasLan ? { allowLanDownload: args.allow_lan_download } : {} };
+      const next = { ...group, ...hasLabel ? { label: args.label.trim() } : {}, ...hasImages ? { allowSendImages: args.allow_send_images } : {}, ...hasFiles ? { allowSendFiles: args.allow_send_files } : {}, ...hasLan ? { allowLanDownload: args.allow_lan_download } : {}, ...hasBtw ? { btwAdminOpenids } : {} };
       bot.groups = bot.groups.map((g) => g.groupOpenid === groupId ? next : g);
       const saved = fleetConfig(cfg);
       const put = await fetch("/kv", { method: "PUT", body: JSON.stringify(saved) });
@@ -3568,7 +3965,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       });
       await controller.configure(saved);
       await syncLanConfig();
-      return { ok: true, bot_id: botId, group_openid: groupId, label: next.label, allow_send_images: next.allowSendImages === true, allow_send_files: next.allowSendFiles === true, allow_lan_download: next.allowLanDownload !== false };
+      return { ok: true, bot_id: botId, group_openid: groupId, label: next.label, allow_send_images: next.allowSendImages === true, allow_send_files: next.allowSendFiles === true, allow_lan_download: next.allowLanDownload !== false, btw_admin_openids: Array.isArray(next.btwAdminOpenids) ? [...next.btwAdminOpenids] : [] };
     });
     configWrite = run.catch(() => {
     });
@@ -3612,6 +4009,28 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     if (item.delivery === "passive" && (item.state === "cancelled" || item.state === "replying")) return false;
     return typeof item.groupId === "string" && !!item.groupId && typeof item.senderId === "string" && !!item.senderId && typeof item.appId === "string" && /^\d{4,30}$/.test(item.appId);
   }
+  function collectExtraGroupMembers(bridge, identity, groupId) {
+    const extraMembers = [];
+    if (!identity) return extraMembers;
+    for (const item of bridge?.jobs || []) {
+      if (isMemberSourceJob(item) && item.groupId === groupId && item.appId === identity.appId && !!item.sandbox === identity.sandbox) {
+        extraMembers.push({ senderId: item.senderId, lastSeenAt: Number.isSafeInteger(item.createdAt) ? item.createdAt : 0 });
+      }
+    }
+    for (const hist of bridge?.histories || []) {
+      if (hist.chatType === "c2c" || hist.groupId !== groupId || typeof hist.senderId !== "string" || !hist.senderId) continue;
+      const histId = bridge.historyIdentity(hist);
+      if (histId && histId.appId === identity.appId && !!histId.sandbox === identity.sandbox) {
+        extraMembers.push({ senderId: hist.senderId, lastSeenAt: 0 });
+      }
+    }
+    return extraMembers;
+  }
+  function knownGroupMembersPayload(botId, groupId) {
+    const bridge = controller.controllers.get(botId), identity = botIdentityFor(botId);
+    const extraMembers = collectExtraGroupMembers(bridge, identity, groupId);
+    return { bot_id: botId, group_openid: groupId, group_label: groupLabelsForBot(botId)[groupId] || "", members: usageLedger.listKnownGroupMembers(botId, groupId, { ...identity ? { appId: identity.appId, sandbox: identity.sandbox } : {}, extraMembers }) };
+  }
   async function listGroupMembersTool(args, sessionId) {
     const scope = await callerScope(sessionId);
     if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u65E0\u6743\u67E5\u770B\u7FA4\u6210\u5458\u5217\u8868\u3002");
@@ -3634,21 +4053,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     }
     const bridge = controller.controllers.get(botId);
     const identity = botIdentityFor(botId);
-    const extraMembers = [];
-    if (identity) {
-      for (const item of bridge?.jobs || []) {
-        if (isMemberSourceJob(item) && item.groupId === groupId && item.appId === identity.appId && !!item.sandbox === identity.sandbox) {
-          extraMembers.push({ senderId: item.senderId, lastSeenAt: Number.isSafeInteger(item.createdAt) ? item.createdAt : 0 });
-        }
-      }
-      for (const hist of bridge?.histories || []) {
-        if (hist.chatType === "c2c" || hist.groupId !== groupId || typeof hist.senderId !== "string" || !hist.senderId) continue;
-        const histId = bridge.historyIdentity(hist);
-        if (histId && histId.appId === identity.appId && !!histId.sandbox === identity.sandbox) {
-          extraMembers.push({ senderId: hist.senderId, lastSeenAt: 0 });
-        }
-      }
-    }
+    const extraMembers = collectExtraGroupMembers(bridge, identity, groupId);
     return usageLedger.listGroupMembers(botId, groupId, {
       query,
       limit,
@@ -4149,6 +4554,12 @@ ${list}`.slice(0, MAX_QQ_TEXT);
               const groupId = typeof msg.filterGroupId === "string" && msg.filterGroupId ? msg.filterGroupId : "";
               const period = ["day", "month", "total"].includes(msg.period) ? msg.period : "total";
               data = { updated, stats: { ...usageLedger.ranking(msg.botId, { groupId, period, limit: 200, groupLabels: groupLabelsForBot(msg.botId), includeNamedZero: true }), groups: knownGroupsForBot(msg.botId) } };
+            } else if (msg.action === "group-members") {
+              if (!BOT_IDS.includes(msg.botId)) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u7F16\u53F7\u65E0\u6548\u3002");
+              if (typeof msg.groupId !== "string" || !CHAT_ID_RE2.test(msg.groupId)) throw fault2("INVALID_MEMBER_QUERY", "\u7FA4\u6807\u8BC6\u65E0\u6548\u3002");
+              if (usageError) throw fault2(usageError.code, usageError.message);
+              if (!controller.knowsGroup(msg.botId, msg.groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\u3002");
+              data = knownGroupMembersPayload(msg.botId, msg.groupId);
             } else throw fault2("INVALID_UI_REQUEST", "\u4E0D\u652F\u6301\u7684\u64CD\u4F5C\u3002");
           }
         }

@@ -112,6 +112,34 @@ function createSdkLogger(bridge, isCurrent) {
 const GROUP_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
 const REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const QQ_AT_TAG_RE = /<\/?qqbot-at-[a-z0-9_-]*\b/i;
+const cleanMentionName = value => typeof value === 'string'
+  ? value.replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 30)
+  : '';
+const cleanMentionId = value => {
+  if (typeof value !== 'string' && !(Number.isSafeInteger(value) && value > 0)) return '';
+  const id = String(value).trim();
+  return GROUP_ID_RE.test(id) ? id : '';
+};
+// Keep only the fields controller needs for structured @ resolution. Never pass raw SDK data through.
+export function projectMentions(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value.slice(0, 20)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const memberOpenid = cleanMentionId(item.member_openid ?? item.memberOpenid);
+    const id = cleanMentionId(item.id);
+    const name = cleanMentionName(item.nickname) || cleanMentionName(item.username) || cleanMentionName(item.name);
+    if (!memberOpenid && !id && !name) continue;
+    out.push({
+      ...(memberOpenid ? { memberOpenid } : {}),
+      ...(id ? { id } : {}),
+      ...(name ? { name } : {}),
+      isBot: item.bot === true || item.isBot === true,
+      isYou: item.is_you === true || item.isYou === true,
+    });
+  }
+  return out;
+}
 const normalizeMedia = (value, code) => {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > 4) throw fault(code, '附件数量无效，未发送。');
@@ -178,7 +206,7 @@ export class QQClientBridge {
           ? msg.raw.author.member_nickname
           : (typeof msg.raw?.author?.username === 'string' ? msg.raw.author.username : ''));
       const senderName = rawName.replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
-      this.notify("qq/message", { appId: params.appId, sandbox: this.sandbox, epoch: this.epoch, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...(chatType === "group" ? { groupId: msg.groupOpenid } : {}), senderId: msg.senderId, ...(senderName ? { senderName } : {}), messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === 'string' && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : undefined, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
+      this.notify("qq/message", { appId: params.appId, sandbox: this.sandbox, epoch: this.epoch, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...(chatType === "group" ? { groupId: msg.groupOpenid } : {}), senderId: msg.senderId, ...(senderName ? { senderName } : {}), ...(chatType === "group" ? { mentions: projectMentions(msg.mentions) } : {}), messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === 'string' && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : undefined, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
     });
     this.emitGateway();
     this.status("connecting");
@@ -379,7 +407,8 @@ export class QQClientBridge {
     if(![groupId,messageId,senderId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)
       ||(msgIdx!==undefined&&(typeof msgIdx!=='string'||!msgIdx.trim()||msgIdx.length>256))
       ||(!msgIdx&&!/^[a-zA-Z0-9_-]+$/.test(senderId)))throw fault('INVALID_REPLY','回执目标无效。');
-    const content='收到啦，正在处理 👀';
+    if(params.text!==undefined&&(typeof params.text!=='string'||params.text.trim().length>1800))throw fault('INVALID_REPLY','回执文案无效。');
+    const content=typeof params.text==='string'&&params.text.trim()?params.text.trim():'收到啦，正在处理 👀';
     const result=await this.client.send({
       target:{scope:'group',targetId:groupId,msgId:messageId},
       ...(msgIdx?{msgType:0,content,messageReference:{message_id:msgIdx}}
@@ -453,18 +482,21 @@ export class QQClientBridge {
   async sendFinal(params,stage) {
     const c2c=params.chatType==='c2c'||params.scope==='c2c';
     const targetId=c2c?params.senderId:params.groupId;
+    const requireTargetMention=params.requireTargetMention===true;
     if(!this.client||this.appId!==params.appId||this.connectionState!=='connected'||params.epoch!==this.epoch||!!params.sandbox!==!!this.sandbox)throw fault('QQ_NOT_CONNECTED','原机器人连接已失效，未发送。');
     if(![targetId,params.messageId,params.requestId].every(x=>typeof x==='string'&&x.length>0&&x.length<=160)||params.text!==undefined&&typeof params.text!=='string'||(params.text??'').length>1800||params.msgIdx!==undefined&&(typeof params.msgIdx!=='string'||!params.msgIdx||params.msgIdx.length>256))throw fault('INVALID_REPLY','原请求或最终答案无效。');
+    if(requireTargetMention&&(typeof params.senderId!=='string'||params.senderId.length>160||!/^[a-zA-Z0-9_-]+$/.test(params.senderId)))throw fault('INVALID_REPLY','/btw 回复目标成员时缺少有效的目标成员标识，未发送。');
     const text=params.text??'';
     const media=normalizeMedia(params.media,'INVALID_REPLY');
     const items=[...(text.trim()?[{kind:'text',text}]:[]),...media];
     if(!items.length)throw fault('INVALID_REPLY','原请求或最终答案无效。');
     const fromIndex=params.fromIndex===undefined?0:params.fromIndex;
     if(!Number.isSafeInteger(fromIndex)||fromIndex<0||fromIndex>=items.length)throw fault('INVALID_REPLY','原请求或最终答案无效。');
+    if(requireTargetMention&&fromIndex===0&&items[0]?.kind!=='text')throw fault('INVALID_REPLY','/btw 回复目标成员时必须包含文字以 @ 目标成员。');
     this.finalRecords??=new Map();
     // The signature covers the whole logical message set, not just the items
     // still pending after a passive rejection, so both stages stay one record.
-    const signature=JSON.stringify([params.appId,!!params.sandbox,c2c?'c2c':'group',targetId,params.messageId,text,params.msgIdx,params.senderId,media.map(item=>[item.kind,item.sha256,item.fileName])]);
+    const signature=JSON.stringify([params.appId,!!params.sandbox,c2c?'c2c':'group',targetId,params.messageId,text,params.msgIdx,params.senderId,requireTargetMention,media.map(item=>[item.kind,item.sha256,item.fileName])]);
     const recordKey=JSON.stringify([params.requestId,params.replySeq||1]);
     let record=this.finalRecords.get(recordKey);
     if(record&&record.signature!==signature)throw fault('FINAL_CONFLICT','同一请求已有不同最终答案。');
@@ -483,6 +515,7 @@ export class QQClientBridge {
     const bot=this.client,generation=this.generation,startSeq=params.replySeq||1,sentItems=[];
     const target={scope:c2c?'c2c':'group',targetId,...(stage==='reply'?{msgId:params.messageId}:{})};
     const settleUncertain=()=>{record[stage]={sent:false,outcome:'uncertain',code:'QQ_SEND_UNCERTAIN',sentItems};return record[stage];};
+    let markdownPath=false,usedPlainFallback=false;
     try {
       for(let index=fromIndex;index<items.length;index++){
         const item=items[index],seq=startSeq+index;
@@ -490,14 +523,18 @@ export class QQClientBridge {
         if(item.kind==='text'){
           const targetPath=c2c?'/v2/users/'+targetId+'/messages':'/v2/groups/'+params.groupId+'/messages';
           const preferMarkdown=!c2c&&!!params.senderId;
+          if(preferMarkdown)markdownPath=true;
           const buildTextPayload=useMarkdown=>({target,...(useMarkdown?{msgType:2,markdown:{content:'<qqbot-at-user id="'+params.senderId+'" /> '+item.text}}:{msgType:0,content:item.text}),...(params.msgIdx&&(c2c?stage==='reply':stage==='reply'||!params.senderId)?{messageReference:{message_id:params.msgIdx}}:{}),extra:{msg_seq:seq}});
           try {
             result=await bot.send(buildTextPayload(preferMarkdown));
           } catch(textError) {
             if(preferMarkdown&&this.client===bot&&generation===this.generation&&isUrlRejected(textError,targetPath)){
+              // /btw replies must always @ the target member; never downgrade to plain text for them.
+              if(requireTargetMention)throw textError;
               // Markdown channel rejected URL (40054010); retry once as plain text (msg_type=0)
               // on the same msg_seq because the 4xx markdown attempt was not delivered.
               result=await bot.send(buildTextPayload(false));
+              usedPlainFallback=true;
             } else {
               throw textError;
             }
@@ -511,7 +548,7 @@ export class QQClientBridge {
         sentItems.push({kind:item.kind,messageId:result.id,...(typeof refIdx==='string'&&refIdx.trim()&&refIdx.length<=256?{refIdx}:{}),...(typeof result.timestamp==='string'?{timestamp:result.timestamp}:{})});
       }
       const lastRef=sentItems.map(item=>item.refIdx).filter(Boolean).at(-1);
-      record[stage]={sent:true,messageId:sentItems[0].messageId,...(sentItems.length>1?{messageIds:sentItems.map(item=>item.messageId)}:{}),sentItems,...(lastRef?{refIdx:lastRef}:{})};return record[stage];
+      record[stage]={sent:true,messageId:sentItems[0].messageId,...(sentItems.length>1?{messageIds:sentItems.map(item=>item.messageId)}:{}),sentItems,...(markdownPath?{mentionsApplied:!usedPlainFallback}:{}),...(lastRef?{refIdx:lastRef}:{})};return record[stage];
     } catch(error) {
       if(this.client!==bot||generation!==this.generation)return settleUncertain();
       const outcome=rejectedMessage(error,c2c?'/v2/users/'+targetId+'/messages':'/v2/groups/'+params.groupId+'/messages');
