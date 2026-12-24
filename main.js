@@ -423,7 +423,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.18.0";
+  var PLUGIN_VERSION = "1.18.1";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var BTW_COMMAND_RE = /^\/btw(?:\s|$)/i;
   var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
