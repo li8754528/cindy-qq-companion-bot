@@ -115,11 +115,13 @@ async function sendQuestion(params, assertCurrent) {
 }
 async function dispatchQuestion(params, assertCurrent, submit) {
   assertCurrent();await defaultSupport();assertCurrent();
+  if(params.requireExistingTask&&!params.taskId)throw fault('BTW_NO_ACTIVE_SESSION','目标成员当前没有活跃会话，未创建新会话。');
   let task;
   if(params.taskId)try {
     task=await getHostTask(params.taskId);assertCurrent();
     if(task.status!=='active'||(params.quiet && task.hidden!==true))task=null;
   } catch(error) {if(error?.code==='TASK_NOT_FOUND')task=null;else throw error;}
+  if(params.requireExistingTask&&!task)throw fault('BTW_NO_ACTIVE_SESSION','目标成员的会话已失效，未创建新会话。');
   if(task) {
     if(!routeMatchesTask(task, params.route)) {
       const caps=await cindy.tasks.capabilities();
@@ -350,6 +352,12 @@ const controller = new BridgeFleet({forBot:id=>({
   send:sendQuestion,defaultSupport,imageSupport,warnQuiet,notifyBeforeSendFailure,logError:logDeliveryError,
   observeMember:(groupId,senderId,name,seenAt,identity)=>usageLedger.observeMember(id,groupId,senderId,name,seenAt,true,identity),
   observeName:(groupId,senderId,name)=>usageLedger.observeName(id,groupId,senderId,name,botIdentityFor(id)),
+  btwMembers:async({groupId,appId,sandbox})=>{
+    const bridge=controller.controllers.get(id);
+    const identity=typeof appId==='string'&&/^\d{4,30}$/.test(appId)?{appId,sandbox:sandbox===true}:null;
+    const extraMembers=collectExtraGroupMembers(bridge,identity,groupId);
+    return usageLedger.listKnownGroupMembers(id,groupId,{...(identity?{appId:identity.appId,sandbox:identity.sandbox}:{}),extraMembers});
+  },
   onGroupObserved:()=>{void syncLanConfig();},
   lanEnabled:()=>controller.config.lanDownload?.enabled!==false&&(lanStatus?lanStatus.running===true:true),
   bindUsageSession:(taskId,info)=>usageLedger.bindSession(taskId,{botId:id,groupId:info.groupId,senderId:info.senderId},true),
@@ -441,15 +449,27 @@ async function callerScope(id){
   catch(error){if(error.code==='TASK_NOT_FOUND')return {kind:'owner'};throw error;}
 }
 let configWrite=Promise.resolve();
+function normalizeBtwAdminOpenidsInput(value){
+  if(!Array.isArray(value)||value.length>40)throw fault('INVALID_GROUP_SETTINGS','btw_admin_openids 须为最多 40 个群成员 member_openid 的数组。');
+  const seen=new Set(),out=[];
+  for(const item of value){
+    if(typeof item!=='string')throw fault('INVALID_GROUP_SETTINGS','btw_admin_openids 包含无效的 member_openid。');
+    const id=item.trim();
+    if(!/^[A-Za-z0-9_-]{1,160}$/.test(id))throw fault('INVALID_GROUP_SETTINGS','btw_admin_openids 包含无效的 member_openid。');
+    if(!seen.has(id)){seen.add(id);out.push(id);}
+  }
+  return out;
+}
 async function updateGroupSettings(args,sessionId){
   const scope=await callerScope(sessionId);
   if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务不能修改机器人配置。');
   const botId=args.bot_id,groupId=args.group_openid;
   if(!BOT_IDS.includes(botId)||typeof groupId!=='string'||!CHAT_ID_RE.test(groupId))throw fault('INVALID_GROUP_SETTINGS','请指定有效的机器人和群标识。');
-  const hasLabel=args.label!==undefined,hasImages=args.allow_send_images!==undefined,hasFiles=args.allow_send_files!==undefined,hasLan=args.allow_lan_download!==undefined;
-  if(!hasLabel&&!hasImages&&!hasFiles&&!hasLan)throw fault('INVALID_GROUP_SETTINGS','请至少提供备注、图片开关、文件开关或内网下载开关之一。');
+  const hasLabel=args.label!==undefined,hasImages=args.allow_send_images!==undefined,hasFiles=args.allow_send_files!==undefined,hasLan=args.allow_lan_download!==undefined,hasBtw=args.btw_admin_openids!==undefined;
+  if(!hasLabel&&!hasImages&&!hasFiles&&!hasLan&&!hasBtw)throw fault('INVALID_GROUP_SETTINGS','请至少提供备注、图片开关、文件开关、内网下载开关或 /btw 管理员列表之一。');
   if(hasLabel&&(typeof args.label!=='string'||args.label.length>60))throw fault('INVALID_GROUP_SETTINGS','群备注最多 60 字。');
   if(hasImages&&typeof args.allow_send_images!=='boolean'||hasFiles&&typeof args.allow_send_files!=='boolean'||hasLan&&typeof args.allow_lan_download!=='boolean')throw fault('INVALID_GROUP_SETTINGS','群开关必须是布尔值。');
+  const btwAdminOpenids=hasBtw?normalizeBtwAdminOpenidsInput(args.btw_admin_openids):undefined;
   if(scope.kind==='private-admin'&&botId!==scope.botId)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
   if(scope.kind!=='private-admin'&&!controller.knowsGroup(botId,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人，未修改配置。');
   const run=configWrite.then(async()=>{
@@ -461,8 +481,8 @@ async function updateGroupSettings(args,sessionId){
     }
     if(scope.kind==='private-admin'&&!bot.groups.some(g=>g.groupOpenid===groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
     let group=bot.groups.find(g=>g.groupOpenid===groupId);
-    if(!group){group={groupOpenid:groupId,label:'',projectId:'',route:null,allowSendImages:false,allowSendFiles:false,allowLanDownload:true,quiet:false,quietPermission:'follow'};bot.groups=[...bot.groups,group];}
-    const next={...group,...(hasLabel?{label:args.label.trim()}:{}),...(hasImages?{allowSendImages:args.allow_send_images}:{}),...(hasFiles?{allowSendFiles:args.allow_send_files}:{}),...(hasLan?{allowLanDownload:args.allow_lan_download}:{})};
+    if(!group){group={groupOpenid:groupId,label:'',projectId:'',route:null,allowSendImages:false,allowSendFiles:false,allowLanDownload:true,quiet:false,quietPermission:'follow',btwAdminOpenids:[]};bot.groups=[...bot.groups,group];}
+    const next={...group,...(hasLabel?{label:args.label.trim()}:{}),...(hasImages?{allowSendImages:args.allow_send_images}:{}),...(hasFiles?{allowSendFiles:args.allow_send_files}:{}),...(hasLan?{allowLanDownload:args.allow_lan_download}:{}),...(hasBtw?{btwAdminOpenids}:{})};
     bot.groups=bot.groups.map(g=>g.groupOpenid===groupId?next:g);
     const saved=fleetConfig(cfg);
     const put=await fetch('/kv',{method:'PUT',body:JSON.stringify(saved)});
@@ -470,7 +490,7 @@ async function updateGroupSettings(args,sessionId){
     await put.json().catch(()=>{});
     await controller.configure(saved);
     await syncLanConfig();
-    return {ok:true,bot_id:botId,group_openid:groupId,label:next.label,allow_send_images:next.allowSendImages===true,allow_send_files:next.allowSendFiles===true,allow_lan_download:next.allowLanDownload!==false};
+    return {ok:true,bot_id:botId,group_openid:groupId,label:next.label,allow_send_images:next.allowSendImages===true,allow_send_files:next.allowSendFiles===true,allow_lan_download:next.allowLanDownload!==false,btw_admin_openids:Array.isArray(next.btwAdminOpenids)?[...next.btwAdminOpenids]:[]};
   });
   configWrite=run.catch(()=>{});
   return run;
@@ -513,6 +533,28 @@ function isMemberSourceJob(item){
   if(item.delivery==='passive'&&(item.state==='cancelled'||item.state==='replying'))return false;
   return typeof item.groupId==='string'&&!!item.groupId&&typeof item.senderId==='string'&&!!item.senderId&&typeof item.appId==='string'&&/^\d{4,30}$/.test(item.appId);
 }
+function collectExtraGroupMembers(bridge,identity,groupId){
+  const extraMembers=[];
+  if(!identity)return extraMembers;
+  for(const item of bridge?.jobs||[]){
+    if(isMemberSourceJob(item)&&item.groupId===groupId&&item.appId===identity.appId&&!!item.sandbox===identity.sandbox){
+      extraMembers.push({senderId:item.senderId,lastSeenAt:Number.isSafeInteger(item.createdAt)?item.createdAt:0});
+    }
+  }
+  for(const hist of bridge?.histories||[]){
+    if(hist.chatType==='c2c'||hist.groupId!==groupId||typeof hist.senderId!=='string'||!hist.senderId)continue;
+    const histId=bridge.historyIdentity(hist);
+    if(histId&&histId.appId===identity.appId&&!!histId.sandbox===identity.sandbox){
+      extraMembers.push({senderId:hist.senderId,lastSeenAt:0});
+    }
+  }
+  return extraMembers;
+}
+function knownGroupMembersPayload(botId,groupId){
+  const bridge=controller.controllers.get(botId),identity=botIdentityFor(botId);
+  const extraMembers=collectExtraGroupMembers(bridge,identity,groupId);
+  return {bot_id:botId,group_openid:groupId,group_label:groupLabelsForBot(botId)[groupId]||'',members:usageLedger.listKnownGroupMembers(botId,groupId,{...(identity?{appId:identity.appId,sandbox:identity.sandbox}:{}),extraMembers})};
+}
 async function listGroupMembersTool(args,sessionId){
   const scope=await callerScope(sessionId);
   if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务无权查看群成员列表。');
@@ -535,21 +577,7 @@ async function listGroupMembersTool(args,sessionId){
   }
   const bridge=controller.controllers.get(botId);
   const identity=botIdentityFor(botId);
-  const extraMembers=[];
-  if(identity){
-    for(const item of bridge?.jobs||[]){
-      if(isMemberSourceJob(item)&&item.groupId===groupId&&item.appId===identity.appId&&!!item.sandbox===identity.sandbox){
-        extraMembers.push({senderId:item.senderId,lastSeenAt:Number.isSafeInteger(item.createdAt)?item.createdAt:0});
-      }
-    }
-    for(const hist of bridge?.histories||[]){
-      if(hist.chatType==='c2c'||hist.groupId!==groupId||typeof hist.senderId!=='string'||!hist.senderId)continue;
-      const histId=bridge.historyIdentity(hist);
-      if(histId&&histId.appId===identity.appId&&!!histId.sandbox===identity.sandbox){
-        extraMembers.push({senderId:hist.senderId,lastSeenAt:0});
-      }
-    }
-  }
+  const extraMembers=collectExtraGroupMembers(bridge,identity,groupId);
   return usageLedger.listGroupMembers(botId,groupId,{
     query,
     limit,
@@ -937,6 +965,13 @@ channel.onmessage = async event => {
             const groupId = typeof msg.filterGroupId === 'string' && msg.filterGroupId ? msg.filterGroupId : '';
             const period = ['day', 'month', 'total'].includes(msg.period) ? msg.period : 'total';
             data = { updated, stats: { ...usageLedger.ranking(msg.botId, { groupId, period, limit: 200, groupLabels: groupLabelsForBot(msg.botId), includeNamedZero: true }), groups: knownGroupsForBot(msg.botId) } };
+          }
+          else if (msg.action === "group-members") {
+            if (!BOT_IDS.includes(msg.botId)) throw fault('BOT_CONFIG_INVALID', '机器人编号无效。');
+            if (typeof msg.groupId !== 'string' || !CHAT_ID_RE.test(msg.groupId)) throw fault('INVALID_MEMBER_QUERY', '群标识无效。');
+            if (usageError) throw fault(usageError.code, usageError.message);
+            if (!controller.knowsGroup(msg.botId, msg.groupId)) throw fault('GROUP_NOT_FOUND', '该群不属于此机器人。');
+            data = knownGroupMembersPayload(msg.botId, msg.groupId);
           }
           else throw fault("INVALID_UI_REQUEST", "不支持的操作。");
         }

@@ -7828,6 +7828,31 @@ function createSdkLogger(bridge2, isCurrent) {
 var GROUP_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
 var REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 var QQ_AT_TAG_RE = /<\/?qqbot-at-[a-z0-9_-]*\b/i;
+var cleanMentionName = (value) => typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 30) : "";
+var cleanMentionId = (value) => {
+  if (typeof value !== "string" && !(Number.isSafeInteger(value) && value > 0)) return "";
+  const id = String(value).trim();
+  return GROUP_ID_RE.test(id) ? id : "";
+};
+function projectMentions(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value.slice(0, 20)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const memberOpenid = cleanMentionId(item.member_openid ?? item.memberOpenid);
+    const id = cleanMentionId(item.id);
+    const name = cleanMentionName(item.nickname) || cleanMentionName(item.username) || cleanMentionName(item.name);
+    if (!memberOpenid && !id && !name) continue;
+    out.push({
+      ...memberOpenid ? { memberOpenid } : {},
+      ...id ? { id } : {},
+      ...name ? { name } : {},
+      isBot: item.bot === true || item.isBot === true,
+      isYou: item.is_you === true || item.isYou === true
+    });
+  }
+  return out;
+}
 var normalizeMedia = (value, code) => {
   if (value === void 0) return [];
   if (!Array.isArray(value) || value.length > 4) throw fault2(code, "\u9644\u4EF6\u6570\u91CF\u65E0\u6548\uFF0C\u672A\u53D1\u9001\u3002");
@@ -7983,7 +8008,7 @@ var QQClientBridge = class {
       }
       const rawName = typeof msg.senderName === "string" && msg.senderName.trim() ? msg.senderName : typeof msg.raw?.author?.member_nickname === "string" && msg.raw.author.member_nickname.trim() ? msg.raw.author.member_nickname : typeof msg.raw?.author?.username === "string" ? msg.raw.author.username : "";
       const senderName = rawName.replace(/[\u0000-\u001f\u007f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
-      this.notify("qq/message", { appId: params.appId, sandbox: this.sandbox, epoch: this.epoch, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...chatType === "group" ? { groupId: msg.groupOpenid } : {}, senderId: msg.senderId, ...senderName ? { senderName } : {}, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === "string" && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : void 0, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
+      this.notify("qq/message", { appId: params.appId, sandbox: this.sandbox, epoch: this.epoch, kind: chatType, chatType, rawEventType: msg.rawEventType, senderIsBot: false, ...chatType === "group" ? { groupId: msg.groupOpenid } : {}, senderId: msg.senderId, ...senderName ? { senderName } : {}, ...chatType === "group" ? { mentions: projectMentions(msg.mentions) } : {}, messageId: msg.messageId, timestamp: msg.timestamp, msgIdx: typeof msg.msgIdx === "string" && msg.msgIdx.trim() && msg.msgIdx.length <= 256 ? msg.msgIdx : void 0, text: msg.content, hasAttachments, imageCount: images.length, attachmentCode });
     });
     this.emitGateway();
     this.status("connecting");
@@ -8212,7 +8237,8 @@ var QQClientBridge = class {
     if (!this.client || this.appId !== appId || this.connectionState !== "connected" || epoch !== this.epoch || !!sandbox !== !!this.sandbox)
       throw fault2("QQ_NOT_CONNECTED", "\u539F\u673A\u5668\u4EBA\u8FDE\u63A5\u5DF2\u5931\u6548\uFF0C\u672A\u53D1\u9001\u3002");
     if (![groupId, messageId, senderId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160) || msgIdx !== void 0 && (typeof msgIdx !== "string" || !msgIdx.trim() || msgIdx.length > 256) || !msgIdx && !/^[a-zA-Z0-9_-]+$/.test(senderId)) throw fault2("INVALID_REPLY", "\u56DE\u6267\u76EE\u6807\u65E0\u6548\u3002");
-    const content = "\u6536\u5230\u5566\uFF0C\u6B63\u5728\u5904\u7406 \u{1F440}";
+    if (params.text !== void 0 && (typeof params.text !== "string" || params.text.trim().length > 1800)) throw fault2("INVALID_REPLY", "\u56DE\u6267\u6587\u6848\u65E0\u6548\u3002");
+    const content = typeof params.text === "string" && params.text.trim() ? params.text.trim() : "\u6536\u5230\u5566\uFF0C\u6B63\u5728\u5904\u7406 \u{1F440}";
     const result = await this.client.send({
       target: { scope: "group", targetId: groupId, msgId: messageId },
       ...msgIdx ? { msgType: 0, content, messageReference: { message_id: msgIdx } } : { msgType: 2, markdown: { content: `<qqbot-at-user id="${senderId}" /> ${content}` } },
@@ -8282,16 +8308,19 @@ var QQClientBridge = class {
   async sendFinal(params, stage) {
     const c2c = params.chatType === "c2c" || params.scope === "c2c";
     const targetId = c2c ? params.senderId : params.groupId;
+    const requireTargetMention = params.requireTargetMention === true;
     if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch || !!params.sandbox !== !!this.sandbox) throw fault2("QQ_NOT_CONNECTED", "\u539F\u673A\u5668\u4EBA\u8FDE\u63A5\u5DF2\u5931\u6548\uFF0C\u672A\u53D1\u9001\u3002");
     if (![targetId, params.messageId, params.requestId].every((x) => typeof x === "string" && x.length > 0 && x.length <= 160) || params.text !== void 0 && typeof params.text !== "string" || (params.text ?? "").length > 1800 || params.msgIdx !== void 0 && (typeof params.msgIdx !== "string" || !params.msgIdx || params.msgIdx.length > 256)) throw fault2("INVALID_REPLY", "\u539F\u8BF7\u6C42\u6216\u6700\u7EC8\u7B54\u6848\u65E0\u6548\u3002");
+    if (requireTargetMention && (typeof params.senderId !== "string" || params.senderId.length > 160 || !/^[a-zA-Z0-9_-]+$/.test(params.senderId))) throw fault2("INVALID_REPLY", "/btw \u56DE\u590D\u76EE\u6807\u6210\u5458\u65F6\u7F3A\u5C11\u6709\u6548\u7684\u76EE\u6807\u6210\u5458\u6807\u8BC6\uFF0C\u672A\u53D1\u9001\u3002");
     const text = params.text ?? "";
     const media = normalizeMedia(params.media, "INVALID_REPLY");
     const items = [...text.trim() ? [{ kind: "text", text }] : [], ...media];
     if (!items.length) throw fault2("INVALID_REPLY", "\u539F\u8BF7\u6C42\u6216\u6700\u7EC8\u7B54\u6848\u65E0\u6548\u3002");
     const fromIndex = params.fromIndex === void 0 ? 0 : params.fromIndex;
     if (!Number.isSafeInteger(fromIndex) || fromIndex < 0 || fromIndex >= items.length) throw fault2("INVALID_REPLY", "\u539F\u8BF7\u6C42\u6216\u6700\u7EC8\u7B54\u6848\u65E0\u6548\u3002");
+    if (requireTargetMention && fromIndex === 0 && items[0]?.kind !== "text") throw fault2("INVALID_REPLY", "/btw \u56DE\u590D\u76EE\u6807\u6210\u5458\u65F6\u5FC5\u987B\u5305\u542B\u6587\u5B57\u4EE5 @ \u76EE\u6807\u6210\u5458\u3002");
     this.finalRecords ??= /* @__PURE__ */ new Map();
-    const signature = JSON.stringify([params.appId, !!params.sandbox, c2c ? "c2c" : "group", targetId, params.messageId, text, params.msgIdx, params.senderId, media.map((item) => [item.kind, item.sha256, item.fileName])]);
+    const signature = JSON.stringify([params.appId, !!params.sandbox, c2c ? "c2c" : "group", targetId, params.messageId, text, params.msgIdx, params.senderId, requireTargetMention, media.map((item) => [item.kind, item.sha256, item.fileName])]);
     const recordKey = JSON.stringify([params.requestId, params.replySeq || 1]);
     let record = this.finalRecords.get(recordKey);
     if (record && record.signature !== signature) throw fault2("FINAL_CONFLICT", "\u540C\u4E00\u8BF7\u6C42\u5DF2\u6709\u4E0D\u540C\u6700\u7EC8\u7B54\u6848\u3002");
@@ -8316,6 +8345,7 @@ var QQClientBridge = class {
       record[stage] = { sent: false, outcome: "uncertain", code: "QQ_SEND_UNCERTAIN", sentItems };
       return record[stage];
     };
+    let markdownPath = false, usedPlainFallback = false;
     try {
       for (let index = fromIndex; index < items.length; index++) {
         const item = items[index], seq = startSeq + index;
@@ -8323,12 +8353,15 @@ var QQClientBridge = class {
         if (item.kind === "text") {
           const targetPath = c2c ? "/v2/users/" + targetId + "/messages" : "/v2/groups/" + params.groupId + "/messages";
           const preferMarkdown = !c2c && !!params.senderId;
+          if (preferMarkdown) markdownPath = true;
           const buildTextPayload = (useMarkdown) => ({ target, ...useMarkdown ? { msgType: 2, markdown: { content: '<qqbot-at-user id="' + params.senderId + '" /> ' + item.text } } : { msgType: 0, content: item.text }, ...params.msgIdx && (c2c ? stage === "reply" : stage === "reply" || !params.senderId) ? { messageReference: { message_id: params.msgIdx } } : {}, extra: { msg_seq: seq } });
           try {
             result = await bot.send(buildTextPayload(preferMarkdown));
           } catch (textError) {
             if (preferMarkdown && this.client === bot && generation === this.generation && isUrlRejected(textError, targetPath)) {
+              if (requireTargetMention) throw textError;
               result = await bot.send(buildTextPayload(false));
+              usedPlainFallback = true;
             } else {
               throw textError;
             }
@@ -8341,7 +8374,7 @@ var QQClientBridge = class {
         sentItems.push({ kind: item.kind, messageId: result.id, ...typeof refIdx === "string" && refIdx.trim() && refIdx.length <= 256 ? { refIdx } : {}, ...typeof result.timestamp === "string" ? { timestamp: result.timestamp } : {} });
       }
       const lastRef = sentItems.map((item) => item.refIdx).filter(Boolean).at(-1);
-      record[stage] = { sent: true, messageId: sentItems[0].messageId, ...sentItems.length > 1 ? { messageIds: sentItems.map((item) => item.messageId) } : {}, sentItems, ...lastRef ? { refIdx: lastRef } : {} };
+      record[stage] = { sent: true, messageId: sentItems[0].messageId, ...sentItems.length > 1 ? { messageIds: sentItems.map((item) => item.messageId) } : {}, sentItems, ...markdownPath ? { mentionsApplied: !usedPlainFallback } : {}, ...lastRef ? { refIdx: lastRef } : {} };
       return record[stage];
     } catch (error) {
       if (this.client !== bot || generation !== this.generation) return settleUncertain();

@@ -26,7 +26,7 @@ test('each reply mentions the initiator and exposes only the returned quote inde
 
 test('receipt only quotes the original or mentions the author and rejects stale connections',async()=>{
   const h=await fixture();
-  const params={...h.params,senderId:'member'};
+  const params={...h.params,senderId:'member'};delete params.text;
   await h.bridge.acknowledge(params);
   await h.bridge.acknowledge({...params,messageId:'other',msgIdx:undefined});
   assert.deepEqual(h.calls[0],{target:{scope:'group',targetId:'group',msgId:'ROBOT-inbound'},msgType:0,content:'收到啦，正在处理 👀',messageReference:{message_id:'REFIDX_original'},extra:{msg_seq:1}});

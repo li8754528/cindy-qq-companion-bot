@@ -87,6 +87,11 @@ export function privateChatFrom(raw) {
     adminOpenids,
   };
 }
+export function groupBtwAdmin(group, senderId) {
+  if (!group || typeof senderId !== 'string' || !OPENID_RE.test(senderId)) return false;
+  const admins = Array.isArray(group.btwAdminOpenids) ? group.btwAdminOpenids : [];
+  return admins.length > 0 && admins.includes(senderId);
+}
 export function groupsFrom(raw) {
   const groups = Array.isArray(raw) ? raw : [];
   if (groups.length > 40) invalid('每个机器人最多配置 40 个群。');
@@ -100,8 +105,17 @@ export function groupsFrom(raw) {
     if (g.quiet !== undefined && typeof g.quiet !== 'boolean') invalid('静默运行设置无效。');
     if (g.quietPermission !== undefined && !['follow','ask','auto','bypassPermissions'].includes(g.quietPermission)) invalid('静默任务权限无效。');
     if (g.quietGrant !== undefined && (typeof g.quietGrant !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(g.quietGrant))) invalid('静默任务授权无效。');
+    const rawBtwAdmins = g.btwAdminOpenids === undefined ? [] : g.btwAdminOpenids;
+    if (!Array.isArray(rawBtwAdmins) || rawBtwAdmins.length > 40) invalid('群 /btw 管理员白名单最多 40 个。');
+    const btwSeen = new Set(), btwAdminOpenids = [];
+    for (const item of rawBtwAdmins) {
+      if (typeof item !== 'string') invalid('群 /btw 管理员 member_openid 无效。');
+      const id = item.trim();
+      if (!OPENID_RE.test(id)) invalid('群 /btw 管理员 member_openid 格式无效。');
+      if (!btwSeen.has(id)) { btwSeen.add(id); btwAdminOpenids.push(id); }
+    }
     // Missing outbound switches stay closed; LAN download defaults to enabled per group.
-    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route),allowSendImages:g.allowSendImages===true,allowSendFiles:g.allowSendFiles===true,allowLanDownload:g.allowLanDownload!==false,quiet:g.quiet===true,quietPermission:g.quietPermission||'follow',...(g.quietGrant?{quietGrant:g.quietGrant}:{})};
+    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route),allowSendImages:g.allowSendImages===true,allowSendFiles:g.allowSendFiles===true,allowLanDownload:g.allowLanDownload!==false,quiet:g.quiet===true,quietPermission:g.quietPermission||'follow',...(g.quietGrant?{quietGrant:g.quietGrant}:{}),btwAdminOpenids};
   });
 }
 export function fleetConfig(raw = {}, options = {}) {

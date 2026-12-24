@@ -436,14 +436,10 @@ export class UsageLedger {
     return this.observeMember(botId, groupId, senderId, rawName, this.now(), true, identity);
   }
 
-  listGroupMembers(botId, groupId, options = {}) {
+  collectGroupMembers(botId, groupId, options = {}) {
     if (!ID_RE.test(botId || '') || !ID_RE.test(groupId || '')) {
       throw fault('INVALID_MEMBER_QUERY', '机器人或群标识无效。');
     }
-    const query = typeof options.query === 'string' ? options.query.trim() : '';
-    const queryLower = query.toLowerCase();
-    const limit = Number.isInteger(options.limit) && options.limit > 0 && options.limit <= 200 ? options.limit : 50;
-    const groupLabel = typeof options.groupLabel === 'string' ? options.groupLabel : '';
     const appId = typeof options.appId === 'string' && APP_ID_RE.test(options.appId) ? options.appId : '';
     const sandbox = options.sandbox === true;
     const byId = new Map();
@@ -473,13 +469,6 @@ export class UsageLedger {
       const alias = info.alias || '';
       const observed = info.observed || '';
       const name = alias || observed || '';
-      if (queryLower) {
-        const matched = sId.toLowerCase().includes(queryLower)
-          || name.toLowerCase().includes(queryLower)
-          || alias.toLowerCase().includes(queryLower)
-          || observed.toLowerCase().includes(queryLower);
-        if (!matched) continue;
-      }
       rows.push({
         member_openid: sId,
         name,
@@ -495,6 +484,31 @@ export class UsageLedger {
       if (namedDiff !== 0) return namedDiff;
       return a.member_openid.localeCompare(b.member_openid);
     });
+    return rows;
+  }
+
+  listKnownGroupMembers(botId, groupId, options = {}) {
+    const rows = this.collectGroupMembers(botId, groupId, options);
+    const limit = Number.isInteger(options.limit) && options.limit > 0 && options.limit <= 5000 ? options.limit : 5000;
+    return rows.slice(0, limit);
+  }
+
+  listGroupMembers(botId, groupId, options = {}) {
+    const query = typeof options.query === 'string' ? options.query.trim() : '';
+    const queryLower = query.toLowerCase();
+    const limit = Number.isInteger(options.limit) && options.limit > 0 && options.limit <= 200 ? options.limit : 50;
+    const groupLabel = typeof options.groupLabel === 'string' ? options.groupLabel : '';
+    const rows = [];
+    for (const row of this.collectGroupMembers(botId, groupId, options)) {
+      if (queryLower) {
+        const matched = row.member_openid.toLowerCase().includes(queryLower)
+          || row.name.toLowerCase().includes(queryLower)
+          || row.alias.toLowerCase().includes(queryLower)
+          || row.observed_name.toLowerCase().includes(queryLower);
+        if (!matched) continue;
+      }
+      rows.push(row);
+    }
     return {
       bot_id: botId,
       group_openid: groupId,

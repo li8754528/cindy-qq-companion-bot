@@ -30,7 +30,7 @@
 <label class="check"><input id="sandbox" type="checkbox">使用 QQ 沙箱环境</label>
 <div class="actions"><button id="connect" class="primary">保存并连接</button><button id="save-config">保存配置</button><button id="pause">暂停此机器人</button></div></section>
 <section><div class="section-heading"><h2>群项目与模型</h2><button id="refresh-projects">刷新项目</button></div>
-<p class="muted">在群里输入 @，从候选列表点选机器人并发送消息，群标识就会出现在这里。只手打名字可能无法触发。每个群都需选择项目及模型与推理强度；旧伙伴不会自动成为项目。静默运行默认关闭，开启后群消息在后台任务中处理，QQ 回复照常发送。</p><div id="groups"></div></section>
+<p class="muted">在群里输入 @，从候选列表点选机器人并发送消息，群标识就会出现在这里。只手打名字可能无法触发。每个群都需选择项目及模型与推理强度；旧伙伴不会自动成为项目。静默运行默认关闭，开启后群消息在后台任务中处理，QQ 回复照常发送。每个群可展开「/btw 管理员」配置群成员白名单（member_openid，默认空名单不授权任何人），授权管理员发送 <code>@机器人 /btw @成员</code> 或 <code>@机器人 /btw 群昵称 内容</code> 可切入目标成员的活跃会话，回复仍 @ 目标成员。</p><div id="groups"></div></section>
 <section><div class="section-heading"><h2>私聊 Admin</h2></div>
 <p class="muted">开启后，私聊消息默认全部按 Admin 处理；填写 user_openid 白名单后只放行名单内用户。私聊单独使用下面的项目与模型，群配置不受影响。</p>
 <label class="check"><input id="private-enabled" type="checkbox">开启私聊 Admin</label>
@@ -47,7 +47,7 @@
 <div class="usage-controls"><label>群筛选 <select id="usage-group"><option value="">全部群</option></select></label><label>排序维度 <select id="usage-period"><option value="total">按累计排序</option><option value="month">按本月排序</option><option value="day">按今日排序</option></select></label></div>
 <p id="usage-summary" class="muted"></p><div id="usage-list"></div></section>
 <section><div class="section-heading"><h2>运行与等待</h2><button id="refresh">刷新状态</button></div><p id="connection" class="status-pill"></p><p id="history-state" class="muted"></p>
-<p class="muted">群内发送 <code>@机器人 /new 你的问题</code> 可立即用新会话处理。只发 <code>@机器人 /new</code> 会结束自己的续聊，下次 @ 提问时再新建。超过空闲时长（默认 120 分钟）也会自动新建。群内发送 <code>@机器人 /usage</code> 可查看本人 Token 用量，发送 <code>@机器人 /files</code> 可查看本群可下载的内网文件与提取码（均由插件直接回复，不消耗 AI 流量）。最终答案先回复原消息，明确失败后主动补发一次；结果不确定不会补发。</p>
+<p class="muted">群内发送 <code>@机器人 /new 你的问题</code> 可立即用新会话处理。只发 <code>@机器人 /new</code> 会结束自己的续聊，下次 @ 提问时再新建。超过空闲时长（默认 120 分钟）也会自动新建。群内发送 <code>@机器人 /usage</code> 可查看本人 Token 用量，发送 <code>@机器人 /files</code> 可查看本群可下载的内网文件与提取码（均由插件直接回复，不消耗 AI 流量）。授权管理员可发送 <code>@机器人 /btw @成员 内容</code> 或 <code>@机器人 /btw 群昵称 内容</code> 切入目标成员的活跃会话，回复仍 @ 目标成员；未授权、目标无活跃会话或目标重名时直接拒绝，不创建新会话。最终答案先回复原消息，明确失败后主动补发一次；结果不确定不会补发。</p>
 <div id="jobs"></div>
 <details><summary>管理会话与凭证</summary><div class="actions"><button id="clear-history">结束连续会话</button><button id="clear-secret">清除凭证并暂停</button></div><p class="muted">结束会话只影响下一次 @，Cindy 原任务和历史保留。发送记录不被清空。</p></details></section>
 </div>
