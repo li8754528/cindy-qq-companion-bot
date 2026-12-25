@@ -153,16 +153,33 @@ test("LanFileServer enforces strict per-group isolation, safe Excel/HTML headers
     assert.equal(apiAData.files.length, 2);
     assert.ok(apiAData.files.every(f => f.fileName !== "二服机密.xlsx" && f.fileName !== "bot2-a.csv"));
 
-    // 3. Direct download for Group A Excel has attachment header and exact bytes
-    const dlExcel = await fetch(pubA.files[0].download_url);
+    // 3. Direct link for Group A Excel renders HTML preview by default, and ?download=1 streams exact raw bytes
+    const viewExcel = await fetch(pubA.files[0].download_url);
+    assert.equal(viewExcel.status, 200);
+    assert.equal(viewExcel.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.equal(viewExcel.headers.get("x-content-type-options"), "nosniff");
+    const viewExcelHtml = await viewExcel.text();
+    assert.ok(viewExcelHtml.includes("12月玩家报表.xlsx"));
+    assert.ok(viewExcelHtml.includes("?download=1"));
+
+    const dlExcel = await fetch(pubA.files[0].download_url + "?download=1");
     assert.equal(dlExcel.status, 200);
     assert.equal(dlExcel.headers.get("content-type"), safeDownloadMime("a.xlsx"));
     assert.equal(dlExcel.headers.get("x-content-type-options"), "nosniff");
     assert.match(dlExcel.headers.get("content-disposition") || "", /^attachment;.*filename\*=UTF-8''/);
     assert.deepEqual(Buffer.from(await dlExcel.arrayBuffer()), excelBytes);
 
-    // 4. Uploaded .html file MUST be served as application/octet-stream attachment (no stored XSS)
-    const dlHtml = await fetch(pubA.files[1].download_url);
+    // 4. Uploaded .html opens inline in opaque-origin sandbox CSP (no allow-same-origin), and ?download=1 forces safe attachment
+    const viewHtml = await fetch(pubA.files[1].download_url);
+    assert.equal(viewHtml.status, 200);
+    assert.equal(viewHtml.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.match(viewHtml.headers.get("content-disposition") || "", /^inline;/);
+    const htmlCsp = viewHtml.headers.get("content-security-policy") || "";
+    assert.ok(htmlCsp.includes("sandbox") && htmlCsp.includes("allow-scripts"));
+    assert.ok(!htmlCsp.includes("allow-same-origin"), "sandboxed HTML must never grant allow-same-origin");
+    assert.deepEqual(Buffer.from(await viewHtml.arrayBuffer()), htmlBytes);
+
+    const dlHtml = await fetch(pubA.files[1].download_url + "?download=1");
     assert.equal(dlHtml.status, 200);
     assert.equal(dlHtml.headers.get("content-type"), "application/octet-stream");
     assert.match(dlHtml.headers.get("content-disposition") || "", /^attachment;/);
@@ -177,9 +194,9 @@ test("LanFileServer enforces strict per-group isolation, safe Excel/HTML headers
     const traversal = await fetch(`${base}/g/${tokenA}/f/..%2F..%2Findex.json`);
     assert.equal(traversal.status, 404);
 
-    // 6. Pickup code download works case-insensitively and without hyphen
+    // 6. Pickup code works case-insensitively and without hyphen (preview default, ?download=1 raw bytes)
     const rawCode = pubA.files[0].pickup_code.replace("-", "").toLowerCase();
-    const dlByCode = await fetch(`${base}/c/${rawCode}`);
+    const dlByCode = await fetch(`${base}/c/${rawCode}?download=1`);
     assert.equal(dlByCode.status, 200);
     assert.deepEqual(Buffer.from(await dlByCode.arrayBuffer()), excelBytes);
 
@@ -242,7 +259,7 @@ test("LanFileServer enforces strict per-group isolation, safe Excel/HTML headers
       const listA = server2.listGroupFiles({ botId: "bot1", groupOpenid: "group_A" });
       assert.equal(listA.total_count, 2);
       const excelRec = listA.files.find(f => f.file_name === "12月玩家报表.xlsx");
-      assert.equal(excelRec.download_count, 3);
+      assert.equal(excelRec.download_count, 4);
       assert.equal((await fetch(excelRec.download_url)).status, 200);
 
       // 9. Expiration cleans up expired files & sweep deletes orphan .bin files
@@ -315,8 +332,11 @@ test("QQBotFleet lan/publish reads handoff copies from Cindy storage, writes iso
     assert.equal(store.files.has(handoffRef), false);
     assert.ok(store.deleted.includes(handoffRef));
 
-    // Verify downloaded bytes match exact source Excel
-    const res = await fetch(published.files[0].download_url);
+    // Verify downloaded bytes match exact source Excel via ?download=1 (and default URL renders preview)
+    const previewRes = await fetch(published.files[0].download_url);
+    assert.equal(previewRes.status, 200);
+    assert.equal(previewRes.headers.get("content-type"), "text/html; charset=utf-8");
+    const res = await fetch(published.files[0].download_url + "?download=1");
     assert.equal(res.status, 200);
     assert.deepEqual(Buffer.from(await res.arrayBuffer()), xlsx);
 
@@ -597,8 +617,8 @@ test("Regression Major-1: concurrent sweep during multi-file publishFromCatalog 
     releaseSecond();
     const published = await publishPromise;
     assert.equal(published.files.length, 2);
-    const dl1 = await fetch(published.files[0].download_url);
-    const dl2 = await fetch(published.files[1].download_url);
+    const dl1 = await fetch(published.files[0].download_url + "?download=1");
+    const dl2 = await fetch(published.files[1].download_url + "?download=1");
     assert.equal(dl1.status, 200);
     assert.equal(dl2.status, 200);
     assert.deepEqual(Buffer.from(await dl1.arrayBuffer()), b1);

@@ -768,7 +768,7 @@ function lanPanel(g, scopeKey, expanded) {
         document.createTextNode(
           ' · ' +
             (f.expires_at === null ? '永久有效' : '到期 ' + formatShortTime(f.expires_at)) +
-            ' · 已下载 ' +
+            ' · 访问/下载 ' +
             (f.download_count || 0) +
             ' 次 · 发布 ' +
             formatShortTime(f.created_at) +

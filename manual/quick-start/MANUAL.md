@@ -42,7 +42,7 @@
 
 插件内置本机内网 HTTP 文件下载服务（全局与每群默认均开启，默认端口 `18765`，默认保留 `7` 天；支持 `retention_days: 0` 设为永久有效）：
 
-- **回复玩家自行下载 Excel / 网页 / 文档**：生成 `.xlsx` / `.html` / `.csv` 等文件后，群问答任务调用 `publish_lan_file({ request_id, note?, retention_days? })` 并将文件放在 `ghost_call` 顶层 `attachments` 交接（最多 4 项、单个最大 64 MiB）；`retention_days: 0` 表示**永久有效**（独立容量配额、不自动过期、不被配额自动淘汰，只要本地磁盘文件未删除且未被管理员删除或重置群链接即持续有效；达永久容量上限时整批拒发 `LAN_QUOTA_EXCEEDED` 且不删旧文件），`1–30` 表示指定天数后自动过期清理。随后再用 `reply_to_qq` 直接回复文件名与完整单文件直链 `files[].download_url`（打开即直接下载，无需再手动输入提取码；直链含本群 token，勿跨群转发）。若群 Markdown 通道触发 QQ 外链拦截 `40054010`，插件会自动尝试纯文本通道（不带 @）降级一次；若仍返回 `QQ_API_40054010`，则以失败终态停止（不主动重投，也不得用同 `request_id` 重试），玩家可发 `/files` 自动回退提取码清单。
+- **回复玩家在线预览与下载 HTML / Excel / 文档**：生成 `.html` / `.xlsx` / `.csv` / `.md` 等文件后，群问答任务调用 `publish_lan_file({ request_id, note?, retention_days? })` 并将文件放在 `ghost_call` 顶层 `attachments` 交接（最多 4 项、单个最大 64 MiB）；`retention_days: 0` 表示**永久有效**（独立容量配额、不自动过期、不被配额自动淘汰，只要本地磁盘文件未删除且未被管理员删除或重置群链接即持续有效；达永久容量上限时整批拒发 `LAN_QUOTA_EXCEEDED` 且不删旧文件），`1–30` 表示指定天数后自动过期清理。随后再用 `reply_to_qq` 直接回复文件名与完整单文件直链 `files[].download_url`（打开即可在浏览器直接预览展示：`.html/.htm` 通过隔离沙箱直接渲染、`.xlsx/.xlsm/.csv/.tsv` 渲染带一键下载按钮的多工作表与筛选预览页、`.md` 渲染带一键下载按钮的文档阅读页、PDF/图片/SVG/纯文本内联打开；任意直链附 `?download=1` 或在本群文件列表页均可强制下载原文件；直链含本群 token，勿跨群转发）。若群 Markdown 通道触发 QQ 外链拦截 `40054010`，插件会自动尝试纯文本通道（不带 @）降级一次；若仍返回 `QQ_API_40054010`，则以失败终态停止（不主动重投，也不得用同 `request_id` 重试），玩家可发 `/files` 自动回退提取码清单。
 - **按群严格隔离**：每个群按 `(botId, groupOpenid)` 独立分目录存储并分配高熵专属下载页链接 `/g/<groupToken>/`；首页 `/` 只提供 8 位提取码下载单文件，不列举任何群或文件；关闭某群开关或重置该群链接后，旧链接与提取码立即失效。
 - **工具与管理**：群问答任务仅能发布和 `list_lan_files` 原问题所在群，不能跨群或删除；主人与本机器人私聊 Admin 可用 `publish_lan_file`、`list_lan_files`、`delete_lan_file`、`update_group_settings(allow_lan_download)` 或在插件设置页管理端口、对外地址、保留天数、群专属链接与文件。
 

@@ -1,7 +1,9 @@
-// Node-only LAN file download server with strict per-group isolation.
+// Node-only LAN file preview & download server with strict per-group isolation.
 // Files are partitioned on disk by (botId, groupOpenid) scope hash, gated by
-// high-entropy per-group portal tokens and single-file pickup codes, and
-// streamed with attachment-only Content-Disposition to prevent XSS.
+// high-entropy per-group portal tokens and single-file pickup codes. Previewable
+// types (HTML via opaque-origin sandbox CSP, Excel/CSV/TSV & Markdown rendered
+// to safe HTML, plus inline PDF/images/SVG/text) open directly in the browser,
+// while ?download=1 forces safe attachment downloads.
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,6 +13,18 @@ import { BOT_IDS, DEFAULT_LAN_PORT, DEFAULT_LAN_RETENTION_DAYS } from "./config.
 import { MAX_FILE_BYTES, sanitizeFileName } from "./attachments.mjs";
 import { readCatalogItems } from "./outbound-media.mjs";
 import { fault } from "./controller.mjs";
+import {
+  classifyPreviewMode,
+  isPreviewableFile,
+  inlineMimeFor,
+  detectHtmlCharsetFromSample,
+  parseSpreadsheetFile,
+  renderSpreadsheetPreviewPage,
+  renderMarkdownPreviewPage,
+  MAX_EXCEL_PREVIEW_BYTES,
+  MAX_CSV_PREVIEW_BYTES,
+  MAX_MARKDOWN_PREVIEW_BYTES,
+} from "./lan-preview.mjs";
 
 const GROUP_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
 const FILE_ID_RE = /^[a-f0-9]{24}$/;
@@ -164,19 +178,22 @@ function formatRemaining(expiresAt, now) {
 function fileBadge(fileName) {
   const ext = path.extname(String(fileName || "")).toLowerCase().replace(/^\./, "");
   if (["xlsx", "xls", "xlsm", "csv", "tsv"].includes(ext)) return { tag: ext.toUpperCase(), cls: "badge-excel" };
+  if (["html", "htm"].includes(ext)) return { tag: "HTML", cls: "badge-html" };
+  if (["md", "markdown"].includes(ext)) return { tag: "MD", cls: "badge-md" };
   if (ext === "pdf") return { tag: "PDF", cls: "badge-pdf" };
   if (["zip", "gz", "7z", "rar"].includes(ext)) return { tag: ext.toUpperCase(), cls: "badge-zip" };
-  if (["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) return { tag: ext.toUpperCase(), cls: "badge-img" };
+  if (["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"].includes(ext)) return { tag: ext.toUpperCase(), cls: "badge-img" };
   return { tag: (ext || "FILE").slice(0, 5).toUpperCase(), cls: "badge-other" };
 }
 
-function contentDisposition(fileName) {
+function contentDisposition(fileName, mode = "attachment") {
   const clean = sanitizeFileName(fileName);
   const ext = path.extname(clean).replace(/[^A-Za-z0-9.]/g, "").slice(0, 16);
   const stem = clean.slice(0, clean.length - path.extname(clean).length).replace(/[^A-Za-z0-9._-]/g, "_").replace(/_+/g, "_").slice(0, 60) || "download";
   const fallback = `${stem}${ext}`;
   const encoded = encodeURIComponent(clean).replace(/['()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
-  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+  const disposition = mode === "inline" ? "inline" : "attachment";
+  return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
 function safeNote(value) {
@@ -199,8 +216,8 @@ function safeTokenEqual(a, b) {
 
 const COMMON_CSS = `
 *{box-sizing:border-box}
-:root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--text:#1b1f23;--muted:#5c6570;--border:#e1e5ea;--accent:#1677ff;--accent-hover:#0958d9;--excel-bg:#e6f4ea;--excel-fg:#137333;--pdf-bg:#fce8e6;--pdf-fg:#c5221f;--other-bg:#eef2f6;--other-fg:#3c4043;--code-bg:#f0f4f8;--shadow:0 2px 10px rgba(0,0,0,.04)}
-@media(prefers-color-scheme:dark){:root{--bg:#121417;--card:#1c2026;--text:#e6edf3;--muted:#8b949e;--border:#30363d;--accent:#4493f8;--accent-hover:#6cb6ff;--excel-bg:#163522;--excel-fg:#7ee787;--pdf-bg:#3c191a;--pdf-fg:#ffa198;--other-bg:#262c36;--other-fg:#c9d1d9;--code-bg:#22272e;--shadow:none}}
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#ffffff;--text:#1b1f23;--muted:#5c6570;--border:#e1e5ea;--accent:#1677ff;--accent-hover:#0958d9;--excel-bg:#e6f4ea;--excel-fg:#137333;--html-bg:#fff0e6;--html-fg:#c2410c;--md-bg:#e8f0fe;--md-fg:#1967d2;--pdf-bg:#fce8e6;--pdf-fg:#c5221f;--other-bg:#eef2f6;--other-fg:#3c4043;--code-bg:#f0f4f8;--shadow:0 2px 10px rgba(0,0,0,.04)}
+@media(prefers-color-scheme:dark){:root{--bg:#121417;--card:#1c2026;--text:#e6edf3;--muted:#8b949e;--border:#30363d;--accent:#4493f8;--accent-hover:#6cb6ff;--excel-bg:#163522;--excel-fg:#7ee787;--html-bg:#3b1f12;--html-fg:#ffb085;--md-bg:#182b49;--md-fg:#79c0ff;--pdf-bg:#3c191a;--pdf-fg:#ffa198;--other-bg:#262c36;--other-fg:#c9d1d9;--code-bg:#22272e;--shadow:none}}
 body{margin:0;padding:24px 16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);line-height:1.55}
 main{max-width:860px;margin:0 auto}
 .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px;box-shadow:var(--shadow)}
@@ -217,8 +234,11 @@ button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6p
 .file-main{display:flex;align-items:flex-start;gap:12px;min-width:0;flex:1 1 280px}
 .badge{flex:none;font-size:11px;font-weight:700;padding:4px 8px;border-radius:7px;letter-spacing:.3px;margin-top:2px}
 .badge-excel{background:var(--excel-bg);color:var(--excel-fg)}
+.badge-html{background:var(--html-bg);color:var(--html-fg)}
+.badge-md{background:var(--md-bg);color:var(--md-fg)}
 .badge-pdf{background:var(--pdf-bg);color:var(--pdf-fg)}
 .badge-zip,.badge-img,.badge-other{background:var(--other-bg);color:var(--other-fg)}
+.file-actions{display:flex;align-items:center;gap:8px;flex:none}
 .file-info{min-width:0;flex:1}
 .file-name{font-weight:650;font-size:15px;word-break:break-all}
 .file-meta{font-size:12px;color:var(--muted);margin-top:3px;display:flex;flex-wrap:wrap;gap:6px 12px}
@@ -229,17 +249,17 @@ footer{margin-top:18px;font-size:12px;color:var(--muted);text-align:center}
 .center-card{max-width:460px;margin:48px auto;text-align:center}
 .pickup-form{display:flex;gap:10px;margin-top:18px}
 .pickup-input{text-align:center;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:18px;letter-spacing:2px;text-transform:uppercase}
-@media(max-width:520px){.pickup-form{flex-direction:column}.file-row{flex-direction:column;align-items:stretch}.file-row .btn{width:100%}}
+@media(max-width:520px){.pickup-form{flex-direction:column}.file-row{flex-direction:column;align-items:stretch}.file-actions{width:100%}.file-actions .btn{flex:1}}
 `;
 
 function renderHomePage() {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>QQ 群内网文件下载</title><style>${COMMON_CSS}</style></head>
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>QQ 群内网文件服务</title><style>${COMMON_CSS}</style></head>
 <body><main><section class="card center-card">
-<h1>内网文件下载</h1>
-<p class="muted">请输入机器人回复的 8 位提取码下载单个文件；如需查看本群文件列表，请打开管理员提供的本群专属下载页。</p>
+<h1>内网文件预览与下载</h1>
+<p class="muted">请输入机器人回复的 8 位提取码打开或下载单个文件（HTML、Excel、Markdown、PDF、图片等支持浏览器直接展示）；如需查看本群文件列表，请打开管理员提供的本群专属页面。</p>
 <form id="pickup-form" class="pickup-form" method="GET" action="/c/">
 <input id="pickup-code" class="pickup-input" type="text" placeholder="例如 K7M9-P2X4" maxlength="16" autocomplete="off" spellcheck="false" required aria-label="提取码">
-<button type="submit" class="btn btn-primary">下载文件</button>
+<button type="submit" class="btn btn-primary">打开 / 下载</button>
 </form>
 <p id="pickup-error" class="muted" style="margin-top:12px;color:#d93025" hidden></p>
 <footer>各 QQ 群文件彼此严格隔离，首页不列出任何群或文件信息。</footer>
@@ -269,8 +289,13 @@ function renderGroupPortalPage({ groupTitle, token, files, now }) {
   const rowsHtml = files.length
     ? files.map(f => {
         const badge = fileBadge(f.fileName);
-        const dlUrl = `/g/${encodeURIComponent(token)}/f/${encodeURIComponent(f.id)}/${encodeURIComponent(f.fileName)}`;
+        const viewUrl = `/g/${encodeURIComponent(token)}/f/${encodeURIComponent(f.id)}/${encodeURIComponent(f.fileName)}`;
+        const dlUrl = `${viewUrl}?download=1`;
+        const previewable = isPreviewableFile(f.fileName);
         const searchText = escapeHtml(`${f.fileName} ${f.note || ""} ${formatPickupCode(f.pickupCode)}`.toLowerCase());
+        const actionsHtml = previewable
+          ? `<div class="file-actions"><a class="btn btn-primary" href="${viewUrl}" target="_blank" rel="noopener">查看</a><a class="btn" href="${dlUrl}" download="${escapeHtml(f.fileName)}">下载</a></div>`
+          : `<div class="file-actions"><a class="btn btn-primary" href="${dlUrl}" download="${escapeHtml(f.fileName)}">下载</a></div>`;
         return `<article class="file-row" data-search="${searchText}">
 <div class="file-main">
 <span class="badge ${badge.cls}">${escapeHtml(badge.tag)}</span>
@@ -285,16 +310,16 @@ ${f.note ? `<div class="file-note">${escapeHtml(f.note)}</div>` : ""}
 </div>
 </div>
 </div>
-<a class="btn btn-primary" href="${dlUrl}" download="${escapeHtml(f.fileName)}">下载</a>
+${actionsHtml}
 </article>`;
       }).join("\n")
-    : `<div class="empty">本群暂无可下载的内网文件。<br>当机器人在群内生成 Excel 或文档后，刷新本页即可下载。</div>`;
+    : `<div class="empty">本群暂无可访问的内网文件。<br>当机器人在群内生成 HTML、Excel 或文档后，刷新本页即可在线查看或下载。</div>`;
 
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(groupTitle)} · 内网文件下载</title><style>${COMMON_CSS}</style></head>
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(groupTitle)} · 内网文件列表</title><style>${COMMON_CSS}</style></head>
 <body><main><section class="card">
 <div class="header">
 <div>
-<h1>${escapeHtml(groupTitle)} · 内网文件下载</h1>
+<h1>${escapeHtml(groupTitle)} · 内网文件列表</h1>
 <p class="muted">当前共 ${files.length} 个有效文件 · 仅展示本群文件，与其他群完全隔离</p>
 </div>
 <button type="button" class="btn" onclick="location.reload()">刷新列表</button>
@@ -762,7 +787,7 @@ export class LanFileServer {
     res.end(headOnly ? undefined : body);
   }
 
-  _streamFile(req, res, file, headOnly) {
+  _serveFile(req, res, file, { headOnly = false, forceDownload = false, canonicalPath = "" } = {}) {
     let diskPath;
     try { diskPath = this.fileDiskPath(file.scopeHash, file.id); }
     catch { this._sendHtml(res, 404, renderNotFoundPage("文件不可用", "未找到该文件，可能已过期或已被清理。"), headOnly); return; }
@@ -788,12 +813,117 @@ export class LanFileServer {
       this._sendHtml(res, 404, renderNotFoundPage("文件不可用", "文件已不可读取。"), headOnly);
       return;
     }
+
+    const mode = forceDownload ? "download" : classifyPreviewMode(file.fileName);
+    const downloadHref = `${canonicalPath}?download=1`;
+
+    if (mode === "excel") {
+      const ext = path.extname(file.fileName).toLowerCase();
+      const maxBytes = (ext === ".csv" || ext === ".tsv") ? MAX_CSV_PREVIEW_BYTES : MAX_EXCEL_PREVIEW_BYTES;
+      let parsed = null;
+      let errorReason = "";
+      if (stat.size > maxBytes) {
+        const mb = Math.round(maxBytes / (1024 * 1024));
+        errorReason = `该表格文件超过在线预览上限（${mb} MB），请点击「下载原文件」使用本地软件打开。`;
+      } else {
+        try {
+          const buf = fs.readFileSync(diskPath);
+          const result = parseSpreadsheetFile(file.fileName, buf);
+          parsed = result.parsed || null;
+          errorReason = result.errorReason || "";
+        } catch {
+          errorReason = "读取表格文件失败，请稍后重试或直接下载原文件。";
+        }
+      }
+      const html = renderSpreadsheetPreviewPage({
+        fileName: file.fileName,
+        bytes: stat.size,
+        note: file.note || "",
+        expiresAt: file.expiresAt,
+        now: this.now(),
+        downloadHref,
+        parsed,
+        errorReason,
+      });
+      if (!headOnly) {
+        file.downloadCount = (file.downloadCount || 0) + 1;
+        this.scheduleSave();
+      }
+      this._sendHtml(res, 200, html, headOnly);
+      return;
+    }
+
+    if (mode === "markdown") {
+      let buf = null;
+      if (stat.size <= MAX_MARKDOWN_PREVIEW_BYTES) {
+        try { buf = fs.readFileSync(diskPath); }
+        catch {
+          this._sendHtml(res, 500, renderNotFoundPage("读取失败", "文件暂时无法读取，请稍后重试。"), headOnly);
+          return;
+        }
+      }
+      const html = renderMarkdownPreviewPage({
+        fileName: file.fileName,
+        bytes: stat.size,
+        note: file.note || "",
+        expiresAt: file.expiresAt,
+        now: this.now(),
+        downloadHref,
+        buf,
+      });
+      if (!headOnly) {
+        file.downloadCount = (file.downloadCount || 0) + 1;
+        this.scheduleSave();
+      }
+      this._sendHtml(res, 200, html, headOnly);
+      return;
+    }
+
     this._setSecurityHeaders(res, false);
-    res.writeHead(200, {
-      "Content-Type": safeDownloadMime(file.fileName),
-      "Content-Length": stat.size,
-      "Content-Disposition": contentDisposition(file.fileName),
-    });
+    if (mode === "html") {
+      // Sandboxed opaque origin (no allow-same-origin) lets interactive HTML/JS
+      // reports render natively while preventing any access to the LAN server origin.
+      let charset = "utf-8";
+      try {
+        const sampleLen = Math.min(stat.size, 65536);
+        if (sampleLen > 0) {
+          const fd = fs.openSync(diskPath, "r");
+          try {
+            const sample = Buffer.allocUnsafe(sampleLen);
+            const n = fs.readSync(fd, sample, 0, sampleLen, 0);
+            charset = detectHtmlCharsetFromSample(sample.subarray(0, n), stat.size > n);
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+      } catch { /* fall back to utf-8 */ }
+      res.setHeader("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-downloads");
+      res.writeHead(200, {
+        "Content-Type": `text/html; charset=${charset}`,
+        "Content-Length": stat.size,
+        "Content-Disposition": contentDisposition(file.fileName, "inline"),
+      });
+    } else if (mode === "svg") {
+      // Script-disabled sandbox renders vector SVG inline without executing scripts.
+      res.setHeader("Content-Security-Policy", "sandbox");
+      res.writeHead(200, {
+        "Content-Type": "image/svg+xml",
+        "Content-Length": stat.size,
+        "Content-Disposition": contentDisposition(file.fileName, "inline"),
+      });
+    } else if (mode === "inline") {
+      res.writeHead(200, {
+        "Content-Type": inlineMimeFor(file.fileName),
+        "Content-Length": stat.size,
+        "Content-Disposition": contentDisposition(file.fileName, "inline"),
+      });
+    } else {
+      res.writeHead(200, {
+        "Content-Type": safeDownloadMime(file.fileName),
+        "Content-Length": stat.size,
+        "Content-Disposition": contentDisposition(file.fileName, "attachment"),
+      });
+    }
     if (headOnly) { res.end(); return; }
     file.downloadCount = (file.downloadCount || 0) + 1;
     this.scheduleSave();
@@ -812,10 +942,12 @@ export class LanFileServer {
       return;
     }
     const headOnly = method === "HEAD";
-    let pathname;
+    let pathname, forceDownload = false;
     try {
       const url = new URL(req.url || "/", "http://localhost");
       pathname = url.pathname;
+      const dlParam = url.searchParams.get("download");
+      forceDownload = dlParam === "1" || dlParam === "true";
     } catch {
       this._sendHtml(res, 400, renderNotFoundPage("请求无效", "请求路径格式不正确。"), headOnly);
       return;
@@ -823,6 +955,12 @@ export class LanFileServer {
 
     if (pathname === "/health") {
       this._sendJson(res, 200, { ok: true }, headOnly);
+      return;
+    }
+    if (pathname === "/favicon.ico") {
+      this._setSecurityHeaders(res, false);
+      res.writeHead(204);
+      res.end();
       return;
     }
     if (pathname === "/" || pathname === "") {
@@ -866,7 +1004,7 @@ export class LanFileServer {
         respond404("文件不存在或已过期", "提取码无效、文件已过期，或所在群已关闭内网下载。");
         return;
       }
-      this._streamFile(req, res, file, headOnly);
+      this._serveFile(req, res, file, { headOnly, forceDownload, canonicalPath: `/c/${encodeURIComponent(code)}` });
       return;
     }
 
@@ -924,7 +1062,9 @@ export class LanFileServer {
           expiresAt: f.expiresAt,
           permanent: f.expiresAt === null,
           downloadCount: f.downloadCount || 0,
+          previewable: isPreviewableFile(f.fileName),
           downloadPath: `/g/${encodeURIComponent(group.token)}/f/${encodeURIComponent(f.id)}/${encodeURIComponent(f.fileName)}`,
+          forceDownloadPath: `/g/${encodeURIComponent(group.token)}/f/${encodeURIComponent(f.id)}/${encodeURIComponent(f.fileName)}?download=1`,
         }));
       this._sendJson(res, 200, { ok: true, files }, headOnly);
       return;
@@ -954,7 +1094,11 @@ export class LanFileServer {
         respond404("文件不可用", "未找到该文件，可能已过期或已被删除。");
         return;
       }
-      this._streamFile(req, res, file, headOnly);
+      this._serveFile(req, res, file, {
+        headOnly,
+        forceDownload,
+        canonicalPath: `/g/${encodeURIComponent(group.token)}/f/${encodeURIComponent(file.id)}/${encodeURIComponent(file.fileName)}`,
+      });
       return;
     }
 
@@ -1362,6 +1506,7 @@ export class LanFileServer {
         bytes: f.bytes,
         sha256: f.sha256,
         pickup_code: formatPickupCode(f.pickupCode),
+        previewable: isPreviewableFile(f.fileName),
         download_url: this.downloadUrlFor(group.token, f),
         note: f.note || "",
         created_at: f.createdAt,
@@ -1413,6 +1558,7 @@ export class LanFileServer {
         bytes: f.bytes,
         sha256: f.sha256,
         pickup_code: formatPickupCode(f.pickupCode),
+        previewable: isPreviewableFile(f.fileName),
         download_url: groupPortalUrl ? this.downloadUrlFor(group.token, f) : "",
         note: f.note || "",
         created_at: f.createdAt,

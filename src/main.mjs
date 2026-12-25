@@ -313,8 +313,8 @@ async function handleGroupCommand(botId,cmd,ctx){
         else {fallbackItems.push(fbItem);fbUsed+=fbItem.length+1;}
       }
     }
-    const text=['本群内网可下载文件（共 '+data.total_count+' 个，展示最新 '+items.length+' 个）：',...items,'点击或复制上方完整链接到浏览器即可直接下载（仅限公司内网，按群隔离，请勿转发给其他群）。'].join('\n').slice(0,1800);
-    const fallbackText=['本群内网可下载文件（共 '+data.total_count+' 个，展示最新 '+fallbackItems.length+' 个）：',...fallbackItems,'当前通道受链接策略限制，已自动转为提取码清单；请在公司内网打开本群下载页或提取码页面下载。'].join('\n').slice(0,1800);
+    const text=['本群内网文件列表（共 '+data.total_count+' 个，展示最新 '+items.length+' 个）：',...items,'点击或复制上方完整链接到浏览器即可直接在线预览（HTML/Excel/Markdown/PDF/图片等支持直接打开；Excel/Markdown 预览页自带下载按钮，任意直链附 ?download=1 也可强制下载原文件，仅限公司内网，按群隔离，请勿转发给其他群）。'].join('\n').slice(0,1800);
+    const fallbackText=['本群内网文件列表（共 '+data.total_count+' 个，展示最新 '+fallbackItems.length+' 个）：',...fallbackItems,'当前通道受链接策略限制，已自动转为提取码清单；请在公司内网打开本群页面或提取码页面在线查看/下载。'].join('\n').slice(0,1800);
     return {text,fallbackText};
   }
   if(cmd.kind==='doc-invalid-media')return '发送 /doc 查询需求状态时无需附带图片。';
@@ -689,7 +689,7 @@ async function publishLanFileTool(args,sessionId,callId){
     channel.postMessage({type:'lan-updated',botId,groupId});
     return {
       ...res.result,
-      qq_reply_tip:'文件已发布到本群专属隔离的内网下载区。请使用 reply_to_qq（或 send_group_message）直接把每个文件的完整单文件直链 files[].download_url（单独成行，含本群隔离 token，请提醒勿转发跨群）连同文件名、大小与有效期（expires_at 为 null 时注明“永久有效，本地文件未删除前持续有效”）发给玩家，打开链接即可直接下载，不要只发提取码让玩家手动输入（多文件超 1800 字时按完整条目分段发送；也可提示群内发 /files 随时重查本群直链列表）。若群 Markdown 通道触发 QQ 外链拦截 40054010，插件会自动尝试纯文本通道（不带 @）降级一次；若仍返回 QQ_API_40054010，插件会直接终止且不主动补发，请立即停止发送不要用同 request_id 重试，并在 Cindy 说明失败原因（玩家可在群内发 /files 自动回退提取码清单）。',
+      qq_reply_tip:'文件已发布到本群专属隔离的内网服务。请使用 reply_to_qq（或 send_group_message）直接把每个文件的完整单文件直链 files[].download_url（单独成行，含本群隔离 token，请提醒勿转发跨群）连同文件名、大小与有效期（expires_at 为 null 时注明“永久有效，本地文件未删除前持续有效”）发给玩家，打开链接即可在浏览器直接预览展示（HTML/PDF/图片等直接内联打开，Excel/CSV/Markdown 渲染为带一键下载原文件的预览页，任意直链后加 ?download=1 或在本群文件列表页也可直接下载原文件），不要只发提取码让玩家手动输入（多文件超 1800 字时按完整条目分段发送；也可提示群内发 /files 随时重查本群直链列表）。若群 Markdown 通道触发 QQ 外链拦截 40054010，插件会自动尝试纯文本通道（不带 @）降级一次；若仍返回 QQ_API_40054010，插件会直接终止且不主动补发，请立即停止发送不要用同 request_id 重试，并在 Cindy 说明失败原因（玩家可在群内发 /files 自动回退提取码清单）。',
     };
   }catch(error){
     await cleanupHandoffRefs(args);
