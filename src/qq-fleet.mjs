@@ -4,6 +4,7 @@ import { fault } from "./controller.mjs";
 import { HANDOFF_REF_RE, outboundCatalog } from "./attachments.mjs";
 import { deleteHandoffCopies, HandoffInFlight, hostStorage } from "./outbound-media.mjs";
 import { LanFileServer } from "./lan-server.mjs";
+import { readProposalsFromProjects } from "./doc-status.mjs";
 export class QQBotFleet {
   constructor(makeBot, notify, loadImages, storage, lanOptions) {
     // Storage is plugin-wide, so in-flight handoff refs must be shared across
@@ -55,6 +56,7 @@ export class QQBotFleet {
     if (method === "lan/delete") return this.lanServer.deleteFile(params);
     if (method === "lan/clear-group") return this.lanServer.clearGroupFiles(params);
     if (method === "lan/rotate-token") return this.lanServer.rotateGroupToken(params);
+    if (method === "doc/list") return readProposalsFromProjects(params);
     const connectId = BOT_IDS.find(id => connectMethod(id) === method);
     const id = connectId || params.botId || "bot1", b = this.bridges.get(id);
     if (!b || (connectId && params.botId && params.botId !== connectId)) throw fault("BOT_CONFIG_INVALID", "机器人编号无效。");
@@ -68,6 +70,7 @@ export class QQBotFleet {
     if (method === "qq/reply") return b.reply(params);
     if (method === 'qq/final-active') return b.finalActive(params);
     if (method === "qq/send-group") return b.sendGroup(params);
+    if (method === "qq/send-private-notice") return b.sendPrivateNotice(params);
     if (method === "qq/images") return b.prepareImages(params);
     if (method === "qq/image-chunk") return b.imageChunk(params);
     if (method === "qq/images-release") return b.releaseImages(params);

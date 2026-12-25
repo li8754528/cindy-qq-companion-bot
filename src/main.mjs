@@ -1,7 +1,8 @@
 import { fault, sanitizeErrorDetail } from "./controller.mjs";
 import { lanDownloadAllowed, mediaErrorCode, mediaErrorMessage, outboundCatalog } from "./attachments.mjs";
 import { BridgeFleet } from "./fleet.mjs";
-import { BOT_IDS, fleetConfig, lanDownloadFrom, privateAdmin, secretKey } from "./config.mjs";
+import { BOT_IDS, effectivePrivateAdminOpenids, fleetConfig, lanDownloadFrom, privateAdmin, secretKey } from "./config.mjs";
+import { formatDocListReply } from "./doc-format.mjs";
 import { collectImages } from "./image-transfer.mjs";
 import { ProactiveSender, sendErrorMessage } from "./proactive.mjs";
 import { StateStore } from './state-store.mjs';
@@ -316,6 +317,17 @@ async function handleGroupCommand(botId,cmd,ctx){
     const fallbackText=['本群内网可下载文件（共 '+data.total_count+' 个，展示最新 '+fallbackItems.length+' 个）：',...fallbackItems,'当前通道受链接策略限制，已自动转为提取码清单；请在公司内网打开本群下载页或提取码页面下载。'].join('\n').slice(0,1800);
     return {text,fallbackText};
   }
+  if(cmd.kind==='doc-invalid-media')return '发送 /doc 查询需求状态时无需附带图片。';
+  if(cmd.kind==='doc-list'){
+    const botCfg=controller.config.bots.find(b=>b.id===botId);
+    const groupCfg=botCfg?.groups?.find(g=>g.groupOpenid===ctx.groupId);
+    const projectId=groupCfg?.projectId||'';
+    if(!projectId)return '当前群尚未绑定项目，无法查询需求清单。';
+    let res;
+    try{res=await cindy.node.request({method:'doc/list',params:{projects:[{projectId,groupLabel:groupCfg.label||ctx.groupLabel||''}],query:cmd.query||''},timeoutMs:10000});}catch{return '需求清单暂时无法读取，请稍后重试或联系管理员。';}
+    if(!res?.ok||!res.result)return '需求清单暂时无法读取，请稍后重试或联系管理员。';
+    return formatDocListReply(res.result,cmd.query||'');
+  }
   if(cmd.kind==='set-self-name'){
     if(!cmd.rawName)return '用法：/name 你的昵称（最多 30 字），用于在统计中展示名称；发送 /name - 可清除。';
     const identity=ctx.identity||botIdentityFor(botId);
@@ -329,6 +341,17 @@ async function handleGroupCommand(botId,cmd,ctx){
 }
 async function handleAdminCommand(botId,cmd,ctx={}){
   if(cmd.kind==='rank')return usageLedger.formatAdminRankingReply(botId,{period:cmd.period,groupQuery:cmd.groupQuery,knownGroups:knownGroupsForBot(botId)});
+  if(cmd.kind==='doc-invalid-media')return '发送 /doc 查询需求状态时无需附带图片。';
+  if(cmd.kind==='doc-list'){
+    const botCfg=controller.config.bots.find(b=>b.id===botId);
+    const projects=[];
+    for(const g of botCfg?.groups||[])if(g.projectId)projects.push({projectId:g.projectId,groupLabel:g.label||''});
+    if(!projects.length)return '当前机器人暂无已绑定项目的配置群。';
+    let res;
+    try{res=await cindy.node.request({method:'doc/list',params:{projects,query:cmd.query||''},timeoutMs:10000});}catch{return '需求清单暂时无法读取，请稍后重试。';}
+    if(!res?.ok||!res.result)return '需求清单暂时无法读取，请稍后重试。';
+    return formatDocListReply(res.result,cmd.query||'');
+  }
   if(cmd.kind==='set-member-name'){
     const parts=cmd.rawArgs?cmd.rawArgs.split(/\s+/):[];
     if(parts.length<3)return '用法：/name <group_openid> <member_openid> <备注名>（传 - 可清除）。';
@@ -752,6 +775,239 @@ async function deleteLanFileTool(args,sessionId){
   channel.postMessage({type:'lan-updated',botId,groupId});
   return res.result;
 }
+const ADMIN_NOTICE_KEY_RE=/^[A-Za-z0-9_-]{1,80}$/;
+const ADMIN_NOTICE_PROPOSAL_RE=/^REQ-\d{8}-\d{2,4}$/;
+const ADMIN_NOTICE_AT_RE=/<\/?qqbot-at-[a-z0-9_-]*\b/i;
+const ADMIN_NOTICE_RETENTION_MS=7*24*60*60*1000;
+const ADMIN_NOTICE_MAX_RECORDS=2000;
+const ADMIN_NOTICE_VALID_STATES=new Set(['sending','sent','failed','uncertain']);
+const adminNoticeRecords=new Map();
+let adminNoticeLoadPromise=null,adminNoticeWrite=Promise.resolve();
+function adminNoticeScopeKey({botId,appId,sandbox,sourceGroupId,requestKey}){
+  return JSON.stringify([botId,appId,!!sandbox,sourceGroupId||'',requestKey]);
+}
+async function sha256Hex(value){
+  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));
+  return [...new Uint8Array(bytes)].map(n=>n.toString(16).padStart(2,'0')).join('');
+}
+function adminNoticeErrorMessage(code){
+  if(code==='QQ_NOT_CONNECTED')return '所选机器人连接不可用，私聊提醒未发送，请检查连接状态（不要换编号重发）。';
+  if(code==='PERMISSION_DENIED')return 'Cindy 未批准此机器人的连接权限，私聊提醒未发送。';
+  if(code==='CONFIG_CHANGED'||code==='PRIVATE_ADMIN_REVOKED'||code==='PRIVATE_ADMIN_FORBIDDEN')return '机器人配置或私聊管理员授权已变更，私聊提醒未发送。';
+  if(code==='ADMIN_NOTICE_INBOX_FULL')return '私聊提醒记录已达上限，为保护未决记录已停止发送。';
+  if(code==='QQ_API_40034100'||code==='QQ_HTTP_429')return 'QQ 主动私聊配额或频率已达上限，私聊提醒未发出；请通知管理员直接在私聊发 /doc 查看，不要换编号重试。';
+  if(code==='QQ_API_40054010')return 'QQ 拦截了提醒中的外链（QQ_API_40054010），私聊提醒未发出，请去掉链接后审慎处理。';
+  if(/^QQ_(API_\d+|HTTP_4\d\d)$/.test(code))return 'QQ 拒绝私聊主动提醒（'+code+'），未发出；请通知管理员在私聊发 /doc 查看。';
+  return '私聊提醒发送结果不确定，请核实私聊记录，严禁换编号重发。';
+}
+async function loadAdminNotices(){
+  if(!adminNoticeLoadPromise){
+    adminNoticeLoadPromise=(async()=>{
+      const saved=await readState('private-notice-state.json');
+      if(saved!==null){
+        if(saved.schema!==1||!Array.isArray(saved.records)){
+          throw fault('STATE_INVALID','私聊提醒状态记录损坏，请保留数据并检查插件状态。');
+        }
+        const cutoff=Date.now()-ADMIN_NOTICE_RETENTION_MS;
+        for(const r of saved.records){
+          if(!r||typeof r!=='object'||!ADMIN_NOTICE_KEY_RE.test(r.requestKey||'')||!BOT_IDS.includes(r.botId)||typeof r.appId!=='string'||!r.appId||typeof r.userId!=='string'||!CHAT_ID_RE.test(r.userId)||typeof r.text!=='string'||!ADMIN_NOTICE_VALID_STATES.has(r.state)||!Number.isSafeInteger(r.createdAt)||r.createdAt<0){
+            throw fault('STATE_INVALID','私聊提醒状态条目损坏，请保留数据并检查插件状态。');
+          }
+          if(r.createdAt>cutoff||r.state==='sending'||r.state==='uncertain'){
+            const key=adminNoticeScopeKey(r);
+            adminNoticeRecords.set(key,r);
+          }
+        }
+      }
+    })().catch(err=>{adminNoticeLoadPromise=null;throw err;});
+  }
+  await adminNoticeLoadPromise;
+}
+async function saveAdminNotices(){
+  const next=adminNoticeWrite.then(async()=>{
+    const cutoff=Date.now()-ADMIN_NOTICE_RETENTION_MS;
+    for(const [k,v] of adminNoticeRecords){
+      if(v.createdAt<=cutoff&&v.state!=='sending'&&v.state!=='uncertain')adminNoticeRecords.delete(k);
+    }
+    if(adminNoticeRecords.size>ADMIN_NOTICE_MAX_RECORDS){
+      throw fault('ADMIN_NOTICE_INBOX_FULL','私聊提醒持久记录已达上限，未淘汰未过期记录，已停止发送。');
+    }
+    const snapshotPayload=JSON.stringify({schema:1,records:[...adminNoticeRecords.values()]});
+    const res=await cindy.fs({op:'write',root:'data',path:'private-notice-state.json',content:snapshotPayload});
+    if(!res?.ok)throw fault('STATE_WRITE_FAILED','无法保存私聊提醒去重状态，未发送。');
+  });
+  adminNoticeWrite=next.catch(()=>{});
+  await next;
+}
+async function notifyPrivateAdminTool(args,sessionId){
+  await loadAdminNotices();
+  let botId,sourceGroupId='',sourceJob=null,ownerBot=null,callerKind='owner',callerScopeObj=null,proposalId='';
+  if(args.request_id!==undefined){
+    if(typeof args.request_id!=='string'||!args.request_id.trim())throw fault('INVALID_ADMIN_NOTICE','request_id 无效。');
+    ownerBot=controller.owner(args.request_id);
+    sourceJob=await ownerBot.forCaller(args.request_id,sessionId);
+    if(ownerBot.chatType(sourceJob)!=='group')throw fault('INVALID_ADMIN_NOTICE','私聊任务通知管理员请传 bot_id，勿传私聊 request_id。');
+    callerKind='group';
+    botId=ownerBot.host.botId||'bot1';
+    sourceGroupId=sourceJob.groupId||'';
+    if(args.bot_id!==undefined&&args.bot_id!==botId)throw fault('QUESTION_FORBIDDEN','群问答任务仅可向本机器人的锁定私聊管理员发送提醒。');
+    proposalId=typeof args.proposal_id==='string'?args.proposal_id.trim():'';
+    if(!ADMIN_NOTICE_PROPOSAL_RE.test(proposalId))throw fault('INVALID_ADMIN_NOTICE','群问答任务发送私聊提醒必须提供已冻结的 proposal_id（格式 REQ-YYYYMMDD-NN）。');
+  }else{
+    callerScopeObj=await callerScope(sessionId);
+    callerKind=callerScopeObj.kind;
+    if(!['owner','private-admin'].includes(callerKind))throw fault('PROACTIVE_FORBIDDEN','群问答任务发送私聊提醒必须传入原问题 request_id 与 proposal_id。');
+    if(callerKind==='private-admin'){
+      await assertPrivateAdminActive(callerScopeObj);
+      botId=args.bot_id===undefined?callerScopeObj.botId:args.bot_id;
+      if(botId!==callerScopeObj.botId)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能通过本机器人发送提醒。');
+    }else{
+      botId=args.bot_id;
+      if(!BOT_IDS.includes(botId))throw fault('BOT_CONFIG_INVALID','请指定有效的 bot_id。');
+    }
+    if(args.proposal_id!==undefined){
+      proposalId=typeof args.proposal_id==='string'?args.proposal_id.trim():'';
+      if(proposalId&&!ADMIN_NOTICE_PROPOSAL_RE.test(proposalId))throw fault('INVALID_ADMIN_NOTICE','proposal_id 格式无效。');
+    }
+  }
+  const requestKey=typeof args.request_key==='string'?args.request_key.trim():'';
+  if(!ADMIN_NOTICE_KEY_RE.test(requestKey))throw fault('INVALID_ADMIN_NOTICE','request_key 须为 1 到 80 位字母、数字、下划线或短横线。');
+  const text=typeof args.text==='string'?args.text.trim():'';
+  if(!text||text.length>600||ADMIN_NOTICE_AT_RE.test(text))throw fault('INVALID_ADMIN_NOTICE','text 须为 1 到 600 字纯文本提醒，且不能包含 @ 标签。');
+
+  const resolveAndVerifyTarget=async(expectedUserId=null,expectedEpoch=null)=>{
+    const botCfg=controller.config.bots.find(b=>b.id===botId);
+    if(!botCfg||!botCfg.enabled)throw fault('QQ_NOT_CONNECTED','目标机器人未启用，未发送私聊提醒。');
+    if(botCfg.privateChat?.enabled!==true)throw fault('PRIVATE_CHAT_DISABLED','目标机器人未开启私聊 Admin，无法发送私聊提醒。');
+    const admins=effectivePrivateAdminOpenids(botCfg.privateChat);
+    if(admins.length!==1)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊提醒仅支持唯一锁定的私聊管理员，当前白名单人数不为 1，已拒绝发送。');
+    const targetUserId=admins[0];
+    if(expectedUserId&&targetUserId!==expectedUserId)throw fault('PRIVATE_ADMIN_REVOKED','私聊管理员白名单在发送前发生变更，已停止发送。');
+    const conn=connectionScopes.get(botId);
+    const bridge=controller.controllers.get(botId);
+    if(!conn||!bridge||bridge.connection!=='connected'||conn.appId!==botCfg.appId||!!conn.sandbox!==!!botCfg.sandbox){
+      throw fault('QQ_NOT_CONNECTED','所选机器人当前未连接，未发送私聊提醒。');
+    }
+    if(expectedEpoch!==null&&conn.epoch!==expectedEpoch)throw fault('QQ_NOT_CONNECTED','机器人连接会话在发送前已重建，已停止发送。');
+    if(callerKind==='group'){
+      if(!ownerBot.matches(sourceJob)||sourceJob.finalEligible!==true||sourceJob.state==='cancelled'||sourceJob.state==='failed'){
+        throw fault('CONFIG_CHANGED','原群请求已失效、撤权或机器人配置已变更，禁止发送私聊提醒。');
+      }
+      const groupCfg=botCfg.groups?.find(g=>g.groupOpenid===sourceGroupId);
+      if(!groupCfg||!groupCfg.projectId||(sourceJob.projectId&&groupCfg.projectId!==sourceJob.projectId)){
+        throw fault('CONFIG_CHANGED','原策划群项目绑定已变更或取消，禁止发送私聊提醒。');
+      }
+      return {botCfg,groupCfg,conn,targetUserId};
+    }
+    if(callerKind==='private-admin')await assertPrivateAdminActive(callerScopeObj);
+    return {botCfg,groupCfg:null,conn,targetUserId};
+  };
+
+  const verifyFrozenProposal=async(groupCfg,expectedSnap=null)=>{
+    let docRes;
+    try{docRes=await cindy.node.request({method:'doc/list',params:{projects:[{projectId:groupCfg.projectId,groupLabel:groupCfg.label||''}],query:proposalId},timeoutMs:10000});}catch{docRes=null;}
+    const matched=docRes?.ok&&Array.isArray(docRes.result?.items)?docRes.result.items.find(it=>it&&it.id===proposalId):null;
+    if(!matched||matched.status!=='等待程序确认'){
+      throw fault('ADMIN_NOTICE_FORBIDDEN','仅当本群绑定项目的需求单已冻结为「等待程序确认」时才可发送私聊提醒。');
+    }
+    const snap={version:matched.version||'',updatedAt:matched.updatedAt||''};
+    if(expectedSnap&&(snap.version!==expectedSnap.version||snap.updatedAt!==expectedSnap.updatedAt)){
+      throw fault('ADMIN_NOTICE_FORBIDDEN','需求冻结状态在发送前已发生变化，已停止发送私聊提醒。');
+    }
+    return snap;
+  };
+
+  const pre=await resolveAndVerifyTarget();
+  const frozenSnap=callerKind==='group'?await verifyFrozenProposal(pre.groupCfg):null;
+
+  const scopeKey=adminNoticeScopeKey({botId,appId:pre.conn.appId,sandbox:pre.conn.sandbox,sourceGroupId,requestKey});
+  const workerRequestId='notice:'+await sha256Hex(scopeKey);
+  const existing=adminNoticeRecords.get(scopeKey);
+  const formatResult=(deduplicated,rec)=>callerKind==='group'
+    ?{ok:true,deduplicated,bot_id:botId,proposal_id:proposalId,request_key:requestKey,message_id:rec.messageId,...(rec.timestamp?{timestamp:rec.timestamp}:{})}
+    :{ok:true,deduplicated,bot_id:botId,user_openid:rec.userId,...(proposalId?{proposal_id:proposalId}:{}),request_key:requestKey,message_id:rec.messageId,...(rec.timestamp?{timestamp:rec.timestamp}:{})};
+
+  if(existing&&(existing.createdAt>Date.now()-ADMIN_NOTICE_RETENTION_MS||existing.state==='sending'||existing.state==='uncertain')){
+    if(existing.userId!==pre.targetUserId||existing.text!==text||(existing.proposalId||'')!==(proposalId||'')){
+      throw fault('ADMIN_NOTICE_CONFLICT','同一 request_key 已用于不同内容的私聊提醒。');
+    }
+    if(existing.state==='sent')return formatResult(true,existing);
+    if(existing.state==='uncertain'||existing.state==='sending'){
+      throw fault('QQ_SEND_UNCERTAIN','该提醒编号此前发送结果不确定，请核实私聊记录，不要换编号重发。');
+    }
+    if(existing.state==='failed'){
+      const prevCode=existing.code||'QQ_REQUEST_FAILED';
+      throw fault(prevCode,adminNoticeErrorMessage(prevCode));
+    }
+  }
+  if(callerKind==='group'){
+    // Prevent a single group request from sending multiple notices or retrying with a new key after failure.
+    for(const rec of adminNoticeRecords.values()){
+      if(rec.sourceRequestId&&rec.sourceRequestId===sourceJob.id){
+        throw fault('ADMIN_NOTICE_CONFLICT','同一群请求仅允许发起一次私聊提醒（失败后不得换编号重发），请复用原 request_key 核对状态。');
+      }
+    }
+  }
+  if(adminNoticeRecords.size>=ADMIN_NOTICE_MAX_RECORDS){
+    const cutoff=Date.now()-ADMIN_NOTICE_RETENTION_MS;
+    for(const [k,v] of adminNoticeRecords)if(v.createdAt<=cutoff&&v.state!=='sending'&&v.state!=='uncertain')adminNoticeRecords.delete(k);
+    if(adminNoticeRecords.size>=ADMIN_NOTICE_MAX_RECORDS){
+      throw fault('ADMIN_NOTICE_INBOX_FULL','私聊提醒持久记录已达上限，未淘汰未过期记录，已停止发送。');
+    }
+  }
+
+  const record={
+    requestKey,botId,appId:pre.conn.appId,sandbox:!!pre.conn.sandbox,userId:pre.targetUserId,
+    sourceGroupId,sourceRequestId:sourceJob?.id||'',proposalId,text,createdAt:Date.now(),state:'sending',
+  };
+  adminNoticeRecords.set(scopeKey,record);
+  try{
+    await saveAdminNotices();
+  }catch(saveErr){
+    adminNoticeRecords.delete(scopeKey);
+    throw saveErr;
+  }
+
+  // Re-verify frozen proposal state first, then synchronously re-verify authorization & recipient right before IPC dispatch.
+  try{
+    if(callerKind==='group')await verifyFrozenProposal(pre.groupCfg,frozenSnap);
+    await resolveAndVerifyTarget(pre.targetUserId,pre.conn.epoch);
+  }catch(err){
+    record.state='failed';record.code=err.code||'CONFIG_CHANGED';
+    try{await saveAdminNotices();}catch{}
+    throw err;
+  }
+
+  let res;
+  try{
+    res=await cindy.node.request({
+      method:'qq/send-private-notice',
+      params:{botId,appId:pre.conn.appId,sandbox:!!pre.conn.sandbox,epoch:pre.conn.epoch,userId:pre.targetUserId,text,requestId:workerRequestId},
+      timeoutMs:30000,
+    });
+  }catch{
+    record.state='uncertain';record.code='QQ_SEND_UNCERTAIN';
+    try{await saveAdminNotices();}catch{}
+    throw fault('QQ_SEND_UNCERTAIN',adminNoticeErrorMessage('QQ_SEND_UNCERTAIN'));
+  }
+  if(!res?.ok){
+    const code=res?.errorCode==='PERMISSION_DENIED'?'PERMISSION_DENIED':(/^(QQ_NOT_CONNECTED|INVALID_ADMIN_NOTICE|ADMIN_NOTICE_CONFLICT|ADMIN_NOTICE_INBOX_FULL|QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(res?.message||'')?res.message:'QQ_SEND_UNCERTAIN');
+    record.state=code==='QQ_SEND_UNCERTAIN'?'uncertain':'failed';
+    record.code=code;
+    try{await saveAdminNotices();}catch{}
+    throw fault(code,adminNoticeErrorMessage(code));
+  }
+  if(res.result?.sent!==true||typeof res.result?.messageId!=='string'||!res.result.messageId.trim()){
+    record.state='uncertain';record.code='QQ_SEND_UNCERTAIN';
+    try{await saveAdminNotices();}catch{}
+    throw fault('QQ_SEND_UNCERTAIN',adminNoticeErrorMessage('QQ_SEND_UNCERTAIN'));
+  }
+  record.state='sent';
+  record.messageId=res.result.messageId.trim();
+  if(typeof res.result?.timestamp==='string'&&res.result.timestamp)record.timestamp=res.result.timestamp;
+  try{await saveAdminNotices();}catch{}
+  return formatResult(false,record);
+}
 let bootError = null, checkedAt = null, proactiveError = null, lastHandoffSweepAt = 0;
 const HANDOFF_SWEEP_MS = 15 * 60 * 1000;
 // Maintenance only: a missing worker or an unsupported host must never fail boot.
@@ -1051,6 +1307,7 @@ cindy.onHostMessage(async msg => {
     else if (msg.tool === "publish_lan_file") result = await publishLanFileTool(args,args.session_context?.session_id,msg.callId);
     else if (msg.tool === "list_lan_files") result = await listLanFilesTool(args,args.session_context?.session_id);
     else if (msg.tool === "delete_lan_file") result = await deleteLanFileTool(args,args.session_context?.session_id);
+    else if (msg.tool === "notify_private_admin") result = await notifyPrivateAdminTool(args,args.session_context?.session_id);
     else throw fault("UNKNOWN_TOOL", "不支持的工具。");
     await cindy.send({ type: "tool-result", callId: msg.callId, ok: true, result });
   } catch (error) { await cindy.send({ type: "tool-result", callId: msg.callId, ok: false, errorCode: error.code || "QQ_PLUGIN_FAILED", message: error.message || "操作失败，请查看插件设置。" }); }

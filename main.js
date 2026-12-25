@@ -38,9 +38,15 @@
   }
   var ROUTE_KEYS = ["agentKind", "providerId", "model", "effort", "fastMode", "agentDeviceId", "modelGroup"];
   var OPENID_RE = /^[A-Za-z0-9_-]{1,160}$/;
+  var OWNER_PRIVATE_OPENID = "772942C8F9863DACC365E4C47F32DAE7";
+  var DEFAULT_LOCKED_PRIVATE_ADMIN_OPENIDS = Object.freeze([OWNER_PRIVATE_OPENID]);
+  function effectivePrivateAdminOpenids(privateChat) {
+    if (privateChat?.enabled !== true) return [];
+    return [OWNER_PRIVATE_OPENID];
+  }
   function privateAdmin(privateChat, senderId) {
-    if (privateChat?.enabled !== true || typeof senderId !== "string" || !OPENID_RE.test(senderId)) return false;
-    return privateChat.adminOpenids.length === 0 || privateChat.adminOpenids.includes(senderId);
+    if (privateChat?.enabled !== true || typeof senderId !== "string") return false;
+    return senderId === OWNER_PRIVATE_OPENID;
   }
   function routeFrom(value) {
     if (value == null) return null;
@@ -423,7 +429,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.18.1";
+  var PLUGIN_VERSION = "1.19.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var BTW_COMMAND_RE = /^\/btw(?:\s|$)/i;
   var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
@@ -433,6 +439,8 @@
     if (/^\/(?:usage|tokens|用量)(?:\s|$)/i.test(text)) return { kind: "usage-self" };
     if (/^\/(?:rank|ranking|排行|排行榜|stats|统计)(?:\s+.*)?$/i.test(text)) return { kind: "usage-forbidden" };
     if (/^\/(?:files|downloads?|文件|下载)(?:\s+.*)?$/i.test(text)) return { kind: "lan-files" };
+    const dm = /^\/(?:doc|docs|需求)(?:\s+(.*))?$/i.exec(text);
+    if (dm) return { kind: "doc-list", query: (dm[1] || "").trim() };
     const m = /^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
     if (m) return { kind: "set-self-name", rawName: (m[1] || "").trim() };
     return null;
@@ -451,6 +459,8 @@
       if (last) return { kind: "rank", period: last, groupQuery: parts.slice(0, -1).join(" ").trim() };
       return { kind: "rank", period: "total", groupQuery: rest };
     }
+    m = /^\/(?:doc|docs|需求)(?:\s+(.*))?$/i.exec(text);
+    if (m) return { kind: "doc-list", query: (m[1] || "").trim() };
     m = /^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
     if (m) return { kind: "set-member-name", rawArgs: (m[1] || "").trim() };
     return null;
@@ -1153,13 +1163,14 @@
         await this.acceptGroupBtw(m, { cfg, id, messageAt, commandText, imageCount, eventAppId, eventSandbox, cmdEpoch, stillCurrent, recordObserved, eventRawType: m.rawEventType });
         return;
       }
-      const localCmd = cfg?.projectId && cfg.route && !m.hasAttachments && !imageCount ? parseGroupLocalCommand(commandText) : null;
+      const parsedGroupCmd = parseGroupLocalCommand(commandText);
+      const localCmd = parsedGroupCmd?.kind === "doc-list" ? cfg?.projectId ? m.hasAttachments || imageCount ? { kind: "doc-invalid-media" } : parsedGroupCmd : null : cfg?.projectId && cfg.route && !m.hasAttachments && !imageCount ? parsedGroupCmd : null;
       if (localCmd && typeof this.host.handleGroupCommand === "function") {
-        const code = localCmd.kind === "usage-forbidden" ? "USAGE_ADMIN_ONLY" : localCmd.kind === "set-self-name" ? "MEMBER_ALIAS_UPDATED" : localCmd.kind === "lan-files" ? "LAN_FILES_QUERY" : "USAGE_QUERY";
+        const code = localCmd.kind === "usage-forbidden" ? "USAGE_ADMIN_ONLY" : localCmd.kind === "set-self-name" ? "MEMBER_ALIAS_UPDATED" : localCmd.kind === "lan-files" ? "LAN_FILES_QUERY" : localCmd.kind === "doc-list" || localCmd.kind === "doc-invalid-media" ? "DOC_STATUS_QUERY" : "USAGE_QUERY";
         const replySpec = await this.host.handleGroupCommand(localCmd, { groupId: m.groupId, groupLabel: cfg.label || "", senderId: m.senderId, commandId: id, identity: { appId: eventAppId, sandbox: eventSandbox } });
         const groupStillConfigured = () => {
           const latest = this.groupConfig(m.groupId);
-          return !!latest?.projectId && !!latest.route;
+          return localCmd.kind === "doc-list" || localCmd.kind === "doc-invalid-media" ? !!latest?.projectId : !!latest?.projectId && !!latest.route;
         };
         if (!stillCurrent() || !groupStillConfigured()) {
           this.recordLocalFilter(m.rawEventType, "config_changed_mid_accept");
@@ -1352,9 +1363,10 @@
       }
       const pc = this.cfg.privateChat, rawText = typeof m.text === "string" ? m.text.trim() : "";
       const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
-      const localCmd = !m.hasAttachments && !imageCount ? parseAdminLocalCommand(rawText) : null;
+      const parsedAdminCmd = parseAdminLocalCommand(rawText);
+      const localCmd = parsedAdminCmd?.kind === "doc-list" ? m.hasAttachments || imageCount ? { kind: "doc-invalid-media" } : parsedAdminCmd : !m.hasAttachments && !imageCount ? parsedAdminCmd : null;
       if (localCmd && typeof this.host.handleAdminCommand === "function") {
-        const code = localCmd.kind === "set-member-name" ? "MEMBER_ALIAS_UPDATED" : "ADMIN_USAGE_QUERY";
+        const code = localCmd.kind === "set-member-name" ? "MEMBER_ALIAS_UPDATED" : localCmd.kind === "doc-list" || localCmd.kind === "doc-invalid-media" ? "ADMIN_DOC_QUERY" : "ADMIN_USAGE_QUERY";
         const replySpec = await this.host.handleAdminCommand(localCmd, { senderId: m.senderId, commandId: id, identity: { appId: eventAppId, sandbox: eventSandbox } });
         if (!stillCurrent()) {
           this.recordLocalFilter(m.rawEventType, "config_changed_mid_accept");
@@ -2086,6 +2098,57 @@
       return this.owner(id).reply(id, text, session, args);
     }
   };
+
+  // src/doc-format.mjs
+  var clean = (value, max = 120) => typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, max) : "";
+  function formatDocListReply(result, query = "") {
+    const cleanQuery = clean(query, 80);
+    const items = Array.isArray(result?.items) ? result.items : [];
+    const total = Number.isInteger(result?.total) ? result.total : items.length;
+    const multiProject = Number.isInteger(result?.projectCount) && result.projectCount > 1;
+    if (!items.length) {
+      if (result?.indexFound === 0 && Number.isInteger(result?.indexErrors) && result.indexErrors > 0) {
+        return "\u9700\u6C42\u6E05\u5355\u6587\u4EF6\u635F\u574F\u6216\u4E0D\u53EF\u8BFB\u53D6\uFF0C\u8BF7\u8054\u7CFB\u7BA1\u7406\u5458\u68C0\u67E5 proposals/index.json\u3002";
+      }
+      if (cleanQuery) return `\u672A\u627E\u5230\u5339\u914D\u300C${cleanQuery}\u300D\u7684\u9700\u6C42\u8BB0\u5F55\u3002`;
+      if (!result?.indexFound) return "\u5F53\u524D\u9879\u76EE\u6682\u672A\u542F\u7528\u9700\u6C42\u6E05\u5355\uFF08\u672A\u627E\u5230 proposals/index.json\uFF09\u3002";
+      return "\u5F53\u524D\u6682\u65E0\u9700\u6C42\u8BB0\u5F55\u3002";
+    }
+    if (cleanQuery && items.length === 1) {
+      const it = items[0];
+      const lines2 = [
+        `\u9700\u6C42\u8BE6\u60C5\uFF1A${it.id}`,
+        `- \u540D\u79F0\uFF1A${it.title}`,
+        `- \u72B6\u6001\uFF1A${it.status}${it.version ? `\uFF08${it.version}\uFF09` : ""}`,
+        `- \u73A9\u6CD5\u57DF\uFF1A${it.domain || "BY"}`,
+        `- \u6700\u540E\u66F4\u65B0\uFF1A${it.updatedAt || "-"}`
+      ];
+      if (multiProject && it.groupLabel) lines2.push(`- \u6240\u5C5E\u7FA4\uFF1A${it.groupLabel}`);
+      if (it.source) lines2.push(`- \u7B56\u5212\u6E90\u6587\u6863\uFF1A${it.source}`);
+      if (it.branch) lines2.push(`- \u5F00\u53D1\u5206\u652F\uFF1A${it.branch}`);
+      if (it.svnRev) lines2.push(`- SVN\u7248\u672C\uFF1A${it.svnRev}`);
+      return lines2.join("\n").slice(0, 1800);
+    }
+    const header = cleanQuery ? `\u9700\u6C42\u72B6\u6001\u6E05\u5355\uFF08\u5339\u914D\u300C${cleanQuery}\u300D\uFF0C\u5171 ${total} \u6761\uFF09\uFF1A` : `\u9700\u6C42\u72B6\u6001\u6E05\u5355\uFF08\u5171 ${total} \u6761\uFF09\uFF1A`;
+    const lines = [header];
+    let used = header.length;
+    let shown = 0;
+    for (const it of items) {
+      const prefix = multiProject && it.groupLabel ? `[${it.groupLabel}] ` : "";
+      const line = `- ${prefix}${it.id} | ${it.title} | ${it.status} | ${it.updatedAt || "-"}`;
+      if (shown > 0 && used + line.length + 40 > 1760) break;
+      lines.push(line);
+      used += line.length + 1;
+      shown += 1;
+    }
+    if (total > shown) {
+      lines.push(`\uFF08\u4EC5\u5C55\u793A\u6700\u65B0 ${shown} \u6761\uFF0C\u53EF\u53D1 /doc <\u7F16\u53F7\u6216\u5173\u952E\u8BCD> \u7B5B\u9009\uFF09`);
+    }
+    if (Number.isInteger(result?.indexErrors) && result.indexErrors > 0) {
+      lines.push(`\uFF08\u6CE8\uFF1A\u53E6\u6709 ${result.indexErrors} \u4E2A\u9879\u76EE\u9700\u6C42\u6E05\u5355\u8BFB\u53D6\u5F02\u5E38\uFF0C\u90E8\u5206\u7ED3\u679C\u53EF\u80FD\u7F3A\u5931\uFF09`);
+    }
+    return lines.join("\n").slice(0, 1800);
+  }
 
   // src/image-transfer.mjs
   async function collectImages(node, job, epoch) {
@@ -3728,6 +3791,21 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       const fallbackText = ["\u672C\u7FA4\u5185\u7F51\u53EF\u4E0B\u8F7D\u6587\u4EF6\uFF08\u5171 " + data.total_count + " \u4E2A\uFF0C\u5C55\u793A\u6700\u65B0 " + fallbackItems.length + " \u4E2A\uFF09\uFF1A", ...fallbackItems, "\u5F53\u524D\u901A\u9053\u53D7\u94FE\u63A5\u7B56\u7565\u9650\u5236\uFF0C\u5DF2\u81EA\u52A8\u8F6C\u4E3A\u63D0\u53D6\u7801\u6E05\u5355\uFF1B\u8BF7\u5728\u516C\u53F8\u5185\u7F51\u6253\u5F00\u672C\u7FA4\u4E0B\u8F7D\u9875\u6216\u63D0\u53D6\u7801\u9875\u9762\u4E0B\u8F7D\u3002"].join("\n").slice(0, 1800);
       return { text, fallbackText };
     }
+    if (cmd.kind === "doc-invalid-media") return "\u53D1\u9001 /doc \u67E5\u8BE2\u9700\u6C42\u72B6\u6001\u65F6\u65E0\u9700\u9644\u5E26\u56FE\u7247\u3002";
+    if (cmd.kind === "doc-list") {
+      const botCfg = controller.config.bots.find((b) => b.id === botId);
+      const groupCfg = botCfg?.groups?.find((g) => g.groupOpenid === ctx.groupId);
+      const projectId = groupCfg?.projectId || "";
+      if (!projectId) return "\u5F53\u524D\u7FA4\u5C1A\u672A\u7ED1\u5B9A\u9879\u76EE\uFF0C\u65E0\u6CD5\u67E5\u8BE2\u9700\u6C42\u6E05\u5355\u3002";
+      let res;
+      try {
+        res = await cindy.node.request({ method: "doc/list", params: { projects: [{ projectId, groupLabel: groupCfg.label || ctx.groupLabel || "" }], query: cmd.query || "" }, timeoutMs: 1e4 });
+      } catch {
+        return "\u9700\u6C42\u6E05\u5355\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u6216\u8054\u7CFB\u7BA1\u7406\u5458\u3002";
+      }
+      if (!res?.ok || !res.result) return "\u9700\u6C42\u6E05\u5355\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u6216\u8054\u7CFB\u7BA1\u7406\u5458\u3002";
+      return formatDocListReply(res.result, cmd.query || "");
+    }
     if (cmd.kind === "set-self-name") {
       if (!cmd.rawName) return "\u7528\u6CD5\uFF1A/name \u4F60\u7684\u6635\u79F0\uFF08\u6700\u591A 30 \u5B57\uFF09\uFF0C\u7528\u4E8E\u5728\u7EDF\u8BA1\u4E2D\u5C55\u793A\u540D\u79F0\uFF1B\u53D1\u9001 /name - \u53EF\u6E05\u9664\u3002";
       const identity = ctx.identity || botIdentityFor(botId);
@@ -3736,10 +3814,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
         await usageLedger.setAlias(botId, ctx.groupId, ctx.senderId, "", identity, opts);
         channel.postMessage({ type: "usage-updated" });
       } };
-      const clean = sanitizeDisplayName(cmd.rawName);
-      if (!clean) return "\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u4F7F\u7528\u666E\u901A\u6587\u5B57\uFF08\u6700\u591A 30 \u5B57\uFF0C\u4E0D\u80FD\u5305\u542B\u5C16\u62EC\u53F7\u6216\u63A7\u5236\u5B57\u7B26\uFF09\u3002";
-      return { text: "\u5DF2\u5C06\u4F60\u5728\u672C\u7FA4\u7684\u7EDF\u8BA1\u540D\u79F0\u8BBE\u4E3A\uFF1A" + clean, commit: async () => {
-        await usageLedger.setAlias(botId, ctx.groupId, ctx.senderId, clean, identity, opts);
+      const clean2 = sanitizeDisplayName(cmd.rawName);
+      if (!clean2) return "\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u4F7F\u7528\u666E\u901A\u6587\u5B57\uFF08\u6700\u591A 30 \u5B57\uFF0C\u4E0D\u80FD\u5305\u542B\u5C16\u62EC\u53F7\u6216\u63A7\u5236\u5B57\u7B26\uFF09\u3002";
+      return { text: "\u5DF2\u5C06\u4F60\u5728\u672C\u7FA4\u7684\u7EDF\u8BA1\u540D\u79F0\u8BBE\u4E3A\uFF1A" + clean2, commit: async () => {
+        await usageLedger.setAlias(botId, ctx.groupId, ctx.senderId, clean2, identity, opts);
         channel.postMessage({ type: "usage-updated" });
       } };
     }
@@ -3747,6 +3825,21 @@ ${list}`.slice(0, MAX_QQ_TEXT);
   }
   async function handleAdminCommand(botId, cmd, ctx = {}) {
     if (cmd.kind === "rank") return usageLedger.formatAdminRankingReply(botId, { period: cmd.period, groupQuery: cmd.groupQuery, knownGroups: knownGroupsForBot(botId) });
+    if (cmd.kind === "doc-invalid-media") return "\u53D1\u9001 /doc \u67E5\u8BE2\u9700\u6C42\u72B6\u6001\u65F6\u65E0\u9700\u9644\u5E26\u56FE\u7247\u3002";
+    if (cmd.kind === "doc-list") {
+      const botCfg = controller.config.bots.find((b) => b.id === botId);
+      const projects = [];
+      for (const g of botCfg?.groups || []) if (g.projectId) projects.push({ projectId: g.projectId, groupLabel: g.label || "" });
+      if (!projects.length) return "\u5F53\u524D\u673A\u5668\u4EBA\u6682\u65E0\u5DF2\u7ED1\u5B9A\u9879\u76EE\u7684\u914D\u7F6E\u7FA4\u3002";
+      let res;
+      try {
+        res = await cindy.node.request({ method: "doc/list", params: { projects, query: cmd.query || "" }, timeoutMs: 1e4 });
+      } catch {
+        return "\u9700\u6C42\u6E05\u5355\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+      }
+      if (!res?.ok || !res.result) return "\u9700\u6C42\u6E05\u5355\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002";
+      return formatDocListReply(res.result, cmd.query || "");
+    }
     if (cmd.kind === "set-member-name") {
       const parts = cmd.rawArgs ? cmd.rawArgs.split(/\s+/) : [];
       if (parts.length < 3) return "\u7528\u6CD5\uFF1A/name <group_openid> <member_openid> <\u5907\u6CE8\u540D>\uFF08\u4F20 - \u53EF\u6E05\u9664\uFF09\u3002";
@@ -3760,10 +3853,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
         await usageLedger.setAlias(botId, groupId, memberId, "", identity, opts);
         channel.postMessage({ type: "usage-updated" });
       } };
-      const clean = sanitizeDisplayName(rawAlias);
-      if (!clean) return "\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u4F7F\u7528\u666E\u901A\u6587\u5B57\uFF08\u6700\u591A 30 \u5B57\uFF0C\u4E0D\u80FD\u5305\u542B\u5C16\u62EC\u53F7\u6216\u63A7\u5236\u5B57\u7B26\uFF09\u3002";
-      return { text: "\u5DF2\u8BBE\u7F6E\u6210\u5458\u7EDF\u8BA1\u540D\u79F0\uFF1A" + clean, commit: async () => {
-        await usageLedger.setAlias(botId, groupId, memberId, clean, identity, opts);
+      const clean2 = sanitizeDisplayName(rawAlias);
+      if (!clean2) return "\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u4F7F\u7528\u666E\u901A\u6587\u5B57\uFF08\u6700\u591A 30 \u5B57\uFF0C\u4E0D\u80FD\u5305\u542B\u5C16\u62EC\u53F7\u6216\u63A7\u5236\u5B57\u7B26\uFF09\u3002";
+      return { text: "\u5DF2\u8BBE\u7F6E\u6210\u5458\u7EDF\u8BA1\u540D\u79F0\uFF1A" + clean2, commit: async () => {
+        await usageLedger.setAlias(botId, groupId, memberId, clean2, identity, opts);
         channel.postMessage({ type: "usage-updated" });
       } };
     }
@@ -4248,6 +4341,263 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     channel.postMessage({ type: "lan-updated", botId, groupId });
     return res.result;
   }
+  var ADMIN_NOTICE_KEY_RE = /^[A-Za-z0-9_-]{1,80}$/;
+  var ADMIN_NOTICE_PROPOSAL_RE = /^REQ-\d{8}-\d{2,4}$/;
+  var ADMIN_NOTICE_AT_RE = /<\/?qqbot-at-[a-z0-9_-]*\b/i;
+  var ADMIN_NOTICE_RETENTION_MS = 7 * 24 * 60 * 60 * 1e3;
+  var ADMIN_NOTICE_MAX_RECORDS = 2e3;
+  var ADMIN_NOTICE_VALID_STATES = /* @__PURE__ */ new Set(["sending", "sent", "failed", "uncertain"]);
+  var adminNoticeRecords = /* @__PURE__ */ new Map();
+  var adminNoticeLoadPromise = null;
+  var adminNoticeWrite = Promise.resolve();
+  function adminNoticeScopeKey({ botId, appId, sandbox, sourceGroupId, requestKey }) {
+    return JSON.stringify([botId, appId, !!sandbox, sourceGroupId || "", requestKey]);
+  }
+  async function sha256Hex(value) {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+    return [...new Uint8Array(bytes)].map((n) => n.toString(16).padStart(2, "0")).join("");
+  }
+  function adminNoticeErrorMessage(code) {
+    if (code === "QQ_NOT_CONNECTED") return "\u6240\u9009\u673A\u5668\u4EBA\u8FDE\u63A5\u4E0D\u53EF\u7528\uFF0C\u79C1\u804A\u63D0\u9192\u672A\u53D1\u9001\uFF0C\u8BF7\u68C0\u67E5\u8FDE\u63A5\u72B6\u6001\uFF08\u4E0D\u8981\u6362\u7F16\u53F7\u91CD\u53D1\uFF09\u3002";
+    if (code === "PERMISSION_DENIED") return "Cindy \u672A\u6279\u51C6\u6B64\u673A\u5668\u4EBA\u7684\u8FDE\u63A5\u6743\u9650\uFF0C\u79C1\u804A\u63D0\u9192\u672A\u53D1\u9001\u3002";
+    if (code === "CONFIG_CHANGED" || code === "PRIVATE_ADMIN_REVOKED" || code === "PRIVATE_ADMIN_FORBIDDEN") return "\u673A\u5668\u4EBA\u914D\u7F6E\u6216\u79C1\u804A\u7BA1\u7406\u5458\u6388\u6743\u5DF2\u53D8\u66F4\uFF0C\u79C1\u804A\u63D0\u9192\u672A\u53D1\u9001\u3002";
+    if (code === "ADMIN_NOTICE_INBOX_FULL") return "\u79C1\u804A\u63D0\u9192\u8BB0\u5F55\u5DF2\u8FBE\u4E0A\u9650\uFF0C\u4E3A\u4FDD\u62A4\u672A\u51B3\u8BB0\u5F55\u5DF2\u505C\u6B62\u53D1\u9001\u3002";
+    if (code === "QQ_API_40034100" || code === "QQ_HTTP_429") return "QQ \u4E3B\u52A8\u79C1\u804A\u914D\u989D\u6216\u9891\u7387\u5DF2\u8FBE\u4E0A\u9650\uFF0C\u79C1\u804A\u63D0\u9192\u672A\u53D1\u51FA\uFF1B\u8BF7\u901A\u77E5\u7BA1\u7406\u5458\u76F4\u63A5\u5728\u79C1\u804A\u53D1 /doc \u67E5\u770B\uFF0C\u4E0D\u8981\u6362\u7F16\u53F7\u91CD\u8BD5\u3002";
+    if (code === "QQ_API_40054010") return "QQ \u62E6\u622A\u4E86\u63D0\u9192\u4E2D\u7684\u5916\u94FE\uFF08QQ_API_40054010\uFF09\uFF0C\u79C1\u804A\u63D0\u9192\u672A\u53D1\u51FA\uFF0C\u8BF7\u53BB\u6389\u94FE\u63A5\u540E\u5BA1\u614E\u5904\u7406\u3002";
+    if (/^QQ_(API_\d+|HTTP_4\d\d)$/.test(code)) return "QQ \u62D2\u7EDD\u79C1\u804A\u4E3B\u52A8\u63D0\u9192\uFF08" + code + "\uFF09\uFF0C\u672A\u53D1\u51FA\uFF1B\u8BF7\u901A\u77E5\u7BA1\u7406\u5458\u5728\u79C1\u804A\u53D1 /doc \u67E5\u770B\u3002";
+    return "\u79C1\u804A\u63D0\u9192\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6838\u5B9E\u79C1\u804A\u8BB0\u5F55\uFF0C\u4E25\u7981\u6362\u7F16\u53F7\u91CD\u53D1\u3002";
+  }
+  async function loadAdminNotices() {
+    if (!adminNoticeLoadPromise) {
+      adminNoticeLoadPromise = (async () => {
+        const saved = await readState("private-notice-state.json");
+        if (saved !== null) {
+          if (saved.schema !== 1 || !Array.isArray(saved.records)) {
+            throw fault2("STATE_INVALID", "\u79C1\u804A\u63D0\u9192\u72B6\u6001\u8BB0\u5F55\u635F\u574F\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u5E76\u68C0\u67E5\u63D2\u4EF6\u72B6\u6001\u3002");
+          }
+          const cutoff = Date.now() - ADMIN_NOTICE_RETENTION_MS;
+          for (const r of saved.records) {
+            if (!r || typeof r !== "object" || !ADMIN_NOTICE_KEY_RE.test(r.requestKey || "") || !BOT_IDS.includes(r.botId) || typeof r.appId !== "string" || !r.appId || typeof r.userId !== "string" || !CHAT_ID_RE2.test(r.userId) || typeof r.text !== "string" || !ADMIN_NOTICE_VALID_STATES.has(r.state) || !Number.isSafeInteger(r.createdAt) || r.createdAt < 0) {
+              throw fault2("STATE_INVALID", "\u79C1\u804A\u63D0\u9192\u72B6\u6001\u6761\u76EE\u635F\u574F\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u5E76\u68C0\u67E5\u63D2\u4EF6\u72B6\u6001\u3002");
+            }
+            if (r.createdAt > cutoff || r.state === "sending" || r.state === "uncertain") {
+              const key = adminNoticeScopeKey(r);
+              adminNoticeRecords.set(key, r);
+            }
+          }
+        }
+      })().catch((err) => {
+        adminNoticeLoadPromise = null;
+        throw err;
+      });
+    }
+    await adminNoticeLoadPromise;
+  }
+  async function saveAdminNotices() {
+    const next = adminNoticeWrite.then(async () => {
+      const cutoff = Date.now() - ADMIN_NOTICE_RETENTION_MS;
+      for (const [k, v] of adminNoticeRecords) {
+        if (v.createdAt <= cutoff && v.state !== "sending" && v.state !== "uncertain") adminNoticeRecords.delete(k);
+      }
+      if (adminNoticeRecords.size > ADMIN_NOTICE_MAX_RECORDS) {
+        throw fault2("ADMIN_NOTICE_INBOX_FULL", "\u79C1\u804A\u63D0\u9192\u6301\u4E45\u8BB0\u5F55\u5DF2\u8FBE\u4E0A\u9650\uFF0C\u672A\u6DD8\u6C70\u672A\u8FC7\u671F\u8BB0\u5F55\uFF0C\u5DF2\u505C\u6B62\u53D1\u9001\u3002");
+      }
+      const snapshotPayload = JSON.stringify({ schema: 1, records: [...adminNoticeRecords.values()] });
+      const res = await cindy.fs({ op: "write", root: "data", path: "private-notice-state.json", content: snapshotPayload });
+      if (!res?.ok) throw fault2("STATE_WRITE_FAILED", "\u65E0\u6CD5\u4FDD\u5B58\u79C1\u804A\u63D0\u9192\u53BB\u91CD\u72B6\u6001\uFF0C\u672A\u53D1\u9001\u3002");
+    });
+    adminNoticeWrite = next.catch(() => {
+    });
+    await next;
+  }
+  async function notifyPrivateAdminTool(args, sessionId) {
+    await loadAdminNotices();
+    let botId, sourceGroupId = "", sourceJob = null, ownerBot = null, callerKind = "owner", callerScopeObj = null, proposalId = "";
+    if (args.request_id !== void 0) {
+      if (typeof args.request_id !== "string" || !args.request_id.trim()) throw fault2("INVALID_ADMIN_NOTICE", "request_id \u65E0\u6548\u3002");
+      ownerBot = controller.owner(args.request_id);
+      sourceJob = await ownerBot.forCaller(args.request_id, sessionId);
+      if (ownerBot.chatType(sourceJob) !== "group") throw fault2("INVALID_ADMIN_NOTICE", "\u79C1\u804A\u4EFB\u52A1\u901A\u77E5\u7BA1\u7406\u5458\u8BF7\u4F20 bot_id\uFF0C\u52FF\u4F20\u79C1\u804A request_id\u3002");
+      callerKind = "group";
+      botId = ownerBot.host.botId || "bot1";
+      sourceGroupId = sourceJob.groupId || "";
+      if (args.bot_id !== void 0 && args.bot_id !== botId) throw fault2("QUESTION_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u4EC5\u53EF\u5411\u672C\u673A\u5668\u4EBA\u7684\u9501\u5B9A\u79C1\u804A\u7BA1\u7406\u5458\u53D1\u9001\u63D0\u9192\u3002");
+      proposalId = typeof args.proposal_id === "string" ? args.proposal_id.trim() : "";
+      if (!ADMIN_NOTICE_PROPOSAL_RE.test(proposalId)) throw fault2("INVALID_ADMIN_NOTICE", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u53D1\u9001\u79C1\u804A\u63D0\u9192\u5FC5\u987B\u63D0\u4F9B\u5DF2\u51BB\u7ED3\u7684 proposal_id\uFF08\u683C\u5F0F REQ-YYYYMMDD-NN\uFF09\u3002");
+    } else {
+      callerScopeObj = await callerScope(sessionId);
+      callerKind = callerScopeObj.kind;
+      if (!["owner", "private-admin"].includes(callerKind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u53D1\u9001\u79C1\u804A\u63D0\u9192\u5FC5\u987B\u4F20\u5165\u539F\u95EE\u9898 request_id \u4E0E proposal_id\u3002");
+      if (callerKind === "private-admin") {
+        await assertPrivateAdminActive(callerScopeObj);
+        botId = args.bot_id === void 0 ? callerScopeObj.botId : args.bot_id;
+        if (botId !== callerScopeObj.botId) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u901A\u8FC7\u672C\u673A\u5668\u4EBA\u53D1\u9001\u63D0\u9192\u3002");
+      } else {
+        botId = args.bot_id;
+        if (!BOT_IDS.includes(botId)) throw fault2("BOT_CONFIG_INVALID", "\u8BF7\u6307\u5B9A\u6709\u6548\u7684 bot_id\u3002");
+      }
+      if (args.proposal_id !== void 0) {
+        proposalId = typeof args.proposal_id === "string" ? args.proposal_id.trim() : "";
+        if (proposalId && !ADMIN_NOTICE_PROPOSAL_RE.test(proposalId)) throw fault2("INVALID_ADMIN_NOTICE", "proposal_id \u683C\u5F0F\u65E0\u6548\u3002");
+      }
+    }
+    const requestKey = typeof args.request_key === "string" ? args.request_key.trim() : "";
+    if (!ADMIN_NOTICE_KEY_RE.test(requestKey)) throw fault2("INVALID_ADMIN_NOTICE", "request_key \u987B\u4E3A 1 \u5230 80 \u4F4D\u5B57\u6BCD\u3001\u6570\u5B57\u3001\u4E0B\u5212\u7EBF\u6216\u77ED\u6A2A\u7EBF\u3002");
+    const text = typeof args.text === "string" ? args.text.trim() : "";
+    if (!text || text.length > 600 || ADMIN_NOTICE_AT_RE.test(text)) throw fault2("INVALID_ADMIN_NOTICE", "text \u987B\u4E3A 1 \u5230 600 \u5B57\u7EAF\u6587\u672C\u63D0\u9192\uFF0C\u4E14\u4E0D\u80FD\u5305\u542B @ \u6807\u7B7E\u3002");
+    const resolveAndVerifyTarget = async (expectedUserId = null, expectedEpoch = null) => {
+      const botCfg = controller.config.bots.find((b) => b.id === botId);
+      if (!botCfg || !botCfg.enabled) throw fault2("QQ_NOT_CONNECTED", "\u76EE\u6807\u673A\u5668\u4EBA\u672A\u542F\u7528\uFF0C\u672A\u53D1\u9001\u79C1\u804A\u63D0\u9192\u3002");
+      if (botCfg.privateChat?.enabled !== true) throw fault2("PRIVATE_CHAT_DISABLED", "\u76EE\u6807\u673A\u5668\u4EBA\u672A\u5F00\u542F\u79C1\u804A Admin\uFF0C\u65E0\u6CD5\u53D1\u9001\u79C1\u804A\u63D0\u9192\u3002");
+      const admins = effectivePrivateAdminOpenids(botCfg.privateChat);
+      if (admins.length !== 1) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A\u63D0\u9192\u4EC5\u652F\u6301\u552F\u4E00\u9501\u5B9A\u7684\u79C1\u804A\u7BA1\u7406\u5458\uFF0C\u5F53\u524D\u767D\u540D\u5355\u4EBA\u6570\u4E0D\u4E3A 1\uFF0C\u5DF2\u62D2\u7EDD\u53D1\u9001\u3002");
+      const targetUserId = admins[0];
+      if (expectedUserId && targetUserId !== expectedUserId) throw fault2("PRIVATE_ADMIN_REVOKED", "\u79C1\u804A\u7BA1\u7406\u5458\u767D\u540D\u5355\u5728\u53D1\u9001\u524D\u53D1\u751F\u53D8\u66F4\uFF0C\u5DF2\u505C\u6B62\u53D1\u9001\u3002");
+      const conn = connectionScopes.get(botId);
+      const bridge = controller.controllers.get(botId);
+      if (!conn || !bridge || bridge.connection !== "connected" || conn.appId !== botCfg.appId || !!conn.sandbox !== !!botCfg.sandbox) {
+        throw fault2("QQ_NOT_CONNECTED", "\u6240\u9009\u673A\u5668\u4EBA\u5F53\u524D\u672A\u8FDE\u63A5\uFF0C\u672A\u53D1\u9001\u79C1\u804A\u63D0\u9192\u3002");
+      }
+      if (expectedEpoch !== null && conn.epoch !== expectedEpoch) throw fault2("QQ_NOT_CONNECTED", "\u673A\u5668\u4EBA\u8FDE\u63A5\u4F1A\u8BDD\u5728\u53D1\u9001\u524D\u5DF2\u91CD\u5EFA\uFF0C\u5DF2\u505C\u6B62\u53D1\u9001\u3002");
+      if (callerKind === "group") {
+        if (!ownerBot.matches(sourceJob) || sourceJob.finalEligible !== true || sourceJob.state === "cancelled" || sourceJob.state === "failed") {
+          throw fault2("CONFIG_CHANGED", "\u539F\u7FA4\u8BF7\u6C42\u5DF2\u5931\u6548\u3001\u64A4\u6743\u6216\u673A\u5668\u4EBA\u914D\u7F6E\u5DF2\u53D8\u66F4\uFF0C\u7981\u6B62\u53D1\u9001\u79C1\u804A\u63D0\u9192\u3002");
+        }
+        const groupCfg = botCfg.groups?.find((g) => g.groupOpenid === sourceGroupId);
+        if (!groupCfg || !groupCfg.projectId || sourceJob.projectId && groupCfg.projectId !== sourceJob.projectId) {
+          throw fault2("CONFIG_CHANGED", "\u539F\u7B56\u5212\u7FA4\u9879\u76EE\u7ED1\u5B9A\u5DF2\u53D8\u66F4\u6216\u53D6\u6D88\uFF0C\u7981\u6B62\u53D1\u9001\u79C1\u804A\u63D0\u9192\u3002");
+        }
+        return { botCfg, groupCfg, conn, targetUserId };
+      }
+      if (callerKind === "private-admin") await assertPrivateAdminActive(callerScopeObj);
+      return { botCfg, groupCfg: null, conn, targetUserId };
+    };
+    const verifyFrozenProposal = async (groupCfg, expectedSnap = null) => {
+      let docRes;
+      try {
+        docRes = await cindy.node.request({ method: "doc/list", params: { projects: [{ projectId: groupCfg.projectId, groupLabel: groupCfg.label || "" }], query: proposalId }, timeoutMs: 1e4 });
+      } catch {
+        docRes = null;
+      }
+      const matched = docRes?.ok && Array.isArray(docRes.result?.items) ? docRes.result.items.find((it) => it && it.id === proposalId) : null;
+      if (!matched || matched.status !== "\u7B49\u5F85\u7A0B\u5E8F\u786E\u8BA4") {
+        throw fault2("ADMIN_NOTICE_FORBIDDEN", "\u4EC5\u5F53\u672C\u7FA4\u7ED1\u5B9A\u9879\u76EE\u7684\u9700\u6C42\u5355\u5DF2\u51BB\u7ED3\u4E3A\u300C\u7B49\u5F85\u7A0B\u5E8F\u786E\u8BA4\u300D\u65F6\u624D\u53EF\u53D1\u9001\u79C1\u804A\u63D0\u9192\u3002");
+      }
+      const snap = { version: matched.version || "", updatedAt: matched.updatedAt || "" };
+      if (expectedSnap && (snap.version !== expectedSnap.version || snap.updatedAt !== expectedSnap.updatedAt)) {
+        throw fault2("ADMIN_NOTICE_FORBIDDEN", "\u9700\u6C42\u51BB\u7ED3\u72B6\u6001\u5728\u53D1\u9001\u524D\u5DF2\u53D1\u751F\u53D8\u5316\uFF0C\u5DF2\u505C\u6B62\u53D1\u9001\u79C1\u804A\u63D0\u9192\u3002");
+      }
+      return snap;
+    };
+    const pre = await resolveAndVerifyTarget();
+    const frozenSnap = callerKind === "group" ? await verifyFrozenProposal(pre.groupCfg) : null;
+    const scopeKey = adminNoticeScopeKey({ botId, appId: pre.conn.appId, sandbox: pre.conn.sandbox, sourceGroupId, requestKey });
+    const workerRequestId = "notice:" + await sha256Hex(scopeKey);
+    const existing = adminNoticeRecords.get(scopeKey);
+    const formatResult = (deduplicated, rec) => callerKind === "group" ? { ok: true, deduplicated, bot_id: botId, proposal_id: proposalId, request_key: requestKey, message_id: rec.messageId, ...rec.timestamp ? { timestamp: rec.timestamp } : {} } : { ok: true, deduplicated, bot_id: botId, user_openid: rec.userId, ...proposalId ? { proposal_id: proposalId } : {}, request_key: requestKey, message_id: rec.messageId, ...rec.timestamp ? { timestamp: rec.timestamp } : {} };
+    if (existing && (existing.createdAt > Date.now() - ADMIN_NOTICE_RETENTION_MS || existing.state === "sending" || existing.state === "uncertain")) {
+      if (existing.userId !== pre.targetUserId || existing.text !== text || (existing.proposalId || "") !== (proposalId || "")) {
+        throw fault2("ADMIN_NOTICE_CONFLICT", "\u540C\u4E00 request_key \u5DF2\u7528\u4E8E\u4E0D\u540C\u5185\u5BB9\u7684\u79C1\u804A\u63D0\u9192\u3002");
+      }
+      if (existing.state === "sent") return formatResult(true, existing);
+      if (existing.state === "uncertain" || existing.state === "sending") {
+        throw fault2("QQ_SEND_UNCERTAIN", "\u8BE5\u63D0\u9192\u7F16\u53F7\u6B64\u524D\u53D1\u9001\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6838\u5B9E\u79C1\u804A\u8BB0\u5F55\uFF0C\u4E0D\u8981\u6362\u7F16\u53F7\u91CD\u53D1\u3002");
+      }
+      if (existing.state === "failed") {
+        const prevCode = existing.code || "QQ_REQUEST_FAILED";
+        throw fault2(prevCode, adminNoticeErrorMessage(prevCode));
+      }
+    }
+    if (callerKind === "group") {
+      for (const rec of adminNoticeRecords.values()) {
+        if (rec.sourceRequestId && rec.sourceRequestId === sourceJob.id) {
+          throw fault2("ADMIN_NOTICE_CONFLICT", "\u540C\u4E00\u7FA4\u8BF7\u6C42\u4EC5\u5141\u8BB8\u53D1\u8D77\u4E00\u6B21\u79C1\u804A\u63D0\u9192\uFF08\u5931\u8D25\u540E\u4E0D\u5F97\u6362\u7F16\u53F7\u91CD\u53D1\uFF09\uFF0C\u8BF7\u590D\u7528\u539F request_key \u6838\u5BF9\u72B6\u6001\u3002");
+        }
+      }
+    }
+    if (adminNoticeRecords.size >= ADMIN_NOTICE_MAX_RECORDS) {
+      const cutoff = Date.now() - ADMIN_NOTICE_RETENTION_MS;
+      for (const [k, v] of adminNoticeRecords) if (v.createdAt <= cutoff && v.state !== "sending" && v.state !== "uncertain") adminNoticeRecords.delete(k);
+      if (adminNoticeRecords.size >= ADMIN_NOTICE_MAX_RECORDS) {
+        throw fault2("ADMIN_NOTICE_INBOX_FULL", "\u79C1\u804A\u63D0\u9192\u6301\u4E45\u8BB0\u5F55\u5DF2\u8FBE\u4E0A\u9650\uFF0C\u672A\u6DD8\u6C70\u672A\u8FC7\u671F\u8BB0\u5F55\uFF0C\u5DF2\u505C\u6B62\u53D1\u9001\u3002");
+      }
+    }
+    const record = {
+      requestKey,
+      botId,
+      appId: pre.conn.appId,
+      sandbox: !!pre.conn.sandbox,
+      userId: pre.targetUserId,
+      sourceGroupId,
+      sourceRequestId: sourceJob?.id || "",
+      proposalId,
+      text,
+      createdAt: Date.now(),
+      state: "sending"
+    };
+    adminNoticeRecords.set(scopeKey, record);
+    try {
+      await saveAdminNotices();
+    } catch (saveErr) {
+      adminNoticeRecords.delete(scopeKey);
+      throw saveErr;
+    }
+    try {
+      if (callerKind === "group") await verifyFrozenProposal(pre.groupCfg, frozenSnap);
+      await resolveAndVerifyTarget(pre.targetUserId, pre.conn.epoch);
+    } catch (err) {
+      record.state = "failed";
+      record.code = err.code || "CONFIG_CHANGED";
+      try {
+        await saveAdminNotices();
+      } catch {
+      }
+      throw err;
+    }
+    let res;
+    try {
+      res = await cindy.node.request({
+        method: "qq/send-private-notice",
+        params: { botId, appId: pre.conn.appId, sandbox: !!pre.conn.sandbox, epoch: pre.conn.epoch, userId: pre.targetUserId, text, requestId: workerRequestId },
+        timeoutMs: 3e4
+      });
+    } catch {
+      record.state = "uncertain";
+      record.code = "QQ_SEND_UNCERTAIN";
+      try {
+        await saveAdminNotices();
+      } catch {
+      }
+      throw fault2("QQ_SEND_UNCERTAIN", adminNoticeErrorMessage("QQ_SEND_UNCERTAIN"));
+    }
+    if (!res?.ok) {
+      const code = res?.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : /^(QQ_NOT_CONNECTED|INVALID_ADMIN_NOTICE|ADMIN_NOTICE_CONFLICT|ADMIN_NOTICE_INBOX_FULL|QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(res?.message || "") ? res.message : "QQ_SEND_UNCERTAIN";
+      record.state = code === "QQ_SEND_UNCERTAIN" ? "uncertain" : "failed";
+      record.code = code;
+      try {
+        await saveAdminNotices();
+      } catch {
+      }
+      throw fault2(code, adminNoticeErrorMessage(code));
+    }
+    if (res.result?.sent !== true || typeof res.result?.messageId !== "string" || !res.result.messageId.trim()) {
+      record.state = "uncertain";
+      record.code = "QQ_SEND_UNCERTAIN";
+      try {
+        await saveAdminNotices();
+      } catch {
+      }
+      throw fault2("QQ_SEND_UNCERTAIN", adminNoticeErrorMessage("QQ_SEND_UNCERTAIN"));
+    }
+    record.state = "sent";
+    record.messageId = res.result.messageId.trim();
+    if (typeof res.result?.timestamp === "string" && res.result.timestamp) record.timestamp = res.result.timestamp;
+    try {
+      await saveAdminNotices();
+    } catch {
+    }
+    return formatResult(false, record);
+  }
   var bootError = null;
   var checkedAt = null;
   var proactiveError = null;
@@ -4667,6 +5017,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       else if (msg.tool === "publish_lan_file") result = await publishLanFileTool(args, args.session_context?.session_id, msg.callId);
       else if (msg.tool === "list_lan_files") result = await listLanFilesTool(args, args.session_context?.session_id);
       else if (msg.tool === "delete_lan_file") result = await deleteLanFileTool(args, args.session_context?.session_id);
+      else if (msg.tool === "notify_private_admin") result = await notifyPrivateAdminTool(args, args.session_context?.session_id);
       else throw fault2("UNKNOWN_TOOL", "\u4E0D\u652F\u6301\u7684\u5DE5\u5177\u3002");
       await cindy.send({ type: "tool-result", callId: msg.callId, ok: true, result });
     } catch (error2) {

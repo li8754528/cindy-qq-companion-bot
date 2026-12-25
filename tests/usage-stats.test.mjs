@@ -10,14 +10,14 @@ const privateConfig = (patch = {}) => {
   const cfg = structuredClone(configuration);
   cfg.bots[0].groups[0].label = '玩家一服';
   cfg.bots[0].groups[1].label = '二服交流';
-  cfg.bots[0].privateChat = { enabled: true, projectId: 'C:/private', route: privateRoute, allowSendImages: true, allowSendFiles: true, adminOpenids: [], ...patch };
+  cfg.bots[0].privateChat = { enabled: true, projectId: 'C:/private', route: privateRoute, allowSendImages: true, allowSendFiles: true, adminOpenids: ['admin-1'], ...patch };
   return cfg;
 };
 const submissions = h => h.calls.filter(c => c.kind === 'project' || c.kind === 'target-task' || c.kind === 'task' || c.kind === 'create');
 const commandReplies = h => h.calls.filter(c => c.kind === 'node' && c.req.method === 'qq/command-reply').map(c => c.req.params);
 const dm = (h, messageId, text, extra = {}) => h.notify('qq/message', {
   botId: 'bot1', appId: '12345', kind: 'c2c', rawEventType: 'C2C_MESSAGE_CREATE',
-  messageId, senderId: 'admin-1', timestamp: new Date(h.clock.now).toISOString(), text, ...extra,
+  messageId, senderId: '772942C8F9863DACC365E4C47F32DAE7', timestamp: new Date(h.clock.now).toISOString(), text, ...extra,
 });
 
 test('group member /usage shows only own daily, monthly and total tokens with zero AI calls and zero model/provider/harness leakage', async () => {
@@ -417,11 +417,11 @@ test('BridgeController cancels group and private command replies without observi
   const entered2 = new Promise(r => saveEntered = r);
   const p2 = ctrl.receive({
     appId: '12345', sandbox: false, epoch: ctrl.connectionEpoch, kind: 'c2c',
-    rawEventType: 'C2C_MESSAGE_CREATE', senderId: 'admin1', messageId: 'dm1',
+    rawEventType: 'C2C_MESSAGE_CREATE', senderId: '772942C8F9863DACC365E4C47F32DAE7', messageId: 'dm1',
     timestamp: new Date(1_700_000_000_000).toISOString(), text: '/name g1 u1 备注',
   });
   await entered2;
-  const reconf2 = ctrl.configure({ ...baseCfg, privateChat: { ...baseCfg.privateChat, adminOpenids: ['other'] } });
+  const reconf2 = ctrl.configure({ ...baseCfg, privateChat: { ...baseCfg.privateChat, enabled: false } });
   release2();
   await Promise.all([p2, reconf2]);
   assert.equal(nodeCalls.filter(c => c.method === 'qq/command-reply').length, 0);

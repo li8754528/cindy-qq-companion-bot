@@ -402,6 +402,78 @@ export class QQClientBridge {
     }
   }
 
+  async sendPrivateNotice(params) {
+    if (!this.client || this.appId !== params.appId || this.connectionState !== "connected" || params.epoch !== this.epoch || !!params.sandbox !== !!this.sandbox) {
+      throw fault("QQ_NOT_CONNECTED", "所选机器人连接不可用，未发送私聊提醒。");
+    }
+    if (![params.userId, params.requestId].every(x => typeof x === "string" && x.length > 0 && x.length <= 160) || typeof params.text !== "string") {
+      throw fault("INVALID_ADMIN_NOTICE", "私聊提醒参数无效。");
+    }
+    const text = params.text.trim();
+    if (!text || text.length > 600 || QQ_AT_TAG_RE.test(text)) {
+      throw fault("INVALID_ADMIN_NOTICE", "私聊提醒正文须为 1 到 600 字纯文本，且不能包含 @ 标签。");
+    }
+    this.privateNoticeInFlight ??= new Map();
+    this.privateNoticeSends ??= new Map();
+    const sandbox = !!this.sandbox;
+    const live = this.privateNoticeInFlight.get(params.requestId);
+    if (live) {
+      if (live.appId !== params.appId || live.sandbox !== sandbox || live.userId !== params.userId || live.text !== text) {
+        throw fault("ADMIN_NOTICE_CONFLICT", "同一私聊提醒编号已有不同内容。");
+      }
+      throw fault("QQ_SEND_UNCERTAIN", "私聊提醒正在发送或结果不确定，请核实后再决定。");
+    }
+    const old = this.privateNoticeSends.get(params.requestId);
+    if (old) {
+      if (old.appId !== params.appId || old.sandbox !== sandbox || old.userId !== params.userId || old.text !== text) {
+        throw fault("ADMIN_NOTICE_CONFLICT", "同一私聊提醒编号已有不同内容。");
+      }
+      if (old.result) return old.result;
+      if (old.rejectedCode) throw fault(old.rejectedCode, "QQ 拒绝私聊主动提醒，请检查配额或机器人权限。");
+      throw fault("QQ_SEND_UNCERTAIN", "私聊提醒结果不确定，请核实，不要换编号重发。");
+    }
+    if (this.privateNoticeSends.size + this.privateNoticeInFlight.size >= 200) {
+      for (const [k, v] of this.privateNoticeSends) {
+        if (v.result || v.rejectedCode) {
+          this.privateNoticeSends.delete(k);
+          if (this.privateNoticeSends.size + this.privateNoticeInFlight.size < 200) break;
+        }
+      }
+      if (this.privateNoticeSends.size + this.privateNoticeInFlight.size >= 200) {
+        throw fault("ADMIN_NOTICE_INBOX_FULL", "私聊提醒状态缓存已满，未淘汰未决记录，已停止发送。");
+      }
+    }
+    const bot = this.client, generation = this.generation;
+    const record = { appId: params.appId, sandbox, userId: params.userId, text };
+    this.privateNoticeInFlight.set(params.requestId, record);
+    try {
+      const result = await bot.sendText({ scope: "c2c", targetId: params.userId }, text);
+      if (this.client !== bot || generation !== this.generation || typeof result?.id !== "string" || !result.id || result.id.length > 512) {
+        throw fault("QQ_SEND_UNCERTAIN", "QQ 未确认私聊提醒发送。");
+      }
+      record.result = {
+        sent: true,
+        messageId: result.id,
+        ...(typeof result.timestamp === "string" ? { timestamp: result.timestamp } : {}),
+      };
+      return record.result;
+    } catch (error) {
+      if (error?.code === "QQ_SEND_UNCERTAIN") throw error;
+      const explicit = Number.isInteger(error?.httpStatus) && error.httpStatus >= 400 && error.httpStatus < 500;
+      if (explicit && this.client === bot && generation === this.generation) {
+        const code = Number.isSafeInteger(error.bizCode) && error.bizCode > 0 && error.bizCode < 1e10
+          ? "QQ_API_" + error.bizCode
+          : "QQ_HTTP_" + error.httpStatus;
+        record.rejectedCode = code;
+        throw fault(code, "QQ 拒绝私聊主动提醒，请检查配额或机器人权限。");
+      }
+      throw fault("QQ_SEND_UNCERTAIN", "私聊提醒发送结果不确定，请查看私聊，不要自动重发。");
+    } finally {
+      this.privateNoticeInFlight.delete(params.requestId);
+      this.privateNoticeSends.set(params.requestId, record);
+    }
+  }
+
   async acknowledge(params) {
     const {appId,sandbox,epoch,groupId,messageId,msgIdx,senderId}=params;
     if(!this.client||this.appId!==appId||this.connectionState!=='connected'||epoch!==this.epoch||!!sandbox!==!!this.sandbox)

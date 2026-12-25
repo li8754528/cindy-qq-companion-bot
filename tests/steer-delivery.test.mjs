@@ -9,7 +9,7 @@ const jobs=async h=>(await h.tool('get_status',{session_context:{session_id:'own
 
 test('visible group and private followups skip redundant setModel when task route is unchanged, and sync when route drifts',async()=>{
   const config=structuredClone(configuration);
-  config.bots[0].privateChat={enabled:true,projectId:'C:/private',route:{...route,model:'private-model'},allowSendImages:true,allowSendFiles:true,adminOpenids:[]};
+  config.bots[0].privateChat={enabled:true,projectId:'C:/private',route:{...route,model:'private-model'},allowSendImages:true,allowSendFiles:true,adminOpenids:['admin-1']};
   const h=await runtime({config});
   const first=await h.receive('g-1','第一问');
   const second=await h.receive('g-2','追问',{hasAttachments:true,imageCount:1});
@@ -34,8 +34,8 @@ test('visible group and private followups skip redundant setModel when task rout
   assert.equal(h.calls.filter(c=>c.kind==='set-model'&&c.req.taskId===first.taskId).length,1);
   assert.equal((await h.reply(third,'同步后回答')).ok,true);
 
-  await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-1',senderId:'admin-1',timestamp:new Date(h.clock.now).toISOString(),text:'私聊1'});
-  await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-2',senderId:'admin-1',timestamp:new Date(h.clock.now).toISOString(),text:'私聊2'});
+  await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-1',senderId:'772942C8F9863DACC365E4C47F32DAE7',timestamp:new Date(h.clock.now).toISOString(),text:'私聊1'});
+  await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-2',senderId:'772942C8F9863DACC365E4C47F32DAE7',timestamp:new Date(h.clock.now).toISOString(),text:'私聊2'});
   const dmSteer=h.calls.findLast(c=>c.kind==='target-task');
   assert.equal(dmSteer.req.delivery,'steer');
   assert.equal(dmSteer.req.route,undefined);

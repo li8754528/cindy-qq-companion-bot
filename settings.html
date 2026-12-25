@@ -148,11 +148,11 @@
       <div class="form-grid">
         <label>私聊项目<select id="private-project"></select></label>
         <div class="field">私聊模型与推理强度<button id="private-model">选择私聊模型与推理强度</button></div>
-        <label class="wide">Admin user_openid 白名单（逗号或换行分隔，最多 40 人）
-          <textarea id="private-admins" rows="3" placeholder="留空表示所有私聊用户，非空时严格匹配"></textarea>
+        <label class="wide">Admin user_openid 白名单（插件已硬锁定仅唯一主人 772942C8F9863DACC365E4C47F32DAE7 可私聊）
+          <textarea id="private-admins" rows="3" placeholder="插件层已硬锁定唯一主人账号，其他任何私聊均静默无响应"></textarea>
         </label>
       </div>
-      <p class="muted">私聊默认关闭。开启后，白名单留空会授予所有私聊用户 Admin 权限。</p>
+      <p class="muted">私聊默认关闭。开启后仅插件硬锁定的唯一主人（owner）私聊会被转达与响应，其他任何用户私聊静默无响应。</p>
       <div class="section-heading">
         <div class="toggle-row">
           <label class="check"><input id="private-images" type="checkbox">允许私聊发送图片</label>

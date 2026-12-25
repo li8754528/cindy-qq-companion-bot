@@ -472,7 +472,7 @@ test("bundled runtime enforces per-group isolation for publish_lan_file, list_la
     kind: "c2c",
     rawEventType: "C2C_MESSAGE_CREATE",
     messageId: "dm-admin-1",
-    senderId: "admin-1",
+    senderId: "772942C8F9863DACC365E4C47F32DAE7",
     timestamp: new Date(h.clock.now).toISOString(),
     text: "管理文件",
   });
@@ -925,7 +925,7 @@ test("End-to-end bundled runtime + QQClientBridge: persistent 40054010 never tri
   sentPayloads.length = 0;
   await h.notify("qq/message", {
     botId: "bot1", appId: "12345", kind: "c2c", rawEventType: "C2C_MESSAGE_CREATE",
-    messageId: "e2e-c2c-1", senderId: "admin-1", timestamp: new Date(h.clock.now).toISOString(), text: "发我链接",
+    messageId: "e2e-c2c-1", senderId: "772942C8F9863DACC365E4C47F32DAE7", timestamp: new Date(h.clock.now).toISOString(), text: "发我链接",
   });
   const c2cJob = (await h.tool("get_status", { session_context: { session_id: "owner" } })).result.bots[0].jobs.find(j => j.chatType === "c2c");
   const rC2c = await h.reply(c2cJob, "http://10.0.0.8:18765/g/tok/f/1/a.xlsx");

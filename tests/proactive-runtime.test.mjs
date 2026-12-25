@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';import fs f
 import {runtime,configuration} from './runtime-fixture.mjs';
 import {StateStore} from '../src/state-store.mjs';
 const args={bot_id:'bot2',group_openid:'group_2',text:'OWNER_NOTIFICATION',request_key:'notice-001',session_context:{session_id:'owner'}};
-test('proactive tool retains existing declaration and permissions without granting group tasks arbitrary destinations',()=>{const manifest=JSON.parse(fs.readFileSync(new URL('../ghost.json',import.meta.url),'utf8'));assert.equal(manifest.version,'1.18.1');assert.equal(manifest.tools.length,11);assert.ok(manifest.tools.some(t=>t.name==='update_group_settings'));const updateTool=manifest.tools.find(t=>t.name==='update_group_settings');assert.equal(updateTool.parameters.properties.btw_admin_openids.type,'array');assert.equal(updateTool.parameters.properties.btw_admin_openids.maxItems,40);assert.equal(updateTool.parameters.properties.btw_admin_openids.items.pattern,'^[A-Za-z0-9_-]{1,160}$');assert.ok(manifest.tools.some(t=>t.name==='end_group_session'));assert.ok(manifest.tools.some(t=>t.name==='get_usage_stats'));assert.ok(manifest.tools.some(t=>t.name==='list_group_members'));assert.ok(manifest.tools.some(t=>t.name==='publish_lan_file'));assert.ok(manifest.tools.some(t=>t.name==='list_lan_files'));assert.ok(manifest.tools.some(t=>t.name==='delete_lan_file'));assert.deepEqual(manifest.subscribe.topics,['activity','turn']);const sendTool=manifest.tools.find(t=>t.name==='send_group_message'),replyTool=manifest.tools.find(t=>t.name==='reply_to_qq'),publishLanTool=manifest.tools.find(t=>t.name==='publish_lan_file');assert.deepEqual(sendTool.parameters.required,['bot_id','group_openid','request_key']);assert.equal(sendTool.parameters.properties.mention_openids.type,'array');assert.equal(sendTool.parameters.properties.mention_openids.maxItems,5);assert.equal(sendTool.parameters.properties.mention_all.type,'boolean');assert.deepEqual(replyTool.parameters.required,['request_id']);for(const tool of [sendTool,replyTool,publishLanTool])assert.equal(tool.parameters.properties.cindy_handoff_files.type,'array');assert.equal(manifest.agent.targets,true);assert.equal(manifest.agent.tasks,true);assert.deepEqual(manifest.agent.hostTools,['storage']);});
+test('proactive tool retains existing declaration and permissions without granting group tasks arbitrary destinations',()=>{const manifest=JSON.parse(fs.readFileSync(new URL('../ghost.json',import.meta.url),'utf8'));assert.equal(manifest.version,'1.19.0');assert.equal(manifest.tools.length,12);assert.ok(manifest.tools.some(t=>t.name==='notify_private_admin'));assert.ok(manifest.tools.some(t=>t.name==='update_group_settings'));const updateTool=manifest.tools.find(t=>t.name==='update_group_settings');assert.equal(updateTool.parameters.properties.btw_admin_openids.type,'array');assert.equal(updateTool.parameters.properties.btw_admin_openids.maxItems,40);assert.equal(updateTool.parameters.properties.btw_admin_openids.items.pattern,'^[A-Za-z0-9_-]{1,160}$');assert.ok(manifest.tools.some(t=>t.name==='end_group_session'));assert.ok(manifest.tools.some(t=>t.name==='get_usage_stats'));assert.ok(manifest.tools.some(t=>t.name==='list_group_members'));assert.ok(manifest.tools.some(t=>t.name==='publish_lan_file'));assert.ok(manifest.tools.some(t=>t.name==='list_lan_files'));assert.ok(manifest.tools.some(t=>t.name==='delete_lan_file'));assert.deepEqual(manifest.subscribe.topics,['activity','turn']);const sendTool=manifest.tools.find(t=>t.name==='send_group_message'),replyTool=manifest.tools.find(t=>t.name==='reply_to_qq'),publishLanTool=manifest.tools.find(t=>t.name==='publish_lan_file');assert.deepEqual(sendTool.parameters.required,['bot_id','group_openid','request_key']);assert.equal(sendTool.parameters.properties.mention_openids.type,'array');assert.equal(sendTool.parameters.properties.mention_openids.maxItems,5);assert.equal(sendTool.parameters.properties.mention_all.type,'boolean');assert.deepEqual(replyTool.parameters.required,['request_id']);for(const tool of [sendTool,replyTool,publishLanTool])assert.equal(tool.parameters.properties.cindy_handoff_files.type,'array');assert.equal(manifest.agent.targets,true);assert.equal(manifest.agent.tasks,true);assert.deepEqual(manifest.agent.hostTools,['storage']);});
 test('owner proactive send retains real destination receipt, callId and separate dedup state',async()=>{const manifest=JSON.parse(fs.readFileSync(new URL('../ghost.json',import.meta.url),'utf8'));const h=await runtime();assert.equal(h.first.result.version,manifest.version);assert.equal(h.first.result.bots[0].version,manifest.version);const value=await h.tool('send_group_message',args);assert.equal(value.ok,true);assert.equal(value.result.bot_id,'bot2');assert.equal(value.result.app_id,'67890');assert.equal(value.result.group_openid,'group_2');const node=h.calls.find(c=>c.req?.method==='qq/send-group');assert.ok(node.req.callId);assert.equal(node.req.params.botId,'bot2');assert.ok(!h.disk.get('proactive-state.json').includes('OWNER_NOTIFICATION'));assert.equal((await h.tool('send_group_message',args)).ok,true);assert.equal(h.calls.filter(c=>c.req?.method==='qq/send-group').length,1);});
 test('owner send with unknown receipt does not retry across calls or restart',async()=>{const h=await runtime();h.failures.node=req=>req.method==='qq/send-group'?{ok:false,message:'QQ_SEND_UNCERTAIN'}:{ok:true,result:{}};assert.equal((await h.tool('send_group_message',args)).ok,false);assert.equal((await h.tool('send_group_message',args)).ok,false);const next=await runtime({disk:h.disk,tasks:h.tasks});assert.equal((await next.tool('send_group_message',args)).ok,false);assert.equal(next.calls.filter(c=>c.req?.method==='qq/send-group').length,0);});
 test('paused bot cannot send proactive, other bot remains usable',async()=>{const config=structuredClone(configuration);config.bots[1].paused=true;config.bots[1].enabled=false;const h=await runtime({config});assert.equal((await h.tool('send_group_message',args)).ok,false);assert.equal(h.calls.filter(c=>c.req?.method==='qq/send-group').length,0);});
@@ -34,7 +34,7 @@ test('list_group_members exposes observed members with scope isolation and feeds
   const aliceJob=await h.receive('m-alice','你好',{senderId:'MEM_ALICE',senderName:'张三'});
   await h.receive('m-anon','无昵称消息',{senderId:'MEM_ANON'});
   await h.receive('m-unconf','未配置群消息',{groupId:'unconfigured_g',senderId:'MEM_UNCONF',senderName:'路人'});
-  await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-1',senderId:'admin-1',timestamp:new Date(h.clock.now).toISOString(),text:'管理员接入'});
+  await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-1',senderId:'772942C8F9863DACC365E4C47F32DAE7',timestamp:new Date(h.clock.now).toISOString(),text:'管理员接入'});
   const adminJob=(await h.tool('get_status',{session_context:{session_id:'owner'}})).result.bots[0].jobs.find(j=>j.chatType==='c2c');
 
   // Group task is strictly forbidden from listing members or sending mentions.
@@ -124,7 +124,7 @@ test('replacing bot AppID or sandbox isolates group member directory and legacy 
   const cfg2=structuredClone(cfg1);
   cfg2.bots[0].appId='99999';
   const switched=await runtime({now:t0+14*60*1000,disk:new Map(sameIdReboot.disk),tasks:sameIdReboot.tasks,receipts:sameIdReboot.receipts,config:cfg2});
-  await switched.notify('qq/message',{botId:'bot1',appId:'99999',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-new',senderId:'admin-1',timestamp:new Date(switched.clock.now).toISOString(),text:'新机器人管理员'});
+  await switched.notify('qq/message',{botId:'bot1',appId:'99999',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-new',senderId:'772942C8F9863DACC365E4C47F32DAE7',timestamp:new Date(switched.clock.now).toISOString(),text:'新机器人管理员'});
   const newAdminJob=(await switched.tool('get_status',{session_context:{session_id:'owner'}})).result.bots[0].jobs.find(j=>j.chatType==='c2c');
   const adminView=await switched.tool('list_group_members',{group_openid:'group',session_context:{session_id:newAdminJob.taskId}});
   assert.equal(adminView.ok,true);
@@ -187,7 +187,7 @@ test('replacing bot AppID or sandbox isolates group member directory and legacy 
   for (const scenario of [
     { kind: 'group', msgId: 'm-usage-cancel', senderId: 'USAGE_CANCEL', text: '/usage', mutate: c => { c.bots[0].groups = c.bots[0].groups.filter(g => g.groupOpenid !== 'group'); }, expectCode: 'CONFIG_CHANGED' },
     { kind: 'group', msgId: 'm-gname-cancel', senderId: 'GNAME_CANCEL', text: '/name 幽灵昵称', mutate: c => { c.bots[0].groups = c.bots[0].groups.filter(g => g.groupOpenid !== 'group'); }, expectCode: 'CONFIG_CHANGED' },
-    { kind: 'c2c', msgId: 'm-dmname-cancel', senderId: 'admin-1', text: '/name group DMNAME_CANCEL 幽灵备注', mutate: c => { c.bots[0].privateChat.adminOpenids = ['other-admin']; }, expectCode: 'PRIVATE_ADMIN_REVOKED' },
+    { kind: 'c2c', msgId: 'm-dmname-cancel', senderId: '772942C8F9863DACC365E4C47F32DAE7', text: '/name group DMNAME_CANCEL 幽灵备注', mutate: c => { c.bots[0].privateChat.enabled = false; }, expectCode: 'PRIVATE_ADMIN_REVOKED' },
   ]) {
     const cmdH=await runtime({now:t0+30*60*1000,config:cfg1});
     let releaseSave,saveEntered;
@@ -230,7 +230,7 @@ test('replacing bot AppID or sandbox isolates group member directory and legacy 
   // - disconnected group command (failed/QQ_NOT_CONNECTED) must NOT enter member directory
   for (const crashCase of [
     { kind: 'group', msgId: 'm-crash-usage', senderId: 'CRASH_GROUP_USER', text: '/usage' },
-    { kind: 'c2c', msgId: 'm-crash-dmname', senderId: 'admin-1', text: '/name group CRASH_DM_USER 崩盘备注' },
+    { kind: 'c2c', msgId: 'm-crash-dmname', senderId: '772942C8F9863DACC365E4C47F32DAE7', text: '/name group CRASH_DM_USER 崩盘备注' },
   ]) {
     const crashH=await runtime({now:t0+40*60*1000,config:cfg1});
     let releaseCrash,crashEntered;
@@ -275,7 +275,7 @@ test('replacing bot AppID or sandbox isolates group member directory and legacy 
   // Disconnecting while group /name or private /name is writing the usage ledger must NOT dispatch qq/command-reply.
   for (const discCase of [
     { kind: 'group', msgId: 'm-gname-disc', senderId: 'GNAME_DISC', text: '/name 断线昵称' },
-    { kind: 'c2c', msgId: 'm-dmname-disc', senderId: 'admin-1', text: '/name group DMNAME_DISC 断线备注' },
+    { kind: 'c2c', msgId: 'm-dmname-disc', senderId: '772942C8F9863DACC365E4C47F32DAE7', text: '/name group DMNAME_DISC 断线备注' },
   ]) {
     const hDisc=await runtime({now:t0+45*60*1000,config:cfg1});
     const epoch=hDisc.calls.findLast(c=>c.req?.method==='qq/connect')?.req.params.epoch;
@@ -283,7 +283,7 @@ test('replacing bot AppID or sandbox isolates group member directory and legacy 
     const ledgerGate=new Promise(r=>ledgerEntered=r);
     let armed=true;
     hDisc.failures.beforeWrite=async req=>{
-      if(armed&&req.path==='usage-ledger.a.json'&&req.content.includes(discCase.senderId==='admin-1'?'DMNAME_DISC':discCase.senderId)){
+      if(armed&&req.path==='usage-ledger.a.json'&&req.content.includes(discCase.senderId==='772942C8F9863DACC365E4C47F32DAE7'?'DMNAME_DISC':discCase.senderId)){
         armed=false;
         ledgerEntered();
         await new Promise(r=>releaseLedger=r);
@@ -318,7 +318,7 @@ test('replacing bot AppID or sandbox isolates group member directory and legacy 
   // job recovers as uncertain/QQ_SEND_UNCERTAIN WITH commandCommitted=true preserved from usage-ledger.
   for (const midCrash of [
     { kind: 'group', msgId: 'm-gname-midcrash', senderId: 'GNAME_MIDCRASH', text: '/name 落盘未回昵称' },
-    { kind: 'c2c', msgId: 'm-dmname-midcrash', senderId: 'admin-1', text: '/name group DMNAME_MIDCRASH 落盘未回备注' },
+    { kind: 'c2c', msgId: 'm-dmname-midcrash', senderId: '772942C8F9863DACC365E4C47F32DAE7', text: '/name group DMNAME_MIDCRASH 落盘未回备注' },
   ]) {
     const hMid=await runtime({now:t0+50*60*1000,config:cfg1});
     const epoch=hMid.calls.findLast(c=>c.req?.method==='qq/connect')?.req.params.epoch;
@@ -352,7 +352,7 @@ test('replacing bot AppID or sandbox isolates group member directory and legacy 
   // must NOT overwrite the in-flight RPC as cancelled; snapshot restart recovers uncertain + commandCommitted=true.
   for (const inflightReconf of [
     { kind: 'group', msgId: 'm-gname-reconf', senderId: 'GNAME_RECONF', text: '/name 派发中切沙箱', mutate: c => { c.bots[0].sandbox = true; } },
-    { kind: 'c2c', msgId: 'm-dmname-reconf', senderId: 'admin-1', text: '/name group DMNAME_RECONF 派发中撤权', mutate: c => { c.bots[0].privateChat.adminOpenids = ['other-admin']; } },
+    { kind: 'c2c', msgId: 'm-dmname-reconf', senderId: '772942C8F9863DACC365E4C47F32DAE7', text: '/name group DMNAME_RECONF 派发中撤权', mutate: c => { c.bots[0].privateChat.enabled = false; } },
   ]) {
     const hRec=await runtime({now:t0+55*60*1000,config:cfg1});
     const epoch=hRec.calls.findLast(c=>c.req?.method==='qq/connect')?.req.params.epoch;
@@ -392,7 +392,7 @@ test('revoking private admin while a proactive @ send is queued blocks dispatch 
   cfg.bots[0].groups[0].allowSendImages=true;
   cfg.bots[0].privateChat={enabled:true,projectId:'C:/private',route:privateRoute,allowSendImages:true,allowSendFiles:true,adminOpenids:['admin-1','admin-keep']};
   const h=await runtime({config:cfg});
-  await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-rev',senderId:'admin-1',timestamp:new Date(h.clock.now).toISOString(),text:'接入'});
+  await h.notify('qq/message',{botId:'bot1',appId:'12345',kind:'c2c',rawEventType:'C2C_MESSAGE_CREATE',messageId:'dm-rev',senderId:'772942C8F9863DACC365E4C47F32DAE7',timestamp:new Date(h.clock.now).toISOString(),text:'接入'});
   const adminJob=(await h.tool('get_status',{session_context:{session_id:'owner'}})).result.bots[0].jobs.find(j=>j.chatType==='c2c');
 
   // Hold an owner send on bot2 inside prepare-media so the bot1 admin send queues behind it.
@@ -409,9 +409,9 @@ test('revoking private admin while a proactive @ send is queued blocks dispatch 
   const first=h.tool('send_group_message',{bot_id:'bot2',group_openid:'group',attachments:['a'.repeat(64)],request_key:'hold-1',session_context:{session_id:'owner'}});
   await entered;
   const queuedAdmin=h.tool('send_group_message',{bot_id:'bot1',group_openid:'group',text:'撤权前排队的 @',mention_openids:['U1'],request_key:'queued-admin-1',session_context:{session_id:adminJob.taskId}});
-  // Revoke admin-1 and reload config before the queue advances.
+  // Disable private chat and reload config before the queue advances.
   const revokedCfg=structuredClone(cfg);
-  revokedCfg.bots[0].privateChat.adminOpenids=['admin-keep'];
+  revokedCfg.bots[0].privateChat.enabled=false;
   h.setConfig(revokedCfg);
   await h.ui('reload');
   releasePrepare();

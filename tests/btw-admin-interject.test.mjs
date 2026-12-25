@@ -513,9 +513,9 @@ test('update_group_settings btw_admin_openids validates and enforces owner/priva
   assert.equal(groupAttempt.errorCode, 'PROACTIVE_FORBIDDEN');
 
   // Private admin can update its own bot's configured group and sees btw_admin_openids in scoped status.
-  const cfg = btwConfig(['ADMIN_B'], c => { c.bots[0].privateChat = { enabled: true, projectId: 'C:/private', route: privateRoute, allowSendImages: true, allowSendFiles: true, adminOpenids: ['admin-1'] }; });
+  const cfg = btwConfig(['ADMIN_B'], c => { c.bots[0].privateChat = { enabled: true, projectId: 'C:/private', route: privateRoute, allowSendImages: true, allowSendFiles: true, adminOpenids: [] }; });
   const p = await runtime({ config: cfg });
-  await p.notify('qq/message', { botId: 'bot1', appId: '12345', kind: 'c2c', rawEventType: 'C2C_MESSAGE_CREATE', messageId: 'dm-1', senderId: 'admin-1', timestamp: new Date(p.clock.now).toISOString(), text: '私聊管理员' });
+  await p.notify('qq/message', { botId: 'bot1', appId: '12345', kind: 'c2c', rawEventType: 'C2C_MESSAGE_CREATE', messageId: 'dm-1', senderId: '772942C8F9863DACC365E4C47F32DAE7', timestamp: new Date(p.clock.now).toISOString(), text: '私聊管理员' });
   const adminJob = (await botJobs(p)).find(j => j.chatType === 'c2c');
   const adminUpdate = await p.tool('update_group_settings', { bot_id: 'bot1', group_openid: 'group', btw_admin_openids: ['ADMIN_X'], session_context: { session_id: adminJob.taskId } });
   assert.equal(adminUpdate.ok, true);

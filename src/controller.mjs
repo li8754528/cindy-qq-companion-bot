@@ -1,7 +1,7 @@
 import {groupsFrom,idleMinutesFrom,waitAttentionMinutesFrom,privateChatFrom,privateAdmin,groupBtwAdmin} from './config.mjs';
 import {lanDownloadAllowed,mediaErrorMessage,outboundCatalog,outboundPolicy,privateOutboundPolicy,preparedItems} from './attachments.mjs';
 import {bumpMap,MAX_RECENT_EVENTS,mergeGatewaySnapshots,sanitizeEventType,sanitizeReason} from './gateway-diagnostics.mjs';
-export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.18.1',TALK_IDLE_MS=2*60*60*1000;
+export const PLUGIN_ID='qq-companion-bot',PLUGIN_VERSION='1.19.0',TALK_IDLE_MS=2*60*60*1000;
 export const BTW_COMMAND_RE=/^\/btw(?:\s|$)/i;
 const PERIOD_ALIASES={day:'day',today:'day','日':'day','今日':'day',month:'month','月':'month','本月':'month',total:'total',all:'total','累计':'total','总':'total','总计':'total'};
 export function parseGroupLocalCommand(commandText){
@@ -10,6 +10,8 @@ export function parseGroupLocalCommand(commandText){
   if(/^\/(?:usage|tokens|用量)(?:\s|$)/i.test(text))return {kind:'usage-self'};
   if(/^\/(?:rank|ranking|排行|排行榜|stats|统计)(?:\s+.*)?$/i.test(text))return {kind:'usage-forbidden'};
   if(/^\/(?:files|downloads?|文件|下载)(?:\s+.*)?$/i.test(text))return {kind:'lan-files'};
+  const dm=/^\/(?:doc|docs|需求)(?:\s+(.*))?$/i.exec(text);
+  if(dm)return {kind:'doc-list',query:(dm[1]||'').trim()};
   const m=/^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
   if(m)return {kind:'set-self-name',rawName:(m[1]||'').trim()};
   return null;
@@ -28,6 +30,8 @@ export function parseAdminLocalCommand(rawText){
     if(last)return {kind:'rank',period:last,groupQuery:parts.slice(0,-1).join(' ').trim()};
     return {kind:'rank',period:'total',groupQuery:rest};
   }
+  m=/^\/(?:doc|docs|需求)(?:\s+(.*))?$/i.exec(text);
+  if(m)return {kind:'doc-list',query:(m[1]||'').trim()};
   m=/^\/(?:name|alias|昵称)(?:\s+(.*))?$/i.exec(text);
   if(m)return {kind:'set-member-name',rawArgs:(m[1]||'').trim()};
   return null;
@@ -423,11 +427,14 @@ export class BridgeController {
       await this.acceptGroupBtw(m,{cfg,id,messageAt,commandText,imageCount,eventAppId,eventSandbox,cmdEpoch,stillCurrent,recordObserved,eventRawType:m.rawEventType});
       return;
     }
-    const localCmd=cfg?.projectId&&cfg.route&&!m.hasAttachments&&!imageCount?parseGroupLocalCommand(commandText):null;
+    const parsedGroupCmd=parseGroupLocalCommand(commandText);
+    const localCmd=parsedGroupCmd?.kind==='doc-list'
+      ?(cfg?.projectId?(m.hasAttachments||imageCount?{kind:'doc-invalid-media'}:parsedGroupCmd):null)
+      :(cfg?.projectId&&cfg.route&&!m.hasAttachments&&!imageCount?parsedGroupCmd:null);
     if(localCmd&&typeof this.host.handleGroupCommand==='function'){
-      const code=localCmd.kind==='usage-forbidden'?'USAGE_ADMIN_ONLY':localCmd.kind==='set-self-name'?'MEMBER_ALIAS_UPDATED':localCmd.kind==='lan-files'?'LAN_FILES_QUERY':'USAGE_QUERY';
+      const code=localCmd.kind==='usage-forbidden'?'USAGE_ADMIN_ONLY':localCmd.kind==='set-self-name'?'MEMBER_ALIAS_UPDATED':localCmd.kind==='lan-files'?'LAN_FILES_QUERY':localCmd.kind==='doc-list'||localCmd.kind==='doc-invalid-media'?'DOC_STATUS_QUERY':'USAGE_QUERY';
       const replySpec=await this.host.handleGroupCommand(localCmd,{groupId:m.groupId,groupLabel:cfg.label||'',senderId:m.senderId,commandId:id,identity:{appId:eventAppId,sandbox:eventSandbox}});
-      const groupStillConfigured=()=>{const latest=this.groupConfig(m.groupId);return !!latest?.projectId&&!!latest.route;};
+      const groupStillConfigured=()=>{const latest=this.groupConfig(m.groupId);return localCmd.kind==='doc-list'||localCmd.kind==='doc-invalid-media'?!!latest?.projectId:(!!latest?.projectId&&!!latest.route);};
       if(!stillCurrent()||!groupStillConfigured()){this.recordLocalFilter(m.rawEventType,'config_changed_mid_accept');this.changed();return;}
       const replyText=typeof replySpec==='string'?replySpec.trim():typeof replySpec?.text==='string'?replySpec.text.trim():'';
       const fallbackText=typeof replySpec==='object'&&typeof replySpec?.fallbackText==='string'?replySpec.fallbackText.trim():'';
@@ -502,9 +509,12 @@ export class BridgeController {
     if(this.jobs.length>=200){this.recordLocalFilter(m.rawEventType,'inbox_full');this.connectionCode='INBOX_FULL';this.changed();await this.save();return;}
     const pc=this.cfg.privateChat,rawText=typeof m.text==='string'?m.text.trim():'';
     const imageCount=Number.isInteger(m.imageCount)&&m.imageCount>0&&m.imageCount<=4?m.imageCount:0;
-    const localCmd=!m.hasAttachments&&!imageCount?parseAdminLocalCommand(rawText):null;
+    const parsedAdminCmd=parseAdminLocalCommand(rawText);
+    const localCmd=parsedAdminCmd?.kind==='doc-list'
+      ?(m.hasAttachments||imageCount?{kind:'doc-invalid-media'}:parsedAdminCmd)
+      :(!m.hasAttachments&&!imageCount?parsedAdminCmd:null);
     if(localCmd&&typeof this.host.handleAdminCommand==='function'){
-      const code=localCmd.kind==='set-member-name'?'MEMBER_ALIAS_UPDATED':'ADMIN_USAGE_QUERY';
+      const code=localCmd.kind==='set-member-name'?'MEMBER_ALIAS_UPDATED':localCmd.kind==='doc-list'||localCmd.kind==='doc-invalid-media'?'ADMIN_DOC_QUERY':'ADMIN_USAGE_QUERY';
       const replySpec=await this.host.handleAdminCommand(localCmd,{senderId:m.senderId,commandId:id,identity:{appId:eventAppId,sandbox:eventSandbox}});
       if(!stillCurrent()){this.recordLocalFilter(m.rawEventType,'config_changed_mid_accept');this.changed();return;}
       const replyText=typeof replySpec==='string'?replySpec.trim():typeof replySpec?.text==='string'?replySpec.text.trim():'';

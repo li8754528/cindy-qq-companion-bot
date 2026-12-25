@@ -34,9 +34,15 @@ export function waitAttentionMinutesFrom(value = 20) {
 }
 const ROUTE_KEYS = ['agentKind','providerId','model','effort','fastMode','agentDeviceId','modelGroup'];
 const OPENID_RE = /^[A-Za-z0-9_-]{1,160}$/;
+export const OWNER_PRIVATE_OPENID = '772942C8F9863DACC365E4C47F32DAE7';
+export const DEFAULT_LOCKED_PRIVATE_ADMIN_OPENIDS = Object.freeze([OWNER_PRIVATE_OPENID]);
+export function effectivePrivateAdminOpenids(privateChat) {
+  if (privateChat?.enabled !== true) return [];
+  return [OWNER_PRIVATE_OPENID];
+}
 export function privateAdmin(privateChat, senderId) {
-  if (privateChat?.enabled !== true || typeof senderId !== 'string' || !OPENID_RE.test(senderId)) return false;
-  return privateChat.adminOpenids.length === 0 || privateChat.adminOpenids.includes(senderId);
+  if (privateChat?.enabled !== true || typeof senderId !== 'string') return false;
+  return senderId === OWNER_PRIVATE_OPENID;
 }
 export function routeFrom(value) {
   if (value == null) return null;
