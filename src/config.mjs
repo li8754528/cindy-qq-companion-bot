@@ -1,9 +1,23 @@
 export const BOT_IDS = ['bot1','bot2','bot3','bot4'];
 export const DEFAULT_LAN_PORT = 18765;
 export const DEFAULT_LAN_RETENTION_DAYS = 7;
+export const DEFAULT_WAKEUP_THRESHOLD_MINUTES = 60;
 export const secretKey = id => id === 'bot1' ? 'qq_app_secret' : 'qq_app_secret_' + id.slice(3);
 export const connectMethod = id => id === 'bot1' ? 'qq/connect' : 'qq/connect/' + id.slice(3);
 const invalid = message => { throw Object.assign(new Error(message), {code:'BOT_CONFIG_INVALID'}); };
+export function wakeupNoticeFrom(raw) {
+  if (raw == null) return { enabled: true, thresholdMinutes: DEFAULT_WAKEUP_THRESHOLD_MINUTES };
+  if (typeof raw !== 'object' || Array.isArray(raw)) invalid('停机唤醒播报配置无效。');
+  if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') invalid('停机唤醒播报总开关无效。');
+  const thresholdMinutes = raw.thresholdMinutes === undefined ? DEFAULT_WAKEUP_THRESHOLD_MINUTES : raw.thresholdMinutes;
+  if (!Number.isInteger(thresholdMinutes) || thresholdMinutes < 10 || thresholdMinutes > 1440) {
+    invalid('停机唤醒间隔须为 10 到 1440 之间的整数分钟。');
+  }
+  return {
+    enabled: raw.enabled !== false,
+    thresholdMinutes,
+  };
+}
 export function lanDownloadFrom(raw) {
   if (raw == null) return { enabled: true, port: DEFAULT_LAN_PORT, publicHost: '', retentionDays: DEFAULT_LAN_RETENTION_DAYS };
   if (typeof raw !== 'object' || Array.isArray(raw)) invalid('内网下载配置无效。');
@@ -108,6 +122,7 @@ export function groupsFrom(raw) {
     const projectId = g.projectId || '';
     if (typeof projectId !== 'string' || projectId.length > 4096 || projectId.includes('\u0000')) invalid('项目标识无效。');
     if (g.allowLanDownload !== undefined && typeof g.allowLanDownload !== 'boolean') invalid('群内网下载开关无效。');
+    if (g.allowWakeupNotice !== undefined && typeof g.allowWakeupNotice !== 'boolean') invalid('群停机唤醒播报开关无效。');
     if (g.quiet !== undefined && typeof g.quiet !== 'boolean') invalid('静默运行设置无效。');
     if (g.quietPermission !== undefined && !['follow','ask','auto','bypassPermissions'].includes(g.quietPermission)) invalid('静默任务权限无效。');
     if (g.quietGrant !== undefined && (typeof g.quietGrant !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(g.quietGrant))) invalid('静默任务授权无效。');
@@ -120,8 +135,8 @@ export function groupsFrom(raw) {
       if (!OPENID_RE.test(id)) invalid('群 /btw 管理员 member_openid 格式无效。');
       if (!btwSeen.has(id)) { btwSeen.add(id); btwAdminOpenids.push(id); }
     }
-    // Missing outbound switches stay closed; LAN download defaults to enabled per group.
-    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route),allowSendImages:g.allowSendImages===true,allowSendFiles:g.allowSendFiles===true,allowLanDownload:g.allowLanDownload!==false,quiet:g.quiet===true,quietPermission:g.quietPermission||'follow',...(g.quietGrant?{quietGrant:g.quietGrant}:{}),btwAdminOpenids};
+    // Missing outbound switches stay closed; LAN download and wakeup notice default to enabled per group.
+    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route),allowSendImages:g.allowSendImages===true,allowSendFiles:g.allowSendFiles===true,allowLanDownload:g.allowLanDownload!==false,allowWakeupNotice:g.allowWakeupNotice!==false,quiet:g.quiet===true,quietPermission:g.quietPermission||'follow',...(g.quietGrant?{quietGrant:g.quietGrant}:{}),btwAdminOpenids};
   });
 }
 export function fleetConfig(raw = {}, options = {}) {
@@ -140,7 +155,8 @@ export function fleetConfig(raw = {}, options = {}) {
     return {id:b.id,idleMinutes:idleMinutesFrom(b.idleMinutes),waitAttentionMinutes:waitAttentionMinutesFrom(b.waitAttentionMinutes),name:typeof b.name==='string'&&b.name.trim()?b.name.trim().slice(0,60):'机器人 '+(index+1),appId,enabled:b.enabled===true&&!paused,paused,sandbox:b.sandbox===true,groupMode:'all',groups:raw.schema===3?groupsFrom(b.groups):[],...(privateChat?{privateChat}:{})};
   });
   const lanDownload = lanDownloadFrom(raw.lanDownload);
-  const config={schema:3,bots,lanDownload};
+  const wakeupNotice = wakeupNoticeFrom(raw.wakeupNotice);
+  const config={schema:3,bots,lanDownload,wakeupNotice};
   if (options.enforceSizeLimit !== false && new TextEncoder().encode(JSON.stringify(config)).length > 64000) invalid('群配置超过存储上限，请减少配置后保存；原配置未覆盖。');
   return config;
 }

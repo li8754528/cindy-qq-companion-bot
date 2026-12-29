@@ -3,11 +3,25 @@
   var BOT_IDS = ["bot1", "bot2", "bot3", "bot4"];
   var DEFAULT_LAN_PORT = 18765;
   var DEFAULT_LAN_RETENTION_DAYS = 7;
+  var DEFAULT_WAKEUP_THRESHOLD_MINUTES = 60;
   var secretKey = (id) => id === "bot1" ? "qq_app_secret" : "qq_app_secret_" + id.slice(3);
   var connectMethod = (id) => id === "bot1" ? "qq/connect" : "qq/connect/" + id.slice(3);
   var invalid = (message) => {
     throw Object.assign(new Error(message), { code: "BOT_CONFIG_INVALID" });
   };
+  function wakeupNoticeFrom(raw) {
+    if (raw == null) return { enabled: true, thresholdMinutes: DEFAULT_WAKEUP_THRESHOLD_MINUTES };
+    if (typeof raw !== "object" || Array.isArray(raw)) invalid("\u505C\u673A\u5524\u9192\u64AD\u62A5\u914D\u7F6E\u65E0\u6548\u3002");
+    if (raw.enabled !== void 0 && typeof raw.enabled !== "boolean") invalid("\u505C\u673A\u5524\u9192\u64AD\u62A5\u603B\u5F00\u5173\u65E0\u6548\u3002");
+    const thresholdMinutes = raw.thresholdMinutes === void 0 ? DEFAULT_WAKEUP_THRESHOLD_MINUTES : raw.thresholdMinutes;
+    if (!Number.isInteger(thresholdMinutes) || thresholdMinutes < 10 || thresholdMinutes > 1440) {
+      invalid("\u505C\u673A\u5524\u9192\u95F4\u9694\u987B\u4E3A 10 \u5230 1440 \u4E4B\u95F4\u7684\u6574\u6570\u5206\u949F\u3002");
+    }
+    return {
+      enabled: raw.enabled !== false,
+      thresholdMinutes
+    };
+  }
   function lanDownloadFrom(raw) {
     if (raw == null) return { enabled: true, port: DEFAULT_LAN_PORT, publicHost: "", retentionDays: DEFAULT_LAN_RETENTION_DAYS };
     if (typeof raw !== "object" || Array.isArray(raw)) invalid("\u5185\u7F51\u4E0B\u8F7D\u914D\u7F6E\u65E0\u6548\u3002");
@@ -115,6 +129,7 @@
       const projectId = g.projectId || "";
       if (typeof projectId !== "string" || projectId.length > 4096 || projectId.includes("\0")) invalid("\u9879\u76EE\u6807\u8BC6\u65E0\u6548\u3002");
       if (g.allowLanDownload !== void 0 && typeof g.allowLanDownload !== "boolean") invalid("\u7FA4\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u65E0\u6548\u3002");
+      if (g.allowWakeupNotice !== void 0 && typeof g.allowWakeupNotice !== "boolean") invalid("\u7FA4\u505C\u673A\u5524\u9192\u64AD\u62A5\u5F00\u5173\u65E0\u6548\u3002");
       if (g.quiet !== void 0 && typeof g.quiet !== "boolean") invalid("\u9759\u9ED8\u8FD0\u884C\u8BBE\u7F6E\u65E0\u6548\u3002");
       if (g.quietPermission !== void 0 && !["follow", "ask", "auto", "bypassPermissions"].includes(g.quietPermission)) invalid("\u9759\u9ED8\u4EFB\u52A1\u6743\u9650\u65E0\u6548\u3002");
       if (g.quietGrant !== void 0 && (typeof g.quietGrant !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(g.quietGrant))) invalid("\u9759\u9ED8\u4EFB\u52A1\u6388\u6743\u65E0\u6548\u3002");
@@ -130,7 +145,7 @@
           btwAdminOpenids.push(id);
         }
       }
-      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true, allowLanDownload: g.allowLanDownload !== false, quiet: g.quiet === true, quietPermission: g.quietPermission || "follow", ...g.quietGrant ? { quietGrant: g.quietGrant } : {}, btwAdminOpenids };
+      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true, allowLanDownload: g.allowLanDownload !== false, allowWakeupNotice: g.allowWakeupNotice !== false, quiet: g.quiet === true, quietPermission: g.quietPermission || "follow", ...g.quietGrant ? { quietGrant: g.quietGrant } : {}, btwAdminOpenids };
     });
   }
   function fleetConfig(raw = {}, options = {}) {
@@ -149,7 +164,8 @@
       return { id: b.id, idleMinutes: idleMinutesFrom(b.idleMinutes), waitAttentionMinutes: waitAttentionMinutesFrom(b.waitAttentionMinutes), name: typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, 60) : "\u673A\u5668\u4EBA " + (index + 1), appId, enabled: b.enabled === true && !paused, paused, sandbox: b.sandbox === true, groupMode: "all", groups: raw.schema === 3 ? groupsFrom(b.groups) : [], ...privateChat ? { privateChat } : {} };
     });
     const lanDownload = lanDownloadFrom(raw.lanDownload);
-    const config = { schema: 3, bots, lanDownload };
+    const wakeupNotice2 = wakeupNoticeFrom(raw.wakeupNotice);
+    const config = { schema: 3, bots, lanDownload, wakeupNotice: wakeupNotice2 };
     if (options.enforceSizeLimit !== false && new TextEncoder().encode(JSON.stringify(config)).length > 64e3) invalid("\u7FA4\u914D\u7F6E\u8D85\u8FC7\u5B58\u50A8\u4E0A\u9650\uFF0C\u8BF7\u51CF\u5C11\u914D\u7F6E\u540E\u4FDD\u5B58\uFF1B\u539F\u914D\u7F6E\u672A\u8986\u76D6\u3002");
     return config;
   }
@@ -429,7 +445,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.19.0";
+  var PLUGIN_VERSION = "1.20.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var BTW_COMMAND_RE = /^\/btw(?:\s|$)/i;
   var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
@@ -2042,8 +2058,8 @@
       const b = this.controllers.get(id), cfg = this.config.bots.find((x) => x.id === id);
       if (!b || !cfg) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
       const groups = /* @__PURE__ */ new Map();
-      for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || "", configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, allow_lan_download: g.allowLanDownload !== false, quiet: g.quiet === true, btw_admin_openids: Array.isArray(g.btwAdminOpenids) ? [...g.btwAdminOpenids] : [] });
-      for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: "", configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, allow_lan_download: true, quiet: false, btw_admin_openids: [] });
+      for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || "", configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, allow_lan_download: g.allowLanDownload !== false, allow_wakeup_notice: g.allowWakeupNotice !== false, quiet: g.quiet === true, btw_admin_openids: Array.isArray(g.btwAdminOpenids) ? [...g.btwAdminOpenids] : [] });
+      for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: "", configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, allow_lan_download: true, allow_wakeup_notice: true, quiet: false, btw_admin_openids: [] });
       const pc = cfg.privateChat || {};
       return { id: cfg.id, name: cfg.name, connection: b.connection, connectionCode: b.connectionCode, config: { appId: cfg.appId, enabled: cfg.enabled, sandbox: cfg.sandbox, privateChat: { enabled: pc.enabled === true, project_configured: !!pc.projectId, route_configured: !!pc.route, model: pc.route?.model || "", effort: pc.route?.effort || "", admin_whitelist_count: Array.isArray(pc.adminOpenids) ? pc.adminOpenids.length : 0, allow_send_images: pc.allowSendImages !== false, allow_send_files: pc.allowSendFiles !== false } }, groups: [...groups.values()], conversation_count: b.histories.filter((h) => b.now() - h.updatedAt < cfg.idleMinutes * 6e4).length, jobs: { queued: b.jobs.filter((j) => j.state === "queued").length, waiting: b.jobs.filter((j) => j.state === "waiting").length, total: b.jobs.length } };
     }
@@ -2567,6 +2583,441 @@
         return { ...base, state_saved: false, warning: base.warning ? `${base.warning} ${saveWarn}` : saveWarn };
       }
       return this.receipt(record);
+    }
+  };
+
+  // src/wakeup-notice.mjs
+  var WAKEUP_HEARTBEAT_WRITE_MS = 60 * 1e3;
+  var WAKEUP_PENDING_WINDOW_MS = 15 * 60 * 1e3;
+  var WAKEUP_MAX_RECENT_CYCLES = 10;
+  var MAX_DEFERRED_RETRIES = 3;
+  var TARGET_KEY_RE = /^bot[1-4]:\d{4,30}:[01]:[A-Za-z0-9_-]{1,160}$/;
+  var CYCLE_ID_RE = /^[A-Za-z0-9_-]{1,48}$/;
+  var WORKER_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+  var WAKEUP_TEMPLATES = Object.freeze([
+    "\u4F38\u4E2A\u61D2\u8170\u4E0A\u7EBF\u5566\uFF5E\u4F11\u606F\u4E86 {duration}\uFF0C\u7535\u91CF\u6EE1\u683C\uFF0C\u968F\u65F6\u53EF\u4EE5\u5E72\u6D3B\uFF0C\u6709\u4E8B\u76F4\u63A5 @\u6211\uFF01\u26A1",
+    "\u53EE\u549A\uFF01\u6EE1\u8840\u590D\u6D3B\u62A5\u9053\uFF5E\u505C\u673A\u5145\u7535 {duration} \u5B8C\u6BD5\uFF0C\u5DE5\u4F4D\u5DF2\u5C31\u7EEA\uFF0C\u653E\u9A6C\u8FC7\u6765\u5427 \u{1F4AA}",
+    "\u547C\u2014\u2014\u7761\u4E86\u4E2A\u597D\u89C9\uFF0C\u8111\u5B50\u91CC\u7684\u7F13\u5B58\u90FD\u6E05\u5E72\u51C0\u4E86\uFF01\u6211\u5DF2\u5C31\u7EEA\u5F85\u547D\uFF0C\u4ECA\u5929\u5148\u4ECE\u54EA\u4EF6\u6D3B\u5F00\u5200\uFF1F\u{1F680}",
+    "\u7CFB\u7EDF\u81EA\u68C0\u5168\u7EFF\uFF0C\u5496\u5561\u5DF2\u7EED\u676F \u2615 \u672C\u52A9\u624B\u56DE\u6765\u5566\uFF0C\u968F\u65F6 @\u6211 \u5F00\u5DE5\uFF01",
+    "\u4E45\u7B49\u5566\u5404\u4F4D\uFF01\u6D88\u5931 {duration} \u53EA\u662F\u53BB\u5077\u5077\u5347\u7EA7\u88C5\u5907\u4E86\uFF0C\u73B0\u5728\u5DF2\u5C31\u4F4D\uFF0C\u6B22\u8FCE\u968F\u65F6 @\u6211 \u6D3E\u6D3B \u2728",
+    "\u53EE\uFF01\u6253\u5DE5\u4EBA\u5DF2\u5237\u5361\u4E0A\u7EBF\uFF0C\u952E\u76D8\u70ED\u597D\u4E86\u3001\u601D\u8DEF\u62C9\u6EE1\u4E86\uFF0C\u968F\u65F6\u53EF\u4EE5\u5F00\u5E72\uFF01\u2328\uFE0F",
+    "\u91CD\u542F\u5B8C\u6210\uFF0C\u7CBE\u6C14\u795E 100%\uFF01\u4F11\u6574\u4E86 {duration}\uFF0C\u73B0\u5728\u8111\u5B50\u8F6C\u5F97\u98DE\u5FEB\uFF0C\u6709\u9700\u6C42\u5C3D\u7BA1\u7838\u8FC7\u6765 \u{1F3AF}",
+    "\u62A5\u544A\u7FA4\u91CC\u5404\u4F4D\uFF1A\u6211\u5DF2\u7ECF\u5C31\u7EEA\uFF0C\u72B6\u6001\u6781\u4F73\uFF0C\u968F\u65F6\u51C6\u5907\u63A5\u5355\u5E72\u6D3B\uFF0C\u76F4\u63A5 @\u6211 \u5C31\u884C\uFF5E\u{1FAE1}",
+    "\u4F11\u7720\u7ED3\u675F\uFF0C\u7CBE\u795E\u6296\u64DE\u5F52\u961F\uFF01\u79BB\u7EBF {duration} \u540E\u6EE1\u683C\u4E0A\u7EBF\uFF0C\u9700\u8981\u5E2E\u5FD9\u968F\u65F6\u558A\u6211 \u{1F50B}",
+    "\u54B3\u54B3\uFF0C\u6E05\u6E05\u55D3\u5B50\u2014\u2014\u672C\u52A9\u624B\u5DF2\u5C31\u4F4D\uFF01\u7075\u611F\u5728\u7EBF\u3001\u5DE5\u5177\u9F50\u5168\uFF0C\u968F\u65F6\u53EF\u4EE5\u5F00\u59CB\u642C\u7816 \u{1F9F1}",
+    "\u6211\u53C8\u56DE\u6765\u5566\uFF01\u6B47\u4E86 {duration} \u80FD\u91CF\u6EE1\u6EE1\uFF0C\u73B0\u5728\u5168\u901F\u5F85\u547D\uFF0C\u6709\u4E8B\u968F\u65F6 @\u6211\uFF01\u{1F31F}",
+    "\u5F00\u673A\u97F3\u4E50\u54CD\u8D77 \u{1F3B5} \u5404\u4F4D\u4E45\u7B49\uFF0C\u6211\u5DF2\u8FDB\u5165\u5DE5\u4F5C\u72B6\u6001\uFF0C\u968F\u65F6\u6B22\u8FCE @\u6211 \u5B89\u6392\u4EFB\u52A1\uFF01",
+    "\u62C9\u4F38\u5B8C\u6BD5\uFF0C\u5DE5\u4F4D\u4EAE\u706F \u{1F4A1} \u79BB\u7EBF {duration} \u540E\u5DF2\u987A\u5229\u8FD4\u5C97\uFF0C\u4ECA\u5929\u4E5F\u8981\u9AD8\u6548\u51FA\u6D3B\uFF01",
+    "\u4FE1\u53F7\u6EE1\u683C\uFF0C\u5927\u8111\u5728\u7EBF\uFF01\u5145\u7535 {duration} \u5F52\u6765\uFF0C\u5DF2\u5B8C\u5168\u5C31\u7EEA\uFF0C\u6709\u6D3B\u5C3D\u7BA1 @\u6211 \u6D3E\u53D1 \u{1F4E1}"
+  ]);
+  function formatDowntimeLabel(downtimeMs) {
+    const safeMs = Number.isFinite(downtimeMs) && downtimeMs > 0 ? downtimeMs : 60 * 60 * 1e3;
+    const totalMinutes = Math.max(1, Math.floor(safeMs / 6e4));
+    if (totalMinutes < 60) return `${totalMinutes} \u5206\u949F`;
+    if (totalMinutes < 24 * 60) {
+      const hours = Math.floor(totalMinutes / 60);
+      const remMin = totalMinutes % 60;
+      return remMin >= 20 ? `${hours} \u4E2A\u591A\u5C0F\u65F6` : `${hours} \u5C0F\u65F6`;
+    }
+    const days = Math.floor(totalMinutes / (24 * 60));
+    const remHours = Math.floor(totalMinutes % (24 * 60) / 60);
+    return remHours >= 2 ? `${days} \u5929 ${remHours} \u5C0F\u65F6` : `${days} \u5929`;
+  }
+  function pickWakeupMessage({ downtimeMs, avoidIndices = [], random = Math.random } = {}) {
+    const count = WAKEUP_TEMPLATES.length;
+    const avoid = new Set(Array.isArray(avoidIndices) ? avoidIndices.filter((i) => Number.isInteger(i) && i >= 0 && i < count) : []);
+    const candidates = [];
+    for (let i = 0; i < count; i++) {
+      if (!avoid.has(i)) candidates.push(i);
+    }
+    const pool = candidates.length ? candidates : Array.from({ length: count }, (_, i) => i);
+    const raw = Number(random());
+    const normalized = Number.isFinite(raw) && raw >= 0 && raw < 1 ? raw : 0;
+    const index = pool[Math.floor(normalized * pool.length) % pool.length];
+    const duration = formatDowntimeLabel(downtimeMs);
+    const text = WAKEUP_TEMPLATES[index].replaceAll("{duration}", duration);
+    return { index, text };
+  }
+  function targetKeyOf({ botId, appId, sandbox, groupId }) {
+    return `${botId}:${appId}:${sandbox ? 1 : 0}:${groupId}`;
+  }
+  function validTargetRecord(r) {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return false;
+    if (!BOT_IDS.includes(r.botId)) return false;
+    if (typeof r.appId !== "string" || !/^\d{4,30}$/.test(r.appId)) return false;
+    if (typeof r.sandbox !== "boolean") return false;
+    if (typeof r.groupId !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(r.groupId)) return false;
+    if (typeof r.workerId !== "string" || !WORKER_ID_RE.test(r.workerId)) return false;
+    if (!["sending", "sent", "failed", "uncertain"].includes(r.state)) return false;
+    if (typeof r.text !== "string" || !r.text || r.text.length > 1800) return false;
+    if (!Number.isSafeInteger(r.createdAt) || r.createdAt < 0) return false;
+    if (r.finishedAt !== void 0 && (!Number.isSafeInteger(r.finishedAt) || r.finishedAt < 0)) return false;
+    if (r.messageId !== void 0 && (typeof r.messageId !== "string" || !r.messageId || r.messageId.length > 512)) return false;
+    if (r.code !== void 0 && (typeof r.code !== "string" || !r.code || r.code.length > 80)) return false;
+    if (r.templateIndex !== void 0 && (!Number.isInteger(r.templateIndex) || r.templateIndex < 0 || r.templateIndex >= WAKEUP_TEMPLATES.length)) return false;
+    return true;
+  }
+  function validPendingCycle(c) {
+    if (c === null || c === void 0) return true;
+    if (typeof c !== "object" || Array.isArray(c)) return false;
+    if (typeof c.id !== "string" || !CYCLE_ID_RE.test(c.id)) return false;
+    if (!Number.isSafeInteger(c.detectedAt) || c.detectedAt < 0) return false;
+    if (!Number.isSafeInteger(c.expiresAt) || c.expiresAt < c.detectedAt) return false;
+    if (!Number.isSafeInteger(c.lastAliveAt) || c.lastAliveAt < 0) return false;
+    if (!Number.isSafeInteger(c.downtimeMs) || c.downtimeMs < 0) return false;
+    if (!["restart", "sleep_resume"].includes(c.reason)) return false;
+    if (!c.targets || typeof c.targets !== "object" || Array.isArray(c.targets)) return false;
+    for (const [k, v] of Object.entries(c.targets)) {
+      if (!TARGET_KEY_RE.test(k) || !validTargetRecord(v)) return false;
+    }
+    return true;
+  }
+  function validRecentCycle(c) {
+    if (!c || typeof c !== "object" || Array.isArray(c)) return false;
+    if (typeof c.id !== "string" || !CYCLE_ID_RE.test(c.id)) return false;
+    if (!Number.isSafeInteger(c.detectedAt) || c.detectedAt < 0) return false;
+    if (!Number.isSafeInteger(c.downtimeMs) || c.downtimeMs < 0) return false;
+    if (!["restart", "sleep_resume"].includes(c.reason)) return false;
+    if (!Number.isSafeInteger(c.sentCount) || c.sentCount < 0) return false;
+    if (!Number.isSafeInteger(c.failedCount) || c.failedCount < 0) return false;
+    if (!Number.isSafeInteger(c.uncertainCount) || c.uncertainCount < 0) return false;
+    return true;
+  }
+  function summarizeCycle(cycle) {
+    let sentCount = 0, failedCount = 0, uncertainCount = 0;
+    for (const t of Object.values(cycle.targets || {})) {
+      if (t.state === "sent") sentCount++;
+      else if (t.state === "failed") failedCount++;
+      else if (t.state === "uncertain" || t.state === "sending") uncertainCount++;
+    }
+    return {
+      id: cycle.id,
+      detectedAt: cycle.detectedAt,
+      downtimeMs: cycle.downtimeMs,
+      reason: cycle.reason,
+      sentCount,
+      failedCount,
+      uncertainCount
+    };
+  }
+  function sanitizeTargetForSnapshot(t) {
+    return {
+      botId: t.botId,
+      groupId: t.groupId,
+      state: t.state,
+      text: t.text,
+      createdAt: t.createdAt,
+      ...t.finishedAt !== void 0 ? { finishedAt: t.finishedAt } : {},
+      ...t.messageId ? { messageId: t.messageId } : {},
+      ...t.code ? { code: t.code } : {}
+    };
+  }
+  var WakeupNoticeManager = class {
+    constructor(host) {
+      this.host = host;
+      this.initialized = false;
+      this.lastAliveAt = null;
+      this.lastSeenAt = null;
+      this.lastPersistedAt = 0;
+      this.lastMessageIndex = -1;
+      this.pendingCycle = null;
+      this.recentCycles = [];
+      this.deferredCounts = /* @__PURE__ */ new Map();
+      this.writeChain = Promise.resolve();
+      this.dispatchChain = Promise.resolve();
+      this.seq = 0;
+    }
+    now() {
+      return this.host.now?.() ?? Date.now();
+    }
+    random() {
+      return this.host.random ? this.host.random() : Math.random();
+    }
+    settings(overrideConfig = null) {
+      const raw = (overrideConfig || this.host.config?.())?.wakeupNotice;
+      const enabled = raw?.enabled !== false;
+      const mins = Number.isInteger(raw?.thresholdMinutes) && raw.thresholdMinutes >= 10 && raw.thresholdMinutes <= 1440 ? raw.thresholdMinutes : DEFAULT_WAKEUP_THRESHOLD_MINUTES;
+      return { enabled, thresholdMinutes: mins, thresholdMs: mins * 60 * 1e3 };
+    }
+    makeCycleId(now) {
+      const rand = Math.floor(this.random() * 4294967296).toString(16).padStart(8, "0").slice(0, 8);
+      return `wk_${now}_${rand}_${++this.seq}`;
+    }
+    startCycle({ now, lastAliveAt, downtimeMs, reason }) {
+      if (this.pendingCycle) {
+        this.archivePendingCycle();
+      }
+      this.deferredCounts.clear();
+      this.pendingCycle = {
+        id: this.makeCycleId(now),
+        detectedAt: now,
+        expiresAt: now + (this.host.pendingWindowMs ?? WAKEUP_PENDING_WINDOW_MS),
+        lastAliveAt,
+        downtimeMs,
+        reason,
+        targets: {}
+      };
+    }
+    archivePendingCycle() {
+      if (!this.pendingCycle) return;
+      const summary = summarizeCycle(this.pendingCycle);
+      this.recentCycles.push(summary);
+      if (this.recentCycles.length > WAKEUP_MAX_RECENT_CYCLES) {
+        this.recentCycles = this.recentCycles.slice(-WAKEUP_MAX_RECENT_CYCLES);
+      }
+      this.pendingCycle = null;
+      this.deferredCounts.clear();
+    }
+    expireIfNeeded(now) {
+      if (!this.pendingCycle) return false;
+      if (now >= this.pendingCycle.expiresAt) {
+        this.archivePendingCycle();
+        return true;
+      }
+      return false;
+    }
+    save() {
+      const payload = JSON.parse(JSON.stringify({
+        schema: 1,
+        lastAliveAt: this.lastAliveAt,
+        lastMessageIndex: this.lastMessageIndex,
+        pendingCycle: this.pendingCycle,
+        recentCycles: this.recentCycles
+      }));
+      const persistedAt = this.lastAliveAt;
+      const run = this.writeChain.then(async () => {
+        await this.host.write(payload);
+        if (Number.isSafeInteger(persistedAt)) this.lastPersistedAt = persistedAt;
+      });
+      this.writeChain = run.catch(() => {
+      });
+      return run;
+    }
+    async init(overrideConfig = null) {
+      const data = await this.host.read();
+      const now = this.now();
+      if (data === null || data === void 0) {
+        this.lastAliveAt = now;
+        this.lastSeenAt = now;
+        this.lastMessageIndex = -1;
+        this.pendingCycle = null;
+        this.recentCycles = [];
+        this.initialized = true;
+        await this.save();
+        this.host.changed?.();
+        return;
+      }
+      if (typeof data !== "object" || Array.isArray(data) || data.schema !== 1 || !Number.isSafeInteger(data.lastAliveAt) || data.lastAliveAt < 0 || data.lastMessageIndex !== void 0 && (!Number.isInteger(data.lastMessageIndex) || data.lastMessageIndex < -1 || data.lastMessageIndex >= WAKEUP_TEMPLATES.length) || !validPendingCycle(data.pendingCycle) || data.recentCycles !== void 0 && (!Array.isArray(data.recentCycles) || data.recentCycles.length > WAKEUP_MAX_RECENT_CYCLES || data.recentCycles.some((c) => !validRecentCycle(c)))) {
+        throw fault2("WAKEUP_STATE_INVALID", "\u505C\u673A\u5524\u9192\u72B6\u6001\u8BB0\u5F55\u635F\u574F\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u64AD\u62A5\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u5E76\u68C0\u67E5\u63D2\u4EF6\u72B6\u6001\u3002");
+      }
+      this.lastMessageIndex = Number.isInteger(data.lastMessageIndex) ? data.lastMessageIndex : -1;
+      this.recentCycles = Array.isArray(data.recentCycles) ? data.recentCycles.map((c) => ({ ...c })) : [];
+      this.pendingCycle = data.pendingCycle ? JSON.parse(JSON.stringify(data.pendingCycle)) : null;
+      if (this.pendingCycle) {
+        for (const target of Object.values(this.pendingCycle.targets)) {
+          if (target.state === "sending") {
+            target.state = "uncertain";
+            target.code = "QQ_SEND_UNCERTAIN";
+            target.finishedAt = now;
+          }
+        }
+      }
+      const prevAliveAt = data.lastAliveAt;
+      const gapMs = now - prevAliveAt;
+      const { enabled, thresholdMs } = this.settings(overrideConfig);
+      this.expireIfNeeded(now);
+      if (enabled && gapMs >= thresholdMs) {
+        this.startCycle({ now, lastAliveAt: prevAliveAt, downtimeMs: gapMs, reason: "restart" });
+      }
+      this.lastAliveAt = now;
+      this.lastSeenAt = now;
+      this.initialized = true;
+      await this.save();
+      this.host.changed?.();
+    }
+    async heartbeat({ forcePersist = false } = {}) {
+      if (!this.initialized) return;
+      const now = this.now();
+      const { enabled, thresholdMs } = this.settings();
+      let dirty = false;
+      if (this.expireIfNeeded(now)) {
+        dirty = true;
+      }
+      if (this.lastSeenAt !== null && now >= this.lastSeenAt) {
+        const gapMs = now - this.lastSeenAt;
+        if (enabled && gapMs >= thresholdMs) {
+          this.startCycle({ now, lastAliveAt: this.lastSeenAt, downtimeMs: gapMs, reason: "sleep_resume" });
+          dirty = true;
+        }
+        this.lastSeenAt = now;
+      } else {
+        this.lastSeenAt = now;
+        if (this.lastAliveAt !== null && now < this.lastAliveAt) {
+          this.lastAliveAt = now;
+          dirty = true;
+        }
+      }
+      const writeInterval = this.host.heartbeatWriteMs ?? WAKEUP_HEARTBEAT_WRITE_MS;
+      if (dirty || forcePersist || this.lastAliveAt === null || now - this.lastPersistedAt >= writeInterval) {
+        this.lastAliveAt = now;
+        await this.save();
+        if (dirty) this.host.changed?.();
+      }
+    }
+    dispatchConnected(onlyBotId = null) {
+      const run = this.dispatchChain.then(() => this.dispatchConnectedInner(onlyBotId));
+      this.dispatchChain = run.catch(() => {
+      });
+      return run;
+    }
+    async dispatchConnectedInner(onlyBotId = null) {
+      if (!this.initialized || !this.pendingCycle) return;
+      const now = this.now();
+      if (this.expireIfNeeded(now)) {
+        await this.save().catch(() => {
+        });
+        this.host.changed?.();
+        return;
+      }
+      if (!this.settings().enabled) return;
+      const cfg = this.host.config?.();
+      const bots = Array.isArray(cfg?.bots) ? cfg.bots : [];
+      let anyChanged = false;
+      for (const bot of bots) {
+        if (onlyBotId && bot.id !== onlyBotId) continue;
+        if (!bot.enabled || bot.paused) continue;
+        const context = this.host.context?.(bot.id);
+        if (!context || !context.enabled || context.connection !== "connected" || !this.host.current?.(context)) continue;
+        const groups = Array.isArray(bot.groups) ? bot.groups : [];
+        for (const group of groups) {
+          if (!this.pendingCycle) return;
+          if (this.now() >= this.pendingCycle.expiresAt) {
+            this.archivePendingCycle();
+            await this.save().catch(() => {
+            });
+            this.host.changed?.();
+            return;
+          }
+          if (!this.settings().enabled) return;
+          if (!group.projectId || !group.route || group.allowWakeupNotice === false) continue;
+          const scopeKey = targetKeyOf({
+            botId: bot.id,
+            appId: context.appId,
+            sandbox: !!context.sandbox,
+            groupId: group.groupOpenid
+          });
+          if (Object.hasOwn(this.pendingCycle.targets, scopeKey)) continue;
+          if (!this.isTargetStillEligible(bot.id, group.groupOpenid, context)) continue;
+          const usedInCycle = Object.values(this.pendingCycle.targets).map((t) => t.templateIndex).filter((i) => Number.isInteger(i));
+          const avoidIndices = this.lastMessageIndex >= 0 ? [this.lastMessageIndex, ...usedInCycle] : usedInCycle;
+          const picked = pickWakeupMessage({
+            downtimeMs: this.pendingCycle.downtimeMs,
+            avoidIndices,
+            random: () => this.random()
+          });
+          const targetIndex = Object.keys(this.pendingCycle.targets).length + 1;
+          const workerId = `${this.pendingCycle.id}_g${targetIndex}`.slice(0, 80);
+          const record = {
+            botId: bot.id,
+            appId: context.appId,
+            sandbox: !!context.sandbox,
+            groupId: group.groupOpenid,
+            workerId,
+            state: "sending",
+            text: picked.text,
+            templateIndex: picked.index,
+            createdAt: this.now()
+          };
+          this.pendingCycle.targets[scopeKey] = record;
+          this.lastMessageIndex = picked.index;
+          try {
+            await this.save();
+          } catch {
+            delete this.pendingCycle.targets[scopeKey];
+            continue;
+          }
+          anyChanged = true;
+          if (!this.isTargetStillEligible(bot.id, group.groupOpenid, context)) {
+            delete this.pendingCycle.targets[scopeKey];
+            await this.save().catch(() => {
+            });
+            continue;
+          }
+          try {
+            const result = await this.host.send({
+              botId: record.botId,
+              appId: record.appId,
+              sandbox: record.sandbox,
+              epoch: context.epoch,
+              groupId: record.groupId,
+              requestId: record.workerId,
+              text: record.text,
+              media: []
+            });
+            if (result?.sent !== true || typeof result.messageId !== "string" || !result.messageId || result.messageId.length > 512) {
+              record.state = "uncertain";
+              record.code = "QQ_SEND_UNCERTAIN";
+            } else {
+              record.state = "sent";
+              record.messageId = result.messageId;
+            }
+            record.finishedAt = this.now();
+          } catch (error2) {
+            const code = error2?.code || "QQ_SEND_UNCERTAIN";
+            if (code === "QQ_NOT_CONNECTED") {
+              const tries = (this.deferredCounts.get(scopeKey) || 0) + 1;
+              this.deferredCounts.set(scopeKey, tries);
+              if (tries < MAX_DEFERRED_RETRIES) {
+                delete this.pendingCycle.targets[scopeKey];
+                await this.save().catch(() => {
+                });
+                continue;
+              }
+            }
+            const rejected = /^(QQ_API_\d{3,10}|QQ_HTTP_4\d\d)$/.test(code) || ["QQ_NOT_CONNECTED", "CONFIG_CHANGED", "PERMISSION_DENIED", "BOT_CONFIG_INVALID", "INVALID_GROUP_MESSAGE"].includes(code);
+            record.state = rejected ? "failed" : "uncertain";
+            record.code = rejected ? code : "QQ_SEND_UNCERTAIN";
+            record.finishedAt = this.now();
+          }
+          await this.save().catch(() => {
+          });
+        }
+      }
+      if (anyChanged) this.host.changed?.();
+    }
+    isTargetStillEligible(botId, groupId, context) {
+      if (!this.settings().enabled) return false;
+      if (!this.host.current?.(context)) return false;
+      const cfg = this.host.config?.();
+      const bot = cfg?.bots?.find((b) => b.id === botId);
+      if (!bot || !bot.enabled || bot.paused) return false;
+      const group = bot.groups?.find((g) => g.groupOpenid === groupId);
+      return !!group && !!group.projectId && !!group.route && group.allowWakeupNotice !== false;
+    }
+    snapshot(scope = { kind: "owner" }) {
+      const { enabled, thresholdMinutes } = this.settings();
+      if (scope.kind !== "owner" && scope.kind !== "private-admin") return null;
+      const filterTargets = (targets) => {
+        const list = Object.values(targets || {});
+        if (scope.kind === "private-admin") {
+          return list.filter((t) => t.botId === scope.botId && this.host.configuredGroup?.(scope.botId, t.groupId)).map(sanitizeTargetForSnapshot);
+        }
+        return list.map(sanitizeTargetForSnapshot);
+      };
+      return {
+        enabled,
+        thresholdMinutes,
+        lastAliveAt: this.lastAliveAt,
+        pendingCycle: this.pendingCycle ? {
+          id: this.pendingCycle.id,
+          detectedAt: this.pendingCycle.detectedAt,
+          expiresAt: this.pendingCycle.expiresAt,
+          downtimeMs: this.pendingCycle.downtimeMs,
+          reason: this.pendingCycle.reason,
+          targets: filterTargets(this.pendingCycle.targets)
+        } : null,
+        recentCycles: scope.kind === "owner" ? this.recentCycles.map((c) => ({ ...c })) : []
+      };
     }
   };
 
@@ -3994,6 +4445,32 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       return result.result;
     }
   });
+  var wakeupNotice = new WakeupNoticeManager({
+    read: () => readState("wakeup-notice-state.json"),
+    write: async (state) => {
+      const result = await cindy.fs({ op: "write", root: "data", path: "wakeup-notice-state.json", content: JSON.stringify(state) });
+      if (!result.ok) throw fault2("WAKEUP_STATE_WRITE_FAILED", "\u65E0\u6CD5\u4FDD\u5B58\u505C\u673A\u5524\u9192\u72B6\u6001\uFF0C\u8BF7\u68C0\u67E5\u63D2\u4EF6\u6570\u636E\u3002");
+    },
+    config: () => controller.config,
+    configuredGroup: (botId, groupId) => controller.configuredGroup(botId, groupId),
+    context: (id) => {
+      const cfg = controller.config.bots.find((b2) => b2.id === id), b = controller.controllers.get(id);
+      return cfg && b ? { botId: id, appId: cfg.appId, sandbox: cfg.sandbox, enabled: cfg.enabled, connection: b.connection, generation: b.runtimeGeneration, epoch: b.connectionEpoch } : null;
+    },
+    current: (context) => {
+      const b = controller.controllers.get(context.botId), cfg = controller.desired.bots.find((b2) => b2.id === context.botId), connected = connectionScopes.get(context.botId);
+      return !!b && !!cfg?.enabled && cfg.appId === context.appId && cfg.sandbox === context.sandbox && b.cfg.enabled && b.connection === "connected" && b.runtimeGeneration === context.generation && b.connectionEpoch === context.epoch && connected?.appId === context.appId && connected.sandbox === context.sandbox && connected.epoch === context.epoch;
+    },
+    send: async (params) => {
+      const result = await cindy.node.request({ method: "qq/send-group", params, timeoutMs: 3e4 });
+      if (!result.ok) {
+        const code = result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : /^(QQ_API_\d{3,10}|QQ_HTTP_4\d\d|QQ_NOT_CONNECTED|QQ_SEND_UNCERTAIN|BOT_CONFIG_INVALID|INVALID_GROUP_MESSAGE|GROUP_MESSAGE_CONFLICT)$/.test(result.message || "") ? result.message : "QQ_SEND_UNCERTAIN";
+        throw fault2(code, sendErrorMessage(code));
+      }
+      return result.result;
+    },
+    changed: () => channel.postMessage({ type: "snapshot", snapshot: snapshot() })
+  });
   var CHAT_ID_RE2 = /^[A-Za-z0-9_-]{1,160}$/;
   var anyQQTask = (id) => [...controller.controllers.values()].some((b) => b.jobs.some((j) => j.taskId === id) || b.histories.some((h) => h.taskId === id));
   async function callerScope(id) {
@@ -4030,10 +4507,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u4E0D\u80FD\u4FEE\u6539\u673A\u5668\u4EBA\u914D\u7F6E\u3002");
     const botId = args.bot_id, groupId = args.group_openid;
     if (!BOT_IDS.includes(botId) || typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId)) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u6307\u5B9A\u6709\u6548\u7684\u673A\u5668\u4EBA\u548C\u7FA4\u6807\u8BC6\u3002");
-    const hasLabel = args.label !== void 0, hasImages = args.allow_send_images !== void 0, hasFiles = args.allow_send_files !== void 0, hasLan = args.allow_lan_download !== void 0, hasBtw = args.btw_admin_openids !== void 0;
-    if (!hasLabel && !hasImages && !hasFiles && !hasLan && !hasBtw) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u81F3\u5C11\u63D0\u4F9B\u5907\u6CE8\u3001\u56FE\u7247\u5F00\u5173\u3001\u6587\u4EF6\u5F00\u5173\u3001\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u6216 /btw \u7BA1\u7406\u5458\u5217\u8868\u4E4B\u4E00\u3002");
+    const hasLabel = args.label !== void 0, hasImages = args.allow_send_images !== void 0, hasFiles = args.allow_send_files !== void 0, hasLan = args.allow_lan_download !== void 0, hasWakeup = args.allow_wakeup_notice !== void 0, hasBtw = args.btw_admin_openids !== void 0;
+    if (!hasLabel && !hasImages && !hasFiles && !hasLan && !hasWakeup && !hasBtw) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u81F3\u5C11\u63D0\u4F9B\u5907\u6CE8\u3001\u56FE\u7247\u5F00\u5173\u3001\u6587\u4EF6\u5F00\u5173\u3001\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u3001\u505C\u673A\u5524\u9192\u5F00\u5173\u6216 /btw \u7BA1\u7406\u5458\u5217\u8868\u4E4B\u4E00\u3002");
     if (hasLabel && (typeof args.label !== "string" || args.label.length > 60)) throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5907\u6CE8\u6700\u591A 60 \u5B57\u3002");
-    if (hasImages && typeof args.allow_send_images !== "boolean" || hasFiles && typeof args.allow_send_files !== "boolean" || hasLan && typeof args.allow_lan_download !== "boolean") throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5F00\u5173\u5FC5\u987B\u662F\u5E03\u5C14\u503C\u3002");
+    if (hasImages && typeof args.allow_send_images !== "boolean" || hasFiles && typeof args.allow_send_files !== "boolean" || hasLan && typeof args.allow_lan_download !== "boolean" || hasWakeup && typeof args.allow_wakeup_notice !== "boolean") throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5F00\u5173\u5FC5\u987B\u662F\u5E03\u5C14\u503C\u3002");
     const btwAdminOpenids = hasBtw ? normalizeBtwAdminOpenidsInput(args.btw_admin_openids) : void 0;
     if (scope.kind === "private-admin" && botId !== scope.botId) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
     if (scope.kind !== "private-admin" && !controller.knowsGroup(botId, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\uFF0C\u672A\u4FEE\u6539\u914D\u7F6E\u3002");
@@ -4048,10 +4525,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (scope.kind === "private-admin" && !bot.groups.some((g) => g.groupOpenid === groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
       let group = bot.groups.find((g) => g.groupOpenid === groupId);
       if (!group) {
-        group = { groupOpenid: groupId, label: "", projectId: "", route: null, allowSendImages: false, allowSendFiles: false, allowLanDownload: true, quiet: false, quietPermission: "follow", btwAdminOpenids: [] };
+        group = { groupOpenid: groupId, label: "", projectId: "", route: null, allowSendImages: false, allowSendFiles: false, allowLanDownload: true, allowWakeupNotice: true, quiet: false, quietPermission: "follow", btwAdminOpenids: [] };
         bot.groups = [...bot.groups, group];
       }
-      const next = { ...group, ...hasLabel ? { label: args.label.trim() } : {}, ...hasImages ? { allowSendImages: args.allow_send_images } : {}, ...hasFiles ? { allowSendFiles: args.allow_send_files } : {}, ...hasLan ? { allowLanDownload: args.allow_lan_download } : {}, ...hasBtw ? { btwAdminOpenids } : {} };
+      const next = { ...group, ...hasLabel ? { label: args.label.trim() } : {}, ...hasImages ? { allowSendImages: args.allow_send_images } : {}, ...hasFiles ? { allowSendFiles: args.allow_send_files } : {}, ...hasLan ? { allowLanDownload: args.allow_lan_download } : {}, ...hasWakeup ? { allowWakeupNotice: args.allow_wakeup_notice } : {}, ...hasBtw ? { btwAdminOpenids } : {} };
       bot.groups = bot.groups.map((g) => g.groupOpenid === groupId ? next : g);
       const saved = fleetConfig(cfg);
       const put = await fetch("/kv", { method: "PUT", body: JSON.stringify(saved) });
@@ -4060,7 +4537,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       });
       await controller.configure(saved);
       await syncLanConfig();
-      return { ok: true, bot_id: botId, group_openid: groupId, label: next.label, allow_send_images: next.allowSendImages === true, allow_send_files: next.allowSendFiles === true, allow_lan_download: next.allowLanDownload !== false, btw_admin_openids: Array.isArray(next.btwAdminOpenids) ? [...next.btwAdminOpenids] : [] };
+      return { ok: true, bot_id: botId, group_openid: groupId, label: next.label, allow_send_images: next.allowSendImages === true, allow_send_files: next.allowSendFiles === true, allow_lan_download: next.allowLanDownload !== false, allow_wakeup_notice: next.allowWakeupNotice !== false, btw_admin_openids: Array.isArray(next.btwAdminOpenids) ? [...next.btwAdminOpenids] : [] };
     });
     configWrite = run.catch(() => {
     });
@@ -4601,6 +5078,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
   var bootError = null;
   var checkedAt = null;
   var proactiveError = null;
+  var wakeupError = null;
   var lastHandoffSweepAt = 0;
   var HANDOFF_SWEEP_MS = 15 * 60 * 1e3;
   async function sweepHandoffs(force = false) {
@@ -4612,7 +5090,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     } catch {
     }
   }
-  var snapshot = () => ({ ...controller.snapshot(), lanDownload: lanStatus, bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError });
+  var snapshot = () => ({ ...controller.snapshot(), lanDownload: lanStatus, bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError, wakeupNotice: wakeupNotice.snapshot(), wakeupError });
   function failBoot(error2, message) {
     bootError = { code: error2.code || "BOOT_FAILED", message };
     checkedAt = Date.now();
@@ -4702,6 +5180,11 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     } catch (error2) {
       usageError = { code: error2.code || "USAGE_STATE_INVALID", message: error2.message || "\u7528\u91CF\u7EDF\u8BA1\u6570\u636E\u65E0\u6CD5\u8BFB\u53D6\u3002" };
     }
+    try {
+      await wakeupNotice.init(config);
+    } catch (error2) {
+      wakeupError = { code: error2.code || "WAKEUP_STATE_INVALID", message: error2.message || "\u505C\u673A\u5524\u9192\u72B6\u6001\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u64AD\u62A5\u3002" };
+    }
     await controller.configure(config, void 0, { enforceSizeLimit: false });
     await syncLanConfig();
     checkedAt = Date.now();
@@ -4727,6 +5210,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
           if (lanNeedsSync || controller.config.lanDownload?.enabled !== false && !lanStatus) await syncLanConfig();
           await sweepHandoffs();
           if (!proactiveError) await proactive.prune();
+          if (!wakeupError) {
+            await wakeupNotice.heartbeat();
+            await wakeupNotice.dispatchConnected();
+          }
         } catch {
         }
       }
@@ -4784,6 +5271,13 @@ ${list}`.slice(0, MAX_QQ_TEXT);
         }
       }
       await controller.tick();
+      if (!wakeupError) {
+        try {
+          await wakeupNotice.heartbeat({ forcePersist: true });
+          await wakeupNotice.dispatchConnected();
+        } catch {
+        }
+      }
     }
     checkedAt = Date.now();
     return snapshot();
@@ -4944,12 +5438,26 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     if (msg.type === "event" && msg.name === "node-notification" && !bootError) {
       try {
         if (msg.method === "qq/message") await controller.receive(msg.params);
-        else if (msg.method === "qq/status") await controller.status(msg.params);
-        else if (msg.method === "qq/gateway") controller.gateway(msg.params);
+        else if (msg.method === "qq/status") {
+          await controller.status(msg.params);
+          if (msg.params?.state === "connected" && !wakeupError) {
+            try {
+              await wakeupNotice.dispatchConnected(msg.params.botId || "bot1");
+            } catch {
+            }
+          }
+        } else if (msg.method === "qq/gateway") controller.gateway(msg.params);
         else if (msg.method === "qq/tick") {
           controller.syncGateways(msg.params?.bots);
           await controller.tick();
           if (lanNeedsSync || controller.config.lanDownload?.enabled !== false && !lanStatus) void syncLanConfig();
+          if (!wakeupError) {
+            try {
+              await wakeupNotice.heartbeat();
+              await wakeupNotice.dispatchConnected();
+            } catch {
+            }
+          }
         }
       } catch (error2) {
         failBoot(error2, "\u6D88\u606F\u5904\u7406\u6216\u4FDD\u5B58\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u53D1\u9001\uFF0C\u8BF7\u4FDD\u7559\u6570\u636E\u68C0\u67E5\uFF1B\u672A\u81EA\u52A8\u91CD\u53D1\u3002");
@@ -4988,6 +5496,8 @@ ${list}`.slice(0, MAX_QQ_TEXT);
           view.lanDownload = scopedLanStatus(scope);
           view.proactiveMessages = (view.proactiveMessages || []).filter((r) => r.botId === scope.botId);
           view.proactiveError = null;
+          view.wakeupNotice = wakeupNotice.snapshot(scope);
+          view.wakeupError = null;
         } else if (!isOwner) {
           view.bots = view.bots.map((b) => {
             const scoped = scope.kind === "qq-request" ? b.jobs.filter((j) => j.taskId === caller) : [], groups = new Set(scoped.map((j) => j.groupId));
@@ -4995,6 +5505,8 @@ ${list}`.slice(0, MAX_QQ_TEXT);
           }).filter((b) => b.jobs.length);
           delete view.config;
           delete view.lanDownload;
+          delete view.wakeupNotice;
+          delete view.wakeupError;
         }
         result = {
           ...view,

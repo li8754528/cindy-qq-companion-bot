@@ -5,6 +5,7 @@ import { BOT_IDS, effectivePrivateAdminOpenids, fleetConfig, lanDownloadFrom, pr
 import { formatDocListReply } from "./doc-format.mjs";
 import { collectImages } from "./image-transfer.mjs";
 import { ProactiveSender, sendErrorMessage } from "./proactive.mjs";
+import { WakeupNoticeManager } from "./wakeup-notice.mjs";
 import { StateStore } from './state-store.mjs';
 import { getHostTask, routeMatchesTask, setHostTaskModel } from './host-task.mjs';
 import { UsageLedger, sanitizeDisplayName } from './usage-ledger.mjs';
@@ -462,6 +463,34 @@ const proactive = new ProactiveSender({
     return result.result;
   },
 });
+const wakeupNotice = new WakeupNoticeManager({
+  read: () => readState("wakeup-notice-state.json"),
+  write: async state => {
+    const result = await cindy.fs({ op: "write", root: "data", path: "wakeup-notice-state.json", content: JSON.stringify(state) });
+    if (!result.ok) throw fault("WAKEUP_STATE_WRITE_FAILED", "无法保存停机唤醒状态，请检查插件数据。");
+  },
+  config: () => controller.config,
+  configuredGroup: (botId, groupId) => controller.configuredGroup(botId, groupId),
+  context: id => {
+    const cfg = controller.config.bots.find(b => b.id === id), b = controller.controllers.get(id);
+    return cfg && b ? { botId: id, appId: cfg.appId, sandbox: cfg.sandbox, enabled: cfg.enabled, connection: b.connection, generation: b.runtimeGeneration, epoch: b.connectionEpoch } : null;
+  },
+  current: context => {
+    const b = controller.controllers.get(context.botId), cfg = controller.desired.bots.find(b => b.id === context.botId), connected = connectionScopes.get(context.botId);
+    return !!b && !!cfg?.enabled && cfg.appId === context.appId && cfg.sandbox === context.sandbox && b.cfg.enabled
+      && b.connection === "connected" && b.runtimeGeneration === context.generation && b.connectionEpoch === context.epoch
+      && connected?.appId === context.appId && connected.sandbox === context.sandbox && connected.epoch === context.epoch;
+  },
+  send: async params => {
+    const result = await cindy.node.request({ method: "qq/send-group", params, timeoutMs: 30000 });
+    if (!result.ok) {
+      const code = result.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : /^(QQ_API_\d{3,10}|QQ_HTTP_4\d\d|QQ_NOT_CONNECTED|QQ_SEND_UNCERTAIN|BOT_CONFIG_INVALID|INVALID_GROUP_MESSAGE|GROUP_MESSAGE_CONFLICT)$/.test(result.message || "") ? result.message : "QQ_SEND_UNCERTAIN";
+      throw fault(code, sendErrorMessage(code));
+    }
+    return result.result;
+  },
+  changed: () => channel.postMessage({ type: 'snapshot', snapshot: snapshot() }),
+});
 const CHAT_ID_RE=/^[A-Za-z0-9_-]{1,160}$/;
 const anyQQTask=id=>[...controller.controllers.values()].some(b=>b.jobs.some(j=>j.taskId===id)||b.histories.some(h=>h.taskId===id));
 async function callerScope(id){
@@ -488,10 +517,10 @@ async function updateGroupSettings(args,sessionId){
   if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务不能修改机器人配置。');
   const botId=args.bot_id,groupId=args.group_openid;
   if(!BOT_IDS.includes(botId)||typeof groupId!=='string'||!CHAT_ID_RE.test(groupId))throw fault('INVALID_GROUP_SETTINGS','请指定有效的机器人和群标识。');
-  const hasLabel=args.label!==undefined,hasImages=args.allow_send_images!==undefined,hasFiles=args.allow_send_files!==undefined,hasLan=args.allow_lan_download!==undefined,hasBtw=args.btw_admin_openids!==undefined;
-  if(!hasLabel&&!hasImages&&!hasFiles&&!hasLan&&!hasBtw)throw fault('INVALID_GROUP_SETTINGS','请至少提供备注、图片开关、文件开关、内网下载开关或 /btw 管理员列表之一。');
+  const hasLabel=args.label!==undefined,hasImages=args.allow_send_images!==undefined,hasFiles=args.allow_send_files!==undefined,hasLan=args.allow_lan_download!==undefined,hasWakeup=args.allow_wakeup_notice!==undefined,hasBtw=args.btw_admin_openids!==undefined;
+  if(!hasLabel&&!hasImages&&!hasFiles&&!hasLan&&!hasWakeup&&!hasBtw)throw fault('INVALID_GROUP_SETTINGS','请至少提供备注、图片开关、文件开关、内网下载开关、停机唤醒开关或 /btw 管理员列表之一。');
   if(hasLabel&&(typeof args.label!=='string'||args.label.length>60))throw fault('INVALID_GROUP_SETTINGS','群备注最多 60 字。');
-  if(hasImages&&typeof args.allow_send_images!=='boolean'||hasFiles&&typeof args.allow_send_files!=='boolean'||hasLan&&typeof args.allow_lan_download!=='boolean')throw fault('INVALID_GROUP_SETTINGS','群开关必须是布尔值。');
+  if(hasImages&&typeof args.allow_send_images!=='boolean'||hasFiles&&typeof args.allow_send_files!=='boolean'||hasLan&&typeof args.allow_lan_download!=='boolean'||hasWakeup&&typeof args.allow_wakeup_notice!=='boolean')throw fault('INVALID_GROUP_SETTINGS','群开关必须是布尔值。');
   const btwAdminOpenids=hasBtw?normalizeBtwAdminOpenidsInput(args.btw_admin_openids):undefined;
   if(scope.kind==='private-admin'&&botId!==scope.botId)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
   if(scope.kind!=='private-admin'&&!controller.knowsGroup(botId,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人，未修改配置。');
@@ -504,8 +533,8 @@ async function updateGroupSettings(args,sessionId){
     }
     if(scope.kind==='private-admin'&&!bot.groups.some(g=>g.groupOpenid===groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
     let group=bot.groups.find(g=>g.groupOpenid===groupId);
-    if(!group){group={groupOpenid:groupId,label:'',projectId:'',route:null,allowSendImages:false,allowSendFiles:false,allowLanDownload:true,quiet:false,quietPermission:'follow',btwAdminOpenids:[]};bot.groups=[...bot.groups,group];}
-    const next={...group,...(hasLabel?{label:args.label.trim()}:{}),...(hasImages?{allowSendImages:args.allow_send_images}:{}),...(hasFiles?{allowSendFiles:args.allow_send_files}:{}),...(hasLan?{allowLanDownload:args.allow_lan_download}:{}),...(hasBtw?{btwAdminOpenids}:{})};
+    if(!group){group={groupOpenid:groupId,label:'',projectId:'',route:null,allowSendImages:false,allowSendFiles:false,allowLanDownload:true,allowWakeupNotice:true,quiet:false,quietPermission:'follow',btwAdminOpenids:[]};bot.groups=[...bot.groups,group];}
+    const next={...group,...(hasLabel?{label:args.label.trim()}:{}),...(hasImages?{allowSendImages:args.allow_send_images}:{}),...(hasFiles?{allowSendFiles:args.allow_send_files}:{}),...(hasLan?{allowLanDownload:args.allow_lan_download}:{}),...(hasWakeup?{allowWakeupNotice:args.allow_wakeup_notice}:{}),...(hasBtw?{btwAdminOpenids}:{})};
     bot.groups=bot.groups.map(g=>g.groupOpenid===groupId?next:g);
     const saved=fleetConfig(cfg);
     const put=await fetch('/kv',{method:'PUT',body:JSON.stringify(saved)});
@@ -513,7 +542,7 @@ async function updateGroupSettings(args,sessionId){
     await put.json().catch(()=>{});
     await controller.configure(saved);
     await syncLanConfig();
-    return {ok:true,bot_id:botId,group_openid:groupId,label:next.label,allow_send_images:next.allowSendImages===true,allow_send_files:next.allowSendFiles===true,allow_lan_download:next.allowLanDownload!==false,btw_admin_openids:Array.isArray(next.btwAdminOpenids)?[...next.btwAdminOpenids]:[]};
+    return {ok:true,bot_id:botId,group_openid:groupId,label:next.label,allow_send_images:next.allowSendImages===true,allow_send_files:next.allowSendFiles===true,allow_lan_download:next.allowLanDownload!==false,allow_wakeup_notice:next.allowWakeupNotice!==false,btw_admin_openids:Array.isArray(next.btwAdminOpenids)?[...next.btwAdminOpenids]:[]};
   });
   configWrite=run.catch(()=>{});
   return run;
@@ -1008,7 +1037,7 @@ async function notifyPrivateAdminTool(args,sessionId){
   try{await saveAdminNotices();}catch{}
   return formatResult(false,record);
 }
-let bootError = null, checkedAt = null, proactiveError = null, lastHandoffSweepAt = 0;
+let bootError = null, checkedAt = null, proactiveError = null, wakeupError = null, lastHandoffSweepAt = 0;
 const HANDOFF_SWEEP_MS = 15 * 60 * 1000;
 // Maintenance only: a missing worker or an unsupported host must never fail boot.
 async function sweepHandoffs(force = false) {
@@ -1017,7 +1046,7 @@ async function sweepHandoffs(force = false) {
   lastHandoffSweepAt = now;
   try { await cindy.node.request({ method: "qq/sweep-handoff", params: {}, timeoutMs: 30000 }); } catch {}
 }
-const snapshot = () => ({ ...controller.snapshot(), lanDownload: lanStatus, bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError });
+const snapshot = () => ({ ...controller.snapshot(), lanDownload: lanStatus, bootError, checkedAt, proactiveMessages: proactive.snapshot(), proactiveError, wakeupNotice: wakeupNotice.snapshot(), wakeupError });
 function failBoot(error, message) {
   bootError = { code: error.code || "BOOT_FAILED", message }; checkedAt = Date.now();
   channel.postMessage({ type: "boot-error", error: bootError });
@@ -1091,11 +1120,12 @@ const ready = (async () => {
     }
     if(usageLedger.dirty)await usageLedger.save();
   } catch (error) { usageError = { code: error.code || 'USAGE_STATE_INVALID', message: error.message || '用量统计数据无法读取。' }; }
+  try { await wakeupNotice.init(config); } catch (error) { wakeupError = { code: error.code || "WAKEUP_STATE_INVALID", message: error.message || "停机唤醒状态无法读取，已停止自动播报。" }; }
   await controller.configure(config, undefined, { enforceSizeLimit: false }); await syncLanConfig(); checkedAt=Date.now();
   try { await proactive.init(); } catch (error) { proactiveError = { code: error.code || "PROACTIVE_STATE_INVALID", message: error.message || "主动消息记录无法读取，请检查插件数据。" }; }
 })().catch(error => { failBoot(error, "插件启动自检未通过，请检查权限或保存的数据；修复后重新启用插件。"); });
 const uiRequests = new Map();
-setInterval(async () => { await ready; if (!bootError) { try { await controller.tick(); } catch (error) { failBoot(error, "状态保存失败，已停止发送，请检查插件数据。"); } if (!bootError) { try { if (lanNeedsSync || (controller.config.lanDownload?.enabled !== false && !lanStatus)) await syncLanConfig(); await sweepHandoffs(); if (!proactiveError) await proactive.prune(); } catch {} } } }, 15000);
+setInterval(async () => { await ready; if (!bootError) { try { await controller.tick(); } catch (error) { failBoot(error, "状态保存失败，已停止发送，请检查插件数据。"); } if (!bootError) { try { if (lanNeedsSync || (controller.config.lanDownload?.enabled !== false && !lanStatus)) await syncLanConfig(); await sweepHandoffs(); if (!proactiveError) await proactive.prune(); if (!wakeupError) { await wakeupNotice.heartbeat(); await wakeupNotice.dispatchConnected(); } } catch {} } } }, 15000);
 async function selfCheck() {
   await ready;
   if (!bootError) {
@@ -1136,6 +1166,7 @@ async function selfCheck() {
     await sweepHandoffs(true);
     if (!proactiveError) { try { await proactive.prune(); } catch {} }
     await controller.tick();
+    if (!wakeupError) { try { await wakeupNotice.heartbeat({ forcePersist: true }); await wakeupNotice.dispatchConnected(); } catch {} }
   }
   checkedAt = Date.now(); return snapshot();
 }
@@ -1258,9 +1289,21 @@ cindy.onHostMessage(async msg => {
   if (msg.type === "event" && msg.name === "node-notification" && !bootError) {
     try {
       if (msg.method === "qq/message") await controller.receive(msg.params);
-      else if (msg.method === "qq/status") await controller.status(msg.params);
+      else if (msg.method === "qq/status") {
+        await controller.status(msg.params);
+        if (msg.params?.state === "connected" && !wakeupError) {
+          try { await wakeupNotice.dispatchConnected(msg.params.botId || "bot1"); } catch {}
+        }
+      }
       else if (msg.method === "qq/gateway") controller.gateway(msg.params);
-      else if (msg.method === "qq/tick") { controller.syncGateways(msg.params?.bots); await controller.tick(); if (lanNeedsSync || (controller.config.lanDownload?.enabled !== false && !lanStatus)) void syncLanConfig(); }
+      else if (msg.method === "qq/tick") {
+        controller.syncGateways(msg.params?.bots);
+        await controller.tick();
+        if (lanNeedsSync || (controller.config.lanDownload?.enabled !== false && !lanStatus)) void syncLanConfig();
+        if (!wakeupError) {
+          try { await wakeupNotice.heartbeat(); await wakeupNotice.dispatchConnected(); } catch {}
+        }
+      }
     } catch (error) { failBoot(error, "消息处理或保存失败，已停止发送，请保留数据检查；未自动重发。"); }
   }
   if (msg.type === "event" && msg.name === "node-status" && ["stopped", "crashed"].includes(msg.state) && !bootError) {
@@ -1283,12 +1326,16 @@ cindy.onHostMessage(async msg => {
         view.lanDownload=scopedLanStatus(scope);
         view.proactiveMessages=(view.proactiveMessages||[]).filter(r=>r.botId===scope.botId);
         view.proactiveError=null;
+        view.wakeupNotice=wakeupNotice.snapshot(scope);
+        view.wakeupError=null;
       } else if(!isOwner){
         view.bots=view.bots.map(b=>{const scoped=scope.kind==='qq-request'?b.jobs.filter(j=>j.taskId===caller):[],groups=new Set(scoped.map(j=>j.groupId));return {...b,jobs:scoped,groups:(b.groups||[]).filter(g=>groups.has(g.id)),config:{appId:b.config?.appId,enabled:b.config?.enabled,sandbox:b.config?.sandbox},conversationCount:undefined,gateway:undefined};}).filter(b=>b.jobs.length);
         // This is a caller-scoped request view, not the persisted global KV.
         // An empty visible request list must never impersonate bots:[] in KV.
         delete view.config;
         delete view.lanDownload;
+        delete view.wakeupNotice;
+        delete view.wakeupError;
       }
       result = { ...view, caller_scope:isAdmin?{kind:'private-admin',bot_id:scope.botId}:scope, config_visibility:isOwner?'full':isAdmin?'scoped':'not-included', ...(!isOwner && !isAdmin ? { proactiveMessages: [], proactiveError: null, scope_message:scope.kind==='unverified'?'调用来源未核实，未提供全局机器人配置；空的可见请求列表不代表账号或凭证被删除。':'仅显示本任务请求；未提供全局机器人配置。' } : isAdmin ? { scope_message:'仅显示本机器人状态与群列表；不读取成员会话历史或其它机器人配置。' } : {}), hostImageAttachments: await imageSupport().catch(() => false),
         ...(isOwner || isAdmin ? { hostTaskCapabilities: await (async () => cindy.tasks?.capabilities?.())().catch(() => null) } : {}) };

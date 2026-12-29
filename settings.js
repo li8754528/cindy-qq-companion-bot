@@ -7,7 +7,8 @@ const channel = new BroadcastChannel('qq-companion-bot-ui'),
 let config = {
     schema: 3,
     bots: [],
-    lanDownload: { enabled: true, port: 18765, publicHost: '', retentionDays: 7 }
+    lanDownload: { enabled: true, port: 18765, publicHost: '', retentionDays: 7 },
+    wakeupNotice: { enabled: true, thresholdMinutes: 60 }
   },
   selected = '',
   snapshot = null,
@@ -153,6 +154,16 @@ function normalizeLan(raw) {
       Number.isInteger(v.retentionDays) && v.retentionDays >= 0 && v.retentionDays <= 30 ? v.retentionDays : 7
   };
 }
+function normalizeWakeup(raw) {
+  const v = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: v.enabled !== false,
+    thresholdMinutes:
+      Number.isInteger(v.thresholdMinutes) && v.thresholdMinutes >= 10 && v.thresholdMinutes <= 1440
+        ? v.thresholdMinutes
+        : 60
+  };
+}
 function normalizePrivate(p) {
   const pc = p && typeof p === 'object' ? p : {};
   return {
@@ -174,6 +185,7 @@ function normalize(raw) {
   return {
     schema: 3,
     lanDownload: normalizeLan(raw.lanDownload),
+    wakeupNotice: normalizeWakeup(raw.wakeupNotice),
     bots: rows.map((b) => ({
       id: b.id,
       idleMinutes: b.idleMinutes ?? 120,
@@ -329,6 +341,7 @@ function health() {
   const errors = [
     uiError,
     snapshot?.bootError?.message,
+    snapshot?.wakeupError?.message,
     lan?.state === 'error' && '内网下载服务：' + formatCode(lan.code || 'LAN_SERVER_UNAVAILABLE'),
     ...(snapshot?.bots || [])
       .filter((b) => b.connection === 'error' || b.connection === 'needs_config')
@@ -387,6 +400,69 @@ function fillLanInputs() {
   $('lan-retention-days').value = lan.retentionDays;
   $('lan-public-host').value = lan.publicHost;
 }
+function fillWakeupInputs() {
+  const wk = normalizeWakeup(config.wakeupNotice);
+  $('wakeup-enabled').checked = wk.enabled;
+  $('wakeup-threshold-minutes').value = wk.thresholdMinutes;
+}
+function renderWakeupGlobal() {
+  const pill = $('wakeup-status'),
+    summary = $('wakeup-summary');
+  const wk = snapshot?.wakeupNotice;
+  const cfg = normalizeWakeup(config.wakeupNotice);
+  if (snapshot?.wakeupError) {
+    pill.textContent = '状态异常 · 已停止播报';
+    pill.dataset.state = 'error';
+    summary.textContent = snapshot.wakeupError.message;
+    return;
+  }
+  const enabled = wk ? wk.enabled !== false : cfg.enabled;
+  const mins = wk?.thresholdMinutes ?? cfg.thresholdMinutes;
+  if (!enabled) {
+    pill.textContent = '已关闭';
+    pill.dataset.state = 'idle';
+  } else {
+    pill.textContent =
+      '已启用 · 停机 ≥ ' +
+      mins +
+      ' 分钟触发' +
+      (wk?.lastAliveAt ? ' · 心跳 ' + formatShortTime(wk.lastAliveAt) : '');
+    pill.dataset.state = 'connected';
+  }
+  const pending = wk?.pendingCycle;
+  const recent = Array.isArray(wk?.recentCycles) && wk.recentCycles.length ? wk.recentCycles.at(-1) : null;
+  if (pending) {
+    const targets = Array.isArray(pending.targets) ? pending.targets : [];
+    const sent = targets.filter((t) => t.state === 'sent').length;
+    const failed = targets.filter((t) => t.state === 'failed' || t.state === 'uncertain').length;
+    summary.textContent =
+      '本次恢复（' +
+      formatShortTime(pending.detectedAt) +
+      '，停机约 ' +
+      Math.max(1, Math.floor((pending.downtimeMs || 0) / 60000)) +
+      ' 分钟）：已报到 ' +
+      sent +
+      ' 个群' +
+      (failed ? '，未确认/失败 ' + failed + ' 个群' : '') +
+      '。';
+  } else if (recent) {
+    summary.textContent =
+      '最近一次停机恢复报到：' +
+      formatShortTime(recent.detectedAt) +
+      '（停机约 ' +
+      Math.max(1, Math.floor((recent.downtimeMs || 0) / 60000)) +
+      ' 分钟），已报到 ' +
+      (recent.sentCount || 0) +
+      ' 个群' +
+      (recent.failedCount || recent.uncertainCount
+        ? '，失败/未确认 ' + ((recent.failedCount || 0) + (recent.uncertainCount || 0)) + ' 个群'
+        : '') +
+      '。';
+  } else {
+    summary.textContent =
+      'Cindy 停机或休眠超过设定时长（默认 60 分钟）后，已启用机器人重连成功会自动向已配置且开启本开关的群发送一句俏皮就绪消息，每次恢复每群最多发 1 次。';
+  }
+}
 function renderLanGlobal() {
   const pill = $('lan-status'),
     ipsEl = $('lan-detected-ips');
@@ -431,6 +507,12 @@ async function commitLan(lanNext) {
   current.lanDownload = normalizeLan(lanNext);
   await writeConfig(current);
   fillLanInputs();
+}
+async function commitWakeup(wakeupNext) {
+  const current = await readConfig();
+  current.wakeupNotice = normalizeWakeup(wakeupNext);
+  await writeConfig(current);
+  fillWakeupInputs();
 }
 
 async function commit(next, reconnect = false) {
@@ -602,8 +684,8 @@ function groupCard(g, expanded) {
   grid.append(quietField);
   row.append(grid);
 
-  // Outbound media is opt-in per group (closed by default); LAN download is opt-out (enabled by default).
-  const toggle = (field, labelText, defaultOn = false) => {
+  // Outbound media is opt-in per group (closed by default); LAN download and wakeup notice are opt-out (enabled by default).
+  const toggle = (field, labelText, defaultOn = false, feedbackText = '') => {
     const wrap = element('label', undefined, 'check');
     const input = element('input');
     input.type = 'checkbox';
@@ -613,9 +695,10 @@ function groupCard(g, expanded) {
       act(() =>
         update(
           { [field]: input.checked },
-          defaultOn
-            ? '本群内网下载开关已保存；关闭后旧链接与提取码立即失效。'
-            : '群发送开关已保存；成员连续会话不受影响。'
+          feedbackText ||
+            (defaultOn
+              ? '本群内网下载开关已保存；关闭后旧链接与提取码立即失效。'
+              : '群发送开关已保存；成员连续会话不受影响。')
         )
       );
     wrap.append(input, document.createTextNode(labelText));
@@ -625,7 +708,8 @@ function groupCard(g, expanded) {
   toggles.append(
     toggle('allowSendImages', '允许发送图片'),
     toggle('allowSendFiles', '允许发送文件/文档'),
-    toggle('allowLanDownload', '允许内网文件下载（本群隔离）', true)
+    toggle('allowLanDownload', '允许内网文件下载（本群隔离）', true),
+    toggle('allowWakeupNotice', '停机恢复自动报到', true, '本群停机恢复自动报到开关已保存。')
   );
 
   row.append(toggles, lanPanel(g, scopeKey, expanded), btwPanel(g, scopeKey, expanded, update));
@@ -1156,6 +1240,7 @@ function render(s) {
   $('version').textContent = s?.version ? 'v' + s.version : '';
   health();
   renderLanGlobal();
+  renderWakeupGlobal();
   navigation();
   const state = botState();
   $('connection').textContent =
@@ -1213,6 +1298,10 @@ function updateDirtyStates() {
     $('lan-port').value === String(lan.port) &&
     $('lan-retention-days').value === String(lan.retentionDays) &&
     $('lan-public-host').value === lan.publicHost;
+  const wk = normalizeWakeup(config.wakeupNotice);
+  $('wakeup-dirty').hidden =
+    $('wakeup-enabled').checked === wk.enabled &&
+    $('wakeup-threshold-minutes').value === String(wk.thresholdMinutes);
   const b = active();
   if (!b) return;
   $('account-dirty').hidden =
@@ -1232,7 +1321,7 @@ function updateDirtyStates() {
     $('private-files').checked === pc.allowSendFiles;
 }
 
-for (const id of ['sec-account', 'sec-private', 'lan-section']) {
+for (const id of ['sec-account', 'sec-private', 'lan-section', 'wakeup-section']) {
   $(id).addEventListener('input', updateDirtyStates);
   $(id).addEventListener('change', updateDirtyStates);
 }
@@ -1260,6 +1349,7 @@ function switchBot(id) {
   usageStats = null;
   renderUsage();
   fillLanInputs();
+  fillWakeupInputs();
   const b = active();
   if (b) {
     fillAccount(b);
@@ -1413,6 +1503,19 @@ $('save-lan').onclick = () =>
   });
 $('copy-lan-home').onclick = () =>
   copyText(snapshot?.lanDownload?.baseUrl ? snapshot.lanDownload.baseUrl + '/' : '', '内网提取码首页地址');
+$('save-wakeup').onclick = () =>
+  act(async () => {
+    const el = $('wakeup-threshold-minutes'),
+      raw = String(el.value ?? '').trim(),
+      enabled = $('wakeup-enabled').checked;
+    if (!/^\d+$/.test(raw) || el.validity?.badInput)
+      throw new Error('停机唤醒间隔须为 10 到 1440 之间的整数分钟。');
+    const thresholdMinutes = Number(raw);
+    if (!Number.isInteger(thresholdMinutes) || thresholdMinutes < 10 || thresholdMinutes > 1440)
+      throw new Error('停机唤醒间隔须为 10 到 1440 之间的整数分钟。');
+    await commitWakeup({ enabled, thresholdMinutes });
+    feedback(enabled ? '停机恢复自动报到设置已保存。' : '停机恢复自动报到已关闭。');
+  });
 $('save-secret').onclick = () => act(() => save('save'));
 $('save-config').onclick = () => act(() => save('save'));
 $('connect').onclick = () => act(() => save('connect'));
@@ -1434,7 +1537,8 @@ $('refresh').onclick = () =>
   act(async () => {
     const keepAccount = !$('account-dirty').hidden,
       keepPrivate = !$('private-dirty').hidden,
-      keepLan = !$('lan-dirty').hidden;
+      keepLan = !$('lan-dirty').hidden,
+      keepWakeup = !$('wakeup-dirty').hidden;
     config = await readConfig();
     snapshot = await request('snapshot');
     await secretStatus();
@@ -1443,6 +1547,7 @@ $('refresh').onclick = () =>
       if (!keepAccount) fillAccount(active());
       if (!keepPrivate) fillPrivate(active());
       if (!keepLan) fillLanInputs();
+      if (!keepWakeup) fillWakeupInputs();
     }
     await loadUsage();
     uiError = '';
