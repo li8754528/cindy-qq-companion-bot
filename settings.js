@@ -78,6 +78,7 @@ const CODE_LABELS = {
   BTW_TARGET_NOT_FOUND: '/btw 未找到目标成员',
   BTW_TARGET_AMBIGUOUS: '/btw 目标成员重名',
   BTW_INVALID: '/btw 用法或内容无效',
+  REAL_NAME_REQUIRED: '需先发送 /name 真实姓名 登记',
   SESSION_RESET: '已结束该成员的续聊'
 };
 
@@ -709,7 +710,9 @@ function groupCard(g, expanded) {
     toggle('allowSendImages', '允许发送图片'),
     toggle('allowSendFiles', '允许发送文件/文档'),
     toggle('allowLanDownload', '允许内网文件下载（本群隔离）', true),
-    toggle('allowWakeupNotice', '停机恢复自动报到', true, '本群停机恢复自动报到开关已保存。')
+    toggle('allowWakeupNotice', '停机恢复自动报到', true, '本群停机恢复自动报到开关已保存。'),
+    toggle('requireRealName', '要求实名登记（/name 真名）', true, '本群实名准入开关已保存。'),
+    toggle('allowProdAggregateStats', '允许正式服聚合统计（充值/活跃/排行等）', false, '本群正式服聚合统计开关已保存。')
   );
 
   row.append(toggles, lanPanel(g, scopeKey, expanded), btwPanel(g, scopeKey, expanded, update));
@@ -1140,7 +1143,8 @@ const REPLY_LABELS = {
   USAGE_QUERY: '已回复个人用量（不消耗流量）',
   USAGE_ADMIN_ONLY: '已拒绝群内排行查询（仅限管理员）',
   ADMIN_USAGE_QUERY: '已回复管理员排行（不消耗流量）',
-  LAN_FILES_QUERY: '已回复本群内网文件清单（不消耗流量）'
+  LAN_FILES_QUERY: '已回复本群内网文件清单（不消耗流量）',
+  REAL_NAME_REQUIRED: '已拦截未实名成员（不消耗流量）'
 };
 
 function renderJobs(items) {

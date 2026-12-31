@@ -1,14 +1,14 @@
 import { fault, sanitizeErrorDetail } from "./controller.mjs";
 import { lanDownloadAllowed, mediaErrorCode, mediaErrorMessage, outboundCatalog } from "./attachments.mjs";
 import { BridgeFleet } from "./fleet.mjs";
-import { BOT_IDS, effectivePrivateAdminOpenids, fleetConfig, lanDownloadFrom, privateAdmin, secretKey } from "./config.mjs";
+import { BOT_IDS, OWNER_PRIVATE_OPENID, effectivePrivateAdminOpenids, fleetConfig, lanDownloadFrom, privateAdmin, secretKey } from "./config.mjs";
 import { formatDocListReply } from "./doc-format.mjs";
 import { collectImages } from "./image-transfer.mjs";
 import { ProactiveSender, sendErrorMessage } from "./proactive.mjs";
 import { WakeupNoticeManager } from "./wakeup-notice.mjs";
 import { StateStore } from './state-store.mjs';
 import { getHostTask, routeMatchesTask, setHostTaskModel } from './host-task.mjs';
-import { UsageLedger, sanitizeDisplayName } from './usage-ledger.mjs';
+import { UsageLedger, isValidRealName, sanitizeDisplayName } from './usage-ledger.mjs';
 const channel = new BroadcastChannel("qq-companion-bot-ui");
 async function readState(path) {
   const result = await cindy.fs({ op: "read", root: "data", path });
@@ -329,12 +329,27 @@ async function handleGroupCommand(botId,cmd,ctx){
     if(!res?.ok||!res.result)return '需求清单暂时无法读取，请稍后重试或联系管理员。';
     return formatDocListReply(res.result,cmd.query||'');
   }
+  if(cmd.kind==='set-self-name-invalid-media')return '发送 /name 登记姓名时无需附带图片，请发送纯文字，例如：/name 张三。';
   if(cmd.kind==='set-self-name'){
-    if(!cmd.rawName)return '用法：/name 你的昵称（最多 30 字），用于在统计中展示名称；发送 /name - 可清除。';
+    const requireRealName=ctx.requireRealName!==false;
+    if(!cmd.rawName){
+      return requireRealName
+        ?'用法：/name 你的真实姓名（2～4 位纯中文，例如：/name 张三），登记完成后即可正常使用机器人；发送 /name - 可清除。'
+        :'用法：/name 你的昵称（最多 30 字），用于在统计中展示名称；发送 /name - 可清除。';
+    }
     const identity=ctx.identity||botIdentityFor(botId);
     const opts=ctx.commandId?{commandId:ctx.commandId}:null;
-    if(cmd.rawName==='-')return {text:'已清除你在本群的自定义统计名称。',commit:async()=>{await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,'',identity,opts);channel.postMessage({type:'usage-updated'});}};
+    if(cmd.rawName==='-'){
+      const clearText=requireRealName
+        ?'已清除你在本群的实名登记。清除后需重新发送 /name 真实姓名 才能继续使用机器人。'
+        :'已清除你在本群的自定义统计名称。';
+      return {text:clearText,commit:async()=>{await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,'',identity,opts);channel.postMessage({type:'usage-updated'});}};
+    }
     const clean=sanitizeDisplayName(cmd.rawName);
+    if(requireRealName){
+      if(!isValidRealName(clean))return '本群已开启实名登记，名称须为 2～4 位纯中文真实姓名（不含空格、数字或符号），例如：/name 张三。';
+      return {text:'已完成实名登记：'+clean+'。现在可以正常 @ 机器人提问啦！',commit:async()=>{await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,clean,identity,opts);channel.postMessage({type:'usage-updated'});}};
+    }
     if(!clean)return '名称无效，请使用普通文字（最多 30 字，不能包含尖括号或控制字符）。';
     return {text:'已将你在本群的统计名称设为：'+clean,commit:async()=>{await usageLedger.setAlias(botId,ctx.groupId,ctx.senderId,clean,identity,opts);channel.postMessage({type:'usage-updated'});}};
   }
@@ -385,6 +400,17 @@ const controller = new BridgeFleet({forBot:id=>({
   onGroupObserved:()=>{void syncLanConfig();},
   lanEnabled:()=>controller.config.lanDownload?.enabled!==false&&(lanStatus?lanStatus.running===true:true),
   bindUsageSession:(taskId,info)=>usageLedger.bindSession(taskId,{botId:id,groupId:info.groupId,senderId:info.senderId},true),
+  checkRealName:({groupId,senderId,identity})=>{
+    if(senderId===OWNER_PRIVATE_OPENID)return {allowed:true,exempt:true};
+    if(usageError)return {allowed:false,code:'USAGE_STATE_INVALID',message:'实名登记状态暂时不可用，请稍后重试或联系管理员。'};
+    const alias=usageLedger.getMemberAlias(id,groupId,senderId,identity||botIdentityFor(id));
+    if(alias)return {allowed:true,alias};
+    return {
+      allowed:false,
+      code:'REAL_NAME_REQUIRED',
+      message:'请先完成实名登记后再使用机器人。\n请发送：@机器人 /name 你的真实姓名（2～4 位纯中文，例如：/name 张三）\n登记完成后即可正常提问。',
+    };
+  },
   handleGroupCommand:(cmd,ctx)=>handleGroupCommand(id,cmd,ctx),
   handleAdminCommand:(cmd,ctx)=>handleAdminCommand(id,cmd,ctx),
   confirmCommittedCommand:cmdId=>usageLedger.confirmCommittedCommand(cmdId,true),
@@ -517,10 +543,10 @@ async function updateGroupSettings(args,sessionId){
   if(!['owner','private-admin'].includes(scope.kind))throw fault('PROACTIVE_FORBIDDEN','群问答任务不能修改机器人配置。');
   const botId=args.bot_id,groupId=args.group_openid;
   if(!BOT_IDS.includes(botId)||typeof groupId!=='string'||!CHAT_ID_RE.test(groupId))throw fault('INVALID_GROUP_SETTINGS','请指定有效的机器人和群标识。');
-  const hasLabel=args.label!==undefined,hasImages=args.allow_send_images!==undefined,hasFiles=args.allow_send_files!==undefined,hasLan=args.allow_lan_download!==undefined,hasWakeup=args.allow_wakeup_notice!==undefined,hasBtw=args.btw_admin_openids!==undefined;
-  if(!hasLabel&&!hasImages&&!hasFiles&&!hasLan&&!hasWakeup&&!hasBtw)throw fault('INVALID_GROUP_SETTINGS','请至少提供备注、图片开关、文件开关、内网下载开关、停机唤醒开关或 /btw 管理员列表之一。');
+  const hasLabel=args.label!==undefined,hasImages=args.allow_send_images!==undefined,hasFiles=args.allow_send_files!==undefined,hasLan=args.allow_lan_download!==undefined,hasWakeup=args.allow_wakeup_notice!==undefined,hasRealName=args.require_real_name!==undefined,hasProdStats=args.allow_prod_aggregate_stats!==undefined,hasBtw=args.btw_admin_openids!==undefined;
+  if(!hasLabel&&!hasImages&&!hasFiles&&!hasLan&&!hasWakeup&&!hasRealName&&!hasProdStats&&!hasBtw)throw fault('INVALID_GROUP_SETTINGS','请至少提供备注、图片开关、文件开关、内网下载开关、停机唤醒开关、实名准入开关、正式服聚合统计开关或 /btw 管理员列表之一。');
   if(hasLabel&&(typeof args.label!=='string'||args.label.length>60))throw fault('INVALID_GROUP_SETTINGS','群备注最多 60 字。');
-  if(hasImages&&typeof args.allow_send_images!=='boolean'||hasFiles&&typeof args.allow_send_files!=='boolean'||hasLan&&typeof args.allow_lan_download!=='boolean'||hasWakeup&&typeof args.allow_wakeup_notice!=='boolean')throw fault('INVALID_GROUP_SETTINGS','群开关必须是布尔值。');
+  if(hasImages&&typeof args.allow_send_images!=='boolean'||hasFiles&&typeof args.allow_send_files!=='boolean'||hasLan&&typeof args.allow_lan_download!=='boolean'||hasWakeup&&typeof args.allow_wakeup_notice!=='boolean'||hasRealName&&typeof args.require_real_name!=='boolean'||hasProdStats&&typeof args.allow_prod_aggregate_stats!=='boolean')throw fault('INVALID_GROUP_SETTINGS','群开关必须是布尔值。');
   const btwAdminOpenids=hasBtw?normalizeBtwAdminOpenidsInput(args.btw_admin_openids):undefined;
   if(scope.kind==='private-admin'&&botId!==scope.botId)throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
   if(scope.kind!=='private-admin'&&!controller.knowsGroup(botId,groupId))throw fault('GROUP_NOT_FOUND','该群不属于此机器人，未修改配置。');
@@ -533,8 +559,8 @@ async function updateGroupSettings(args,sessionId){
     }
     if(scope.kind==='private-admin'&&!bot.groups.some(g=>g.groupOpenid===groupId))throw fault('PRIVATE_ADMIN_FORBIDDEN','私聊 Admin 只能管理本机器人已在设置中配置的群。');
     let group=bot.groups.find(g=>g.groupOpenid===groupId);
-    if(!group){group={groupOpenid:groupId,label:'',projectId:'',route:null,allowSendImages:false,allowSendFiles:false,allowLanDownload:true,allowWakeupNotice:true,quiet:false,quietPermission:'follow',btwAdminOpenids:[]};bot.groups=[...bot.groups,group];}
-    const next={...group,...(hasLabel?{label:args.label.trim()}:{}),...(hasImages?{allowSendImages:args.allow_send_images}:{}),...(hasFiles?{allowSendFiles:args.allow_send_files}:{}),...(hasLan?{allowLanDownload:args.allow_lan_download}:{}),...(hasWakeup?{allowWakeupNotice:args.allow_wakeup_notice}:{}),...(hasBtw?{btwAdminOpenids}:{})};
+    if(!group){group={groupOpenid:groupId,label:'',projectId:'',route:null,allowSendImages:false,allowSendFiles:false,allowLanDownload:true,allowWakeupNotice:true,requireRealName:true,allowProdAggregateStats:false,quiet:false,quietPermission:'follow',btwAdminOpenids:[]};bot.groups=[...bot.groups,group];}
+    const next={...group,...(hasLabel?{label:args.label.trim()}:{}),...(hasImages?{allowSendImages:args.allow_send_images}:{}),...(hasFiles?{allowSendFiles:args.allow_send_files}:{}),...(hasLan?{allowLanDownload:args.allow_lan_download}:{}),...(hasWakeup?{allowWakeupNotice:args.allow_wakeup_notice}:{}),...(hasRealName?{requireRealName:args.require_real_name}:{}),...(hasProdStats?{allowProdAggregateStats:args.allow_prod_aggregate_stats}:{}),...(hasBtw?{btwAdminOpenids}:{})};
     bot.groups=bot.groups.map(g=>g.groupOpenid===groupId?next:g);
     const saved=fleetConfig(cfg);
     const put=await fetch('/kv',{method:'PUT',body:JSON.stringify(saved)});
@@ -542,7 +568,7 @@ async function updateGroupSettings(args,sessionId){
     await put.json().catch(()=>{});
     await controller.configure(saved);
     await syncLanConfig();
-    return {ok:true,bot_id:botId,group_openid:groupId,label:next.label,allow_send_images:next.allowSendImages===true,allow_send_files:next.allowSendFiles===true,allow_lan_download:next.allowLanDownload!==false,allow_wakeup_notice:next.allowWakeupNotice!==false,btw_admin_openids:Array.isArray(next.btwAdminOpenids)?[...next.btwAdminOpenids]:[]};
+    return {ok:true,bot_id:botId,group_openid:groupId,label:next.label,allow_send_images:next.allowSendImages===true,allow_send_files:next.allowSendFiles===true,allow_lan_download:next.allowLanDownload!==false,allow_wakeup_notice:next.allowWakeupNotice!==false,require_real_name:next.requireRealName!==false,allow_prod_aggregate_stats:next.allowProdAggregateStats===true,btw_admin_openids:Array.isArray(next.btwAdminOpenids)?[...next.btwAdminOpenids]:[]};
   });
   configWrite=run.catch(()=>{});
   return run;

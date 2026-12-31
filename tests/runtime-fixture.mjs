@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import {webcrypto} from 'node:crypto';
 export const route={agentKind:'codex',providerId:'local',model:'model-one',effort:'high',fastMode:false};
-export const group=(id='group',projectId='C:/project',selected=route)=>({groupOpenid:id,projectId,route:selected});
+export const group=(id='group',projectId='C:/project',selected=route,extra={})=>({groupOpenid:id,projectId,route:selected,requireRealName:false,...extra});
 export const configuration={schema:3,bots:[{id:'bot1',name:'技术答疑',appId:'12345',enabled:true,paused:false,groups:[group(),group('group2')]},{id:'bot2',name:'第二机器人',appId:'67890',enabled:true,paused:false,groups:[group()]}]};
 export async function runtime(options={}){
   const disk=options.disk||new Map(),tasks=options.tasks||new Map(),receipts=options.receipts||new Map(),calls=[],results=[],channels=[],health=new Map(),runs=options.runs||new Map(),consoleErrors=[],clock={now:options.now||Date.now()},failures={};let handler,config=structuredClone(options.config||configuration),sequence=tasks.size;

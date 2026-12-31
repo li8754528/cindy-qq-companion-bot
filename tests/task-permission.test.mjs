@@ -10,7 +10,7 @@ async function firstQuestion(permissionMode) {
   const tasks = new Map(), disk = new Map(), creations = [];
   let handler, epoch;
   const route = { agentKind: 'codex', providerId: 'local', model: 'model-one', effort: 'high', fastMode: false };
-  const config = { schema: 3, bots: [{ id: 'bot1', appId: '12345', enabled: true, groups: [{ groupOpenid: 'group', projectId: 'C:/project', route }] }] };
+  const config = { schema: 3, bots: [{ id: 'bot1', appId: '12345', enabled: true, groups: [{ groupOpenid: 'group', projectId: 'C:/project', route, requireRealName: false }] }] };
   const create = async req => {
     creations.push(req);
     const task = { taskId: 'member-task', revision: 1, status: 'active', permissionMode: req.permissionMode ?? permissionMode, route };

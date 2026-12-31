@@ -15,6 +15,13 @@ export function nonNegInt(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
+export const REAL_NAME_RE = /^[\u3400-\u4dbf\u4e00-\u9fff]{2,4}$/;
+
+export function isValidRealName(value) {
+  if (typeof value !== 'string') return false;
+  return REAL_NAME_RE.test(value.trim());
+}
+
 export function sanitizeDisplayName(value) {
   if (typeof value !== 'string') return '';
   return value
@@ -601,6 +608,24 @@ export class UsageLedger {
       alias,
       name: this.displayName(botId, groupId, senderId),
     };
+  }
+
+  getMemberAlias(botId, groupId, senderId, identity = null) {
+    if (!ID_RE.test(botId || '') || !ID_RE.test(groupId || '') || !ID_RE.test(senderId || '')) return '';
+    if (validIdentity(identity)) {
+      const idKey = identityMemberKey(botId, identity.appId, !!identity.sandbox, groupId, senderId);
+      const seenEntry = this.data.seen?.[idKey];
+      if (seenEntry?.alias) return seenEntry.alias;
+      const legacyEntry = this.data.names?.[memberKey(botId, groupId, senderId)];
+      if (!legacyEntry?.alias) return '';
+      if (legacyEntry.appId !== undefined) {
+        return legacyEntry.appId === identity.appId && !!legacyEntry.sandbox === !!identity.sandbox
+          ? legacyEntry.alias
+          : '';
+      }
+      return legacyEntry.alias;
+    }
+    return this.data.names?.[memberKey(botId, groupId, senderId)]?.alias || '';
   }
 
   displayName(botId, groupId, senderId) {

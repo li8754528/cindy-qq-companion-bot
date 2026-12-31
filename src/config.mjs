@@ -123,6 +123,8 @@ export function groupsFrom(raw) {
     if (typeof projectId !== 'string' || projectId.length > 4096 || projectId.includes('\u0000')) invalid('项目标识无效。');
     if (g.allowLanDownload !== undefined && typeof g.allowLanDownload !== 'boolean') invalid('群内网下载开关无效。');
     if (g.allowWakeupNotice !== undefined && typeof g.allowWakeupNotice !== 'boolean') invalid('群停机唤醒播报开关无效。');
+    if (g.requireRealName !== undefined && typeof g.requireRealName !== 'boolean') invalid('群实名准入开关无效。');
+    if (g.allowProdAggregateStats !== undefined && typeof g.allowProdAggregateStats !== 'boolean') invalid('群正式服聚合统计开关无效。');
     if (g.quiet !== undefined && typeof g.quiet !== 'boolean') invalid('静默运行设置无效。');
     if (g.quietPermission !== undefined && !['follow','ask','auto','bypassPermissions'].includes(g.quietPermission)) invalid('静默任务权限无效。');
     if (g.quietGrant !== undefined && (typeof g.quietGrant !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(g.quietGrant))) invalid('静默任务授权无效。');
@@ -135,8 +137,8 @@ export function groupsFrom(raw) {
       if (!OPENID_RE.test(id)) invalid('群 /btw 管理员 member_openid 格式无效。');
       if (!btwSeen.has(id)) { btwSeen.add(id); btwAdminOpenids.push(id); }
     }
-    // Missing outbound switches stay closed; LAN download and wakeup notice default to enabled per group.
-    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route),allowSendImages:g.allowSendImages===true,allowSendFiles:g.allowSendFiles===true,allowLanDownload:g.allowLanDownload!==false,allowWakeupNotice:g.allowWakeupNotice!==false,quiet:g.quiet===true,quietPermission:g.quietPermission||'follow',...(g.quietGrant?{quietGrant:g.quietGrant}:{}),btwAdminOpenids};
+    // Missing outbound switches and prod aggregate stats stay closed; LAN download, wakeup notice and real-name gate default to enabled per group.
+    return {groupOpenid:g.groupOpenid,label:typeof g.label==='string'?g.label.slice(0,60):'',projectId,route:routeFrom(g.route),allowSendImages:g.allowSendImages===true,allowSendFiles:g.allowSendFiles===true,allowLanDownload:g.allowLanDownload!==false,allowWakeupNotice:g.allowWakeupNotice!==false,requireRealName:g.requireRealName!==false,allowProdAggregateStats:g.allowProdAggregateStats===true,quiet:g.quiet===true,quietPermission:g.quietPermission||'follow',...(g.quietGrant?{quietGrant:g.quietGrant}:{}),btwAdminOpenids};
   });
 }
 export function fleetConfig(raw = {}, options = {}) {

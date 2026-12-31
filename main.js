@@ -130,6 +130,8 @@
       if (typeof projectId !== "string" || projectId.length > 4096 || projectId.includes("\0")) invalid("\u9879\u76EE\u6807\u8BC6\u65E0\u6548\u3002");
       if (g.allowLanDownload !== void 0 && typeof g.allowLanDownload !== "boolean") invalid("\u7FA4\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u65E0\u6548\u3002");
       if (g.allowWakeupNotice !== void 0 && typeof g.allowWakeupNotice !== "boolean") invalid("\u7FA4\u505C\u673A\u5524\u9192\u64AD\u62A5\u5F00\u5173\u65E0\u6548\u3002");
+      if (g.requireRealName !== void 0 && typeof g.requireRealName !== "boolean") invalid("\u7FA4\u5B9E\u540D\u51C6\u5165\u5F00\u5173\u65E0\u6548\u3002");
+      if (g.allowProdAggregateStats !== void 0 && typeof g.allowProdAggregateStats !== "boolean") invalid("\u7FA4\u6B63\u5F0F\u670D\u805A\u5408\u7EDF\u8BA1\u5F00\u5173\u65E0\u6548\u3002");
       if (g.quiet !== void 0 && typeof g.quiet !== "boolean") invalid("\u9759\u9ED8\u8FD0\u884C\u8BBE\u7F6E\u65E0\u6548\u3002");
       if (g.quietPermission !== void 0 && !["follow", "ask", "auto", "bypassPermissions"].includes(g.quietPermission)) invalid("\u9759\u9ED8\u4EFB\u52A1\u6743\u9650\u65E0\u6548\u3002");
       if (g.quietGrant !== void 0 && (typeof g.quietGrant !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(g.quietGrant))) invalid("\u9759\u9ED8\u4EFB\u52A1\u6388\u6743\u65E0\u6548\u3002");
@@ -145,7 +147,7 @@
           btwAdminOpenids.push(id);
         }
       }
-      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true, allowLanDownload: g.allowLanDownload !== false, allowWakeupNotice: g.allowWakeupNotice !== false, quiet: g.quiet === true, quietPermission: g.quietPermission || "follow", ...g.quietGrant ? { quietGrant: g.quietGrant } : {}, btwAdminOpenids };
+      return { groupOpenid: g.groupOpenid, label: typeof g.label === "string" ? g.label.slice(0, 60) : "", projectId, route: routeFrom(g.route), allowSendImages: g.allowSendImages === true, allowSendFiles: g.allowSendFiles === true, allowLanDownload: g.allowLanDownload !== false, allowWakeupNotice: g.allowWakeupNotice !== false, requireRealName: g.requireRealName !== false, allowProdAggregateStats: g.allowProdAggregateStats === true, quiet: g.quiet === true, quietPermission: g.quietPermission || "follow", ...g.quietGrant ? { quietGrant: g.quietGrant } : {}, btwAdminOpenids };
     });
   }
   function fleetConfig(raw = {}, options = {}) {
@@ -445,7 +447,7 @@
   }
 
   // src/controller.mjs
-  var PLUGIN_VERSION = "1.20.0";
+  var PLUGIN_VERSION = "1.21.0";
   var TALK_IDLE_MS = 2 * 60 * 60 * 1e3;
   var BTW_COMMAND_RE = /^\/btw(?:\s|$)/i;
   var PERIOD_ALIASES = { day: "day", today: "day", "\u65E5": "day", "\u4ECA\u65E5": "day", month: "month", "\u6708": "month", "\u672C\u6708": "month", total: "total", all: "total", "\u7D2F\u8BA1": "total", "\u603B": "total", "\u603B\u8BA1": "total" };
@@ -1175,18 +1177,93 @@
       const mention = /^<@!?(\d+)>/.exec(rawText);
       const commandText = mention?.[1] === eventAppId ? rawText.slice(mention[0].length).trimStart() : rawText;
       const imageCount = Number.isInteger(m.imageCount) && m.imageCount > 0 && m.imageCount <= 4 ? m.imageCount : 0;
+      const parsedGroupCmd = parseGroupLocalCommand(commandText);
+      const isSelfNameCmd = parsedGroupCmd?.kind === "set-self-name";
+      const isDocCmd = parsedGroupCmd?.kind === "doc-list";
+      const isConfiguredForCommand = isSelfNameCmd || isDocCmd ? !!cfg?.projectId : !!cfg?.projectId && !!cfg.route;
+      if (isConfiguredForCommand && !isSelfNameCmd && cfg.requireRealName !== false && typeof this.host.checkRealName === "function") {
+        const gate = await this.host.checkRealName({ groupId: m.groupId, groupLabel: cfg.label || "", senderId: m.senderId, identity: { appId: eventAppId, sandbox: eventSandbox } });
+        const groupStillReady = () => {
+          const latest = this.groupConfig(m.groupId);
+          return isDocCmd ? !!latest?.projectId : !!latest?.projectId && !!latest.route;
+        };
+        if (!stillCurrent() || !groupStillReady()) {
+          this.recordLocalFilter(m.rawEventType, "config_changed_mid_accept");
+          this.changed();
+          return;
+        }
+        if (gate && gate.allowed === false) {
+          recordObserved();
+          const gateCode = typeof gate.code === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(gate.code) ? gate.code : "REAL_NAME_REQUIRED";
+          this.recordLocalFilter(m.rawEventType, gateCode.toLowerCase());
+          const gateText = typeof gate.message === "string" ? gate.message.trim().slice(0, 1800) : "";
+          const msgIdx = typeof m.msgIdx === "string" && m.msgIdx.trim() && m.msgIdx.length <= 256 ? m.msgIdx : void 0;
+          const j2 = { id, chatType: "group", appId: eventAppId, sandbox: eventSandbox, groupId: m.groupId, messageId: m.messageId, senderId: m.senderId, msgIdx, createdAt: messageAt, imageCount: 0, state: "failed", code: gateCode, delivery: "passive", finalEligible: false, memberObserved: true };
+          if (!gateText || this.connection !== "connected" || !this.matches(j2)) {
+            if (gateText && this.connection !== "connected") j2.code = "QQ_NOT_CONNECTED";
+            this.jobs.push(j2);
+            await this.save();
+            this.changed();
+            return;
+          }
+          j2.state = "replying";
+          j2.finalText = gateText;
+          j2.finalFingerprint = await digest(gateText);
+          if (!stillCurrent() || !groupStillReady()) {
+            this.recordLocalFilter(m.rawEventType, "config_changed_mid_accept");
+            this.changed();
+            return;
+          }
+          this.jobs.push(j2);
+          await this.save();
+          this.changed();
+          if (!stillCurrent() || this.connection !== "connected" || !this.matches(j2) || !groupStillReady()) {
+            j2.state = "failed";
+            j2.code = this.connection !== "connected" ? "QQ_NOT_CONNECTED" : "CONFIG_CHANGED";
+            delete j2.finalText;
+            delete j2.finalFingerprint;
+            await this.save();
+            this.changed();
+            return;
+          }
+          j2.commandDispatched = true;
+          try {
+            const res = await this.host.node("qq/command-reply", { appId: j2.appId, sandbox: j2.sandbox, epoch: cmdEpoch, chatType: "group", groupId: j2.groupId, senderId: j2.senderId, messageId: j2.messageId, msgIdx: j2.msgIdx, text: j2.finalText });
+            if (res?.sent === true) {
+              j2.state = "replied";
+              j2.code = gateCode;
+              if (typeof res.messageId === "string" && res.messageId) j2.replyId = res.messageId;
+            } else if (res?.outcome === "rejected") {
+              j2.state = "failed";
+              j2.code = res.code || "QQ_COMMAND_REJECTED";
+            } else {
+              j2.state = "uncertain";
+              j2.code = res?.code || "QQ_SEND_UNCERTAIN";
+            }
+          } catch (e) {
+            j2.state = ["QQ_NOT_CONNECTED", "INVALID_REPLY"].includes(e?.code) ? "failed" : "uncertain";
+            j2.code = e?.code || "QQ_SEND_UNCERTAIN";
+          } finally {
+            delete j2.commandDispatched;
+          }
+          delete j2.finalText;
+          delete j2.finalFingerprint;
+          await this.save();
+          this.changed();
+          return;
+        }
+      }
       if (cfg?.projectId && cfg.route && BTW_COMMAND_RE.test(commandText)) {
         await this.acceptGroupBtw(m, { cfg, id, messageAt, commandText, imageCount, eventAppId, eventSandbox, cmdEpoch, stillCurrent, recordObserved, eventRawType: m.rawEventType });
         return;
       }
-      const parsedGroupCmd = parseGroupLocalCommand(commandText);
-      const localCmd = parsedGroupCmd?.kind === "doc-list" ? cfg?.projectId ? m.hasAttachments || imageCount ? { kind: "doc-invalid-media" } : parsedGroupCmd : null : cfg?.projectId && cfg.route && !m.hasAttachments && !imageCount ? parsedGroupCmd : null;
+      const localCmd = isDocCmd ? cfg?.projectId ? m.hasAttachments || imageCount ? { kind: "doc-invalid-media" } : parsedGroupCmd : null : isSelfNameCmd ? cfg?.projectId ? m.hasAttachments || imageCount ? { kind: "set-self-name-invalid-media" } : parsedGroupCmd : null : cfg?.projectId && cfg.route && !m.hasAttachments && !imageCount ? parsedGroupCmd : null;
       if (localCmd && typeof this.host.handleGroupCommand === "function") {
-        const code = localCmd.kind === "usage-forbidden" ? "USAGE_ADMIN_ONLY" : localCmd.kind === "set-self-name" ? "MEMBER_ALIAS_UPDATED" : localCmd.kind === "lan-files" ? "LAN_FILES_QUERY" : localCmd.kind === "doc-list" || localCmd.kind === "doc-invalid-media" ? "DOC_STATUS_QUERY" : "USAGE_QUERY";
-        const replySpec = await this.host.handleGroupCommand(localCmd, { groupId: m.groupId, groupLabel: cfg.label || "", senderId: m.senderId, commandId: id, identity: { appId: eventAppId, sandbox: eventSandbox } });
+        const code = localCmd.kind === "usage-forbidden" ? "USAGE_ADMIN_ONLY" : localCmd.kind === "set-self-name" || localCmd.kind === "set-self-name-invalid-media" ? "MEMBER_ALIAS_UPDATED" : localCmd.kind === "lan-files" ? "LAN_FILES_QUERY" : localCmd.kind === "doc-list" || localCmd.kind === "doc-invalid-media" ? "DOC_STATUS_QUERY" : "USAGE_QUERY";
+        const replySpec = await this.host.handleGroupCommand(localCmd, { groupId: m.groupId, groupLabel: cfg.label || "", senderId: m.senderId, commandId: id, identity: { appId: eventAppId, sandbox: eventSandbox }, requireRealName: cfg.requireRealName !== false });
         const groupStillConfigured = () => {
           const latest = this.groupConfig(m.groupId);
-          return localCmd.kind === "doc-list" || localCmd.kind === "doc-invalid-media" ? !!latest?.projectId : !!latest?.projectId && !!latest.route;
+          return localCmd.kind === "doc-list" || localCmd.kind === "doc-invalid-media" || localCmd.kind === "set-self-name" || localCmd.kind === "set-self-name-invalid-media" ? !!latest?.projectId : !!latest?.projectId && !!latest.route;
         };
         if (!stillCurrent() || !groupStillConfigured()) {
           this.recordLocalFilter(m.rawEventType, "config_changed_mid_accept");
@@ -1639,8 +1716,11 @@
       const j = await this.forCaller(id, session);
       const policy = this.outboundPolicyFor(j);
       const isGroup = this.chatType(j) === "group";
-      const allowLan = isGroup ? lanDownloadAllowed(this.groupConfig(j.groupId)) : false;
-      const common = { request_id: j.id, chat_type: this.chatType(j), sender_id: j.senderId, state: j.state, code: j.code, ...j.errorDetail ? { error_detail: j.errorDetail } : {}, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles, allow_lan_download: allowLan, ...isGroup && typeof this.host.lanEnabled === "function" ? { lan_download_enabled: allowLan && this.host.lanEnabled() } : {} };
+      const groupCfg = isGroup ? this.groupConfig(j.groupId) : null;
+      const allowLan = isGroup ? lanDownloadAllowed(groupCfg) : false;
+      const allowProdAggregateStats = isGroup ? groupCfg?.allowProdAggregateStats === true : true;
+      const requireRealName = isGroup ? groupCfg?.requireRealName !== false : false;
+      const common = { request_id: j.id, chat_type: this.chatType(j), sender_id: j.senderId, state: j.state, code: j.code, ...j.errorDetail ? { error_detail: j.errorDetail } : {}, image_count: j.imageCount, allow_send_images: policy.allowImages, allow_send_files: policy.allowFiles, allow_lan_download: allowLan, allow_prod_aggregate_stats: allowProdAggregateStats, ...isGroup ? { require_real_name: requireRealName } : {}, ...isGroup && typeof this.host.lanEnabled === "function" ? { lan_download_enabled: allowLan && this.host.lanEnabled() } : {} };
       return this.chatType(j) === "c2c" ? { ...common, user_openid: j.senderId } : { ...common, group_id: j.groupId, ...j.btw === true ? { btw: true, actor_sender_id: j.actorSenderId } : {} };
     }
     outboundPolicyFor(j) {
@@ -2058,8 +2138,8 @@
       const b = this.controllers.get(id), cfg = this.config.bots.find((x) => x.id === id);
       if (!b || !cfg) throw fault2("BOT_CONFIG_INVALID", "\u673A\u5668\u4EBA\u4E0D\u5B58\u5728\u3002");
       const groups = /* @__PURE__ */ new Map();
-      for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || "", configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, allow_lan_download: g.allowLanDownload !== false, allow_wakeup_notice: g.allowWakeupNotice !== false, quiet: g.quiet === true, btw_admin_openids: Array.isArray(g.btwAdminOpenids) ? [...g.btwAdminOpenids] : [] });
-      for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: "", configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, allow_lan_download: true, allow_wakeup_notice: true, quiet: false, btw_admin_openids: [] });
+      for (const g of cfg.groups || []) groups.set(g.groupOpenid, { group_openid: g.groupOpenid, label: g.label || "", configured: true, project_configured: !!g.projectId, route_configured: !!g.route, allow_send_images: g.allowSendImages === true, allow_send_files: g.allowSendFiles === true, allow_lan_download: g.allowLanDownload !== false, allow_wakeup_notice: g.allowWakeupNotice !== false, require_real_name: g.requireRealName !== false, allow_prod_aggregate_stats: g.allowProdAggregateStats === true, quiet: g.quiet === true, btw_admin_openids: Array.isArray(g.btwAdminOpenids) ? [...g.btwAdminOpenids] : [] });
+      for (const g of b.groups || []) if (!groups.has(g.id)) groups.set(g.id, { group_openid: g.id, label: "", configured: false, project_configured: false, route_configured: false, allow_send_images: false, allow_send_files: false, allow_lan_download: true, allow_wakeup_notice: true, require_real_name: true, allow_prod_aggregate_stats: false, quiet: false, btw_admin_openids: [] });
       const pc = cfg.privateChat || {};
       return { id: cfg.id, name: cfg.name, connection: b.connection, connectionCode: b.connectionCode, config: { appId: cfg.appId, enabled: cfg.enabled, sandbox: cfg.sandbox, privateChat: { enabled: pc.enabled === true, project_configured: !!pc.projectId, route_configured: !!pc.route, model: pc.route?.model || "", effort: pc.route?.effort || "", admin_whitelist_count: Array.isArray(pc.adminOpenids) ? pc.adminOpenids.length : 0, allow_send_images: pc.allowSendImages !== false, allow_send_files: pc.allowSendFiles !== false } }, groups: [...groups.values()], conversation_count: b.histories.filter((h) => b.now() - h.updatedAt < cfg.idleMinutes * 6e4).length, jobs: { queued: b.jobs.filter((j) => j.state === "queued").length, waiting: b.jobs.filter((j) => j.state === "waiting").length, total: b.jobs.length } };
     }
@@ -3128,6 +3208,11 @@
   function nonNegInt(value) {
     return Number.isSafeInteger(value) && value > 0 ? value : 0;
   }
+  var REAL_NAME_RE = /^[\u3400-\u4dbf\u4e00-\u9fff]{2,4}$/;
+  function isValidRealName(value) {
+    if (typeof value !== "string") return false;
+    return REAL_NAME_RE.test(value.trim());
+  }
   function sanitizeDisplayName(value) {
     if (typeof value !== "string") return "";
     return value.replace(/[\u0000-\u001f\u007f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 30);
@@ -3646,6 +3731,21 @@
         alias,
         name: this.displayName(botId, groupId, senderId)
       };
+    }
+    getMemberAlias(botId, groupId, senderId, identity = null) {
+      if (!ID_RE.test(botId || "") || !ID_RE.test(groupId || "") || !ID_RE.test(senderId || "")) return "";
+      if (validIdentity(identity)) {
+        const idKey = identityMemberKey(botId, identity.appId, !!identity.sandbox, groupId, senderId);
+        const seenEntry = this.data.seen?.[idKey];
+        if (seenEntry?.alias) return seenEntry.alias;
+        const legacyEntry = this.data.names?.[memberKey(botId, groupId, senderId)];
+        if (!legacyEntry?.alias) return "";
+        if (legacyEntry.appId !== void 0) {
+          return legacyEntry.appId === identity.appId && !!legacyEntry.sandbox === !!identity.sandbox ? legacyEntry.alias : "";
+        }
+        return legacyEntry.alias;
+      }
+      return this.data.names?.[memberKey(botId, groupId, senderId)]?.alias || "";
     }
     displayName(botId, groupId, senderId) {
       const entry = this.data.names[memberKey(botId, groupId, senderId)];
@@ -4257,15 +4357,29 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (!res?.ok || !res.result) return "\u9700\u6C42\u6E05\u5355\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u6216\u8054\u7CFB\u7BA1\u7406\u5458\u3002";
       return formatDocListReply(res.result, cmd.query || "");
     }
+    if (cmd.kind === "set-self-name-invalid-media") return "\u53D1\u9001 /name \u767B\u8BB0\u59D3\u540D\u65F6\u65E0\u9700\u9644\u5E26\u56FE\u7247\uFF0C\u8BF7\u53D1\u9001\u7EAF\u6587\u5B57\uFF0C\u4F8B\u5982\uFF1A/name \u5F20\u4E09\u3002";
     if (cmd.kind === "set-self-name") {
-      if (!cmd.rawName) return "\u7528\u6CD5\uFF1A/name \u4F60\u7684\u6635\u79F0\uFF08\u6700\u591A 30 \u5B57\uFF09\uFF0C\u7528\u4E8E\u5728\u7EDF\u8BA1\u4E2D\u5C55\u793A\u540D\u79F0\uFF1B\u53D1\u9001 /name - \u53EF\u6E05\u9664\u3002";
+      const requireRealName = ctx.requireRealName !== false;
+      if (!cmd.rawName) {
+        return requireRealName ? "\u7528\u6CD5\uFF1A/name \u4F60\u7684\u771F\u5B9E\u59D3\u540D\uFF082\uFF5E4 \u4F4D\u7EAF\u4E2D\u6587\uFF0C\u4F8B\u5982\uFF1A/name \u5F20\u4E09\uFF09\uFF0C\u767B\u8BB0\u5B8C\u6210\u540E\u5373\u53EF\u6B63\u5E38\u4F7F\u7528\u673A\u5668\u4EBA\uFF1B\u53D1\u9001 /name - \u53EF\u6E05\u9664\u3002" : "\u7528\u6CD5\uFF1A/name \u4F60\u7684\u6635\u79F0\uFF08\u6700\u591A 30 \u5B57\uFF09\uFF0C\u7528\u4E8E\u5728\u7EDF\u8BA1\u4E2D\u5C55\u793A\u540D\u79F0\uFF1B\u53D1\u9001 /name - \u53EF\u6E05\u9664\u3002";
+      }
       const identity = ctx.identity || botIdentityFor(botId);
       const opts = ctx.commandId ? { commandId: ctx.commandId } : null;
-      if (cmd.rawName === "-") return { text: "\u5DF2\u6E05\u9664\u4F60\u5728\u672C\u7FA4\u7684\u81EA\u5B9A\u4E49\u7EDF\u8BA1\u540D\u79F0\u3002", commit: async () => {
-        await usageLedger.setAlias(botId, ctx.groupId, ctx.senderId, "", identity, opts);
-        channel.postMessage({ type: "usage-updated" });
-      } };
+      if (cmd.rawName === "-") {
+        const clearText = requireRealName ? "\u5DF2\u6E05\u9664\u4F60\u5728\u672C\u7FA4\u7684\u5B9E\u540D\u767B\u8BB0\u3002\u6E05\u9664\u540E\u9700\u91CD\u65B0\u53D1\u9001 /name \u771F\u5B9E\u59D3\u540D \u624D\u80FD\u7EE7\u7EED\u4F7F\u7528\u673A\u5668\u4EBA\u3002" : "\u5DF2\u6E05\u9664\u4F60\u5728\u672C\u7FA4\u7684\u81EA\u5B9A\u4E49\u7EDF\u8BA1\u540D\u79F0\u3002";
+        return { text: clearText, commit: async () => {
+          await usageLedger.setAlias(botId, ctx.groupId, ctx.senderId, "", identity, opts);
+          channel.postMessage({ type: "usage-updated" });
+        } };
+      }
       const clean2 = sanitizeDisplayName(cmd.rawName);
+      if (requireRealName) {
+        if (!isValidRealName(clean2)) return "\u672C\u7FA4\u5DF2\u5F00\u542F\u5B9E\u540D\u767B\u8BB0\uFF0C\u540D\u79F0\u987B\u4E3A 2\uFF5E4 \u4F4D\u7EAF\u4E2D\u6587\u771F\u5B9E\u59D3\u540D\uFF08\u4E0D\u542B\u7A7A\u683C\u3001\u6570\u5B57\u6216\u7B26\u53F7\uFF09\uFF0C\u4F8B\u5982\uFF1A/name \u5F20\u4E09\u3002";
+        return { text: "\u5DF2\u5B8C\u6210\u5B9E\u540D\u767B\u8BB0\uFF1A" + clean2 + "\u3002\u73B0\u5728\u53EF\u4EE5\u6B63\u5E38 @ \u673A\u5668\u4EBA\u63D0\u95EE\u5566\uFF01", commit: async () => {
+          await usageLedger.setAlias(botId, ctx.groupId, ctx.senderId, clean2, identity, opts);
+          channel.postMessage({ type: "usage-updated" });
+        } };
+      }
       if (!clean2) return "\u540D\u79F0\u65E0\u6548\uFF0C\u8BF7\u4F7F\u7528\u666E\u901A\u6587\u5B57\uFF08\u6700\u591A 30 \u5B57\uFF0C\u4E0D\u80FD\u5305\u542B\u5C16\u62EC\u53F7\u6216\u63A7\u5236\u5B57\u7B26\uFF09\u3002";
       return { text: "\u5DF2\u5C06\u4F60\u5728\u672C\u7FA4\u7684\u7EDF\u8BA1\u540D\u79F0\u8BBE\u4E3A\uFF1A" + clean2, commit: async () => {
         await usageLedger.setAlias(botId, ctx.groupId, ctx.senderId, clean2, identity, opts);
@@ -4348,6 +4462,17 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     },
     lanEnabled: () => controller.config.lanDownload?.enabled !== false && (lanStatus ? lanStatus.running === true : true),
     bindUsageSession: (taskId, info) => usageLedger.bindSession(taskId, { botId: id, groupId: info.groupId, senderId: info.senderId }, true),
+    checkRealName: ({ groupId, senderId, identity }) => {
+      if (senderId === OWNER_PRIVATE_OPENID) return { allowed: true, exempt: true };
+      if (usageError) return { allowed: false, code: "USAGE_STATE_INVALID", message: "\u5B9E\u540D\u767B\u8BB0\u72B6\u6001\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u6216\u8054\u7CFB\u7BA1\u7406\u5458\u3002" };
+      const alias = usageLedger.getMemberAlias(id, groupId, senderId, identity || botIdentityFor(id));
+      if (alias) return { allowed: true, alias };
+      return {
+        allowed: false,
+        code: "REAL_NAME_REQUIRED",
+        message: "\u8BF7\u5148\u5B8C\u6210\u5B9E\u540D\u767B\u8BB0\u540E\u518D\u4F7F\u7528\u673A\u5668\u4EBA\u3002\n\u8BF7\u53D1\u9001\uFF1A@\u673A\u5668\u4EBA /name \u4F60\u7684\u771F\u5B9E\u59D3\u540D\uFF082\uFF5E4 \u4F4D\u7EAF\u4E2D\u6587\uFF0C\u4F8B\u5982\uFF1A/name \u5F20\u4E09\uFF09\n\u767B\u8BB0\u5B8C\u6210\u540E\u5373\u53EF\u6B63\u5E38\u63D0\u95EE\u3002"
+      };
+    },
     handleGroupCommand: (cmd, ctx) => handleGroupCommand(id, cmd, ctx),
     handleAdminCommand: (cmd, ctx) => handleAdminCommand(id, cmd, ctx),
     confirmCommittedCommand: (cmdId) => usageLedger.confirmCommittedCommand(cmdId, true),
@@ -4507,10 +4632,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
     if (!["owner", "private-admin"].includes(scope.kind)) throw fault2("PROACTIVE_FORBIDDEN", "\u7FA4\u95EE\u7B54\u4EFB\u52A1\u4E0D\u80FD\u4FEE\u6539\u673A\u5668\u4EBA\u914D\u7F6E\u3002");
     const botId = args.bot_id, groupId = args.group_openid;
     if (!BOT_IDS.includes(botId) || typeof groupId !== "string" || !CHAT_ID_RE2.test(groupId)) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u6307\u5B9A\u6709\u6548\u7684\u673A\u5668\u4EBA\u548C\u7FA4\u6807\u8BC6\u3002");
-    const hasLabel = args.label !== void 0, hasImages = args.allow_send_images !== void 0, hasFiles = args.allow_send_files !== void 0, hasLan = args.allow_lan_download !== void 0, hasWakeup = args.allow_wakeup_notice !== void 0, hasBtw = args.btw_admin_openids !== void 0;
-    if (!hasLabel && !hasImages && !hasFiles && !hasLan && !hasWakeup && !hasBtw) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u81F3\u5C11\u63D0\u4F9B\u5907\u6CE8\u3001\u56FE\u7247\u5F00\u5173\u3001\u6587\u4EF6\u5F00\u5173\u3001\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u3001\u505C\u673A\u5524\u9192\u5F00\u5173\u6216 /btw \u7BA1\u7406\u5458\u5217\u8868\u4E4B\u4E00\u3002");
+    const hasLabel = args.label !== void 0, hasImages = args.allow_send_images !== void 0, hasFiles = args.allow_send_files !== void 0, hasLan = args.allow_lan_download !== void 0, hasWakeup = args.allow_wakeup_notice !== void 0, hasRealName = args.require_real_name !== void 0, hasProdStats = args.allow_prod_aggregate_stats !== void 0, hasBtw = args.btw_admin_openids !== void 0;
+    if (!hasLabel && !hasImages && !hasFiles && !hasLan && !hasWakeup && !hasRealName && !hasProdStats && !hasBtw) throw fault2("INVALID_GROUP_SETTINGS", "\u8BF7\u81F3\u5C11\u63D0\u4F9B\u5907\u6CE8\u3001\u56FE\u7247\u5F00\u5173\u3001\u6587\u4EF6\u5F00\u5173\u3001\u5185\u7F51\u4E0B\u8F7D\u5F00\u5173\u3001\u505C\u673A\u5524\u9192\u5F00\u5173\u3001\u5B9E\u540D\u51C6\u5165\u5F00\u5173\u3001\u6B63\u5F0F\u670D\u805A\u5408\u7EDF\u8BA1\u5F00\u5173\u6216 /btw \u7BA1\u7406\u5458\u5217\u8868\u4E4B\u4E00\u3002");
     if (hasLabel && (typeof args.label !== "string" || args.label.length > 60)) throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5907\u6CE8\u6700\u591A 60 \u5B57\u3002");
-    if (hasImages && typeof args.allow_send_images !== "boolean" || hasFiles && typeof args.allow_send_files !== "boolean" || hasLan && typeof args.allow_lan_download !== "boolean" || hasWakeup && typeof args.allow_wakeup_notice !== "boolean") throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5F00\u5173\u5FC5\u987B\u662F\u5E03\u5C14\u503C\u3002");
+    if (hasImages && typeof args.allow_send_images !== "boolean" || hasFiles && typeof args.allow_send_files !== "boolean" || hasLan && typeof args.allow_lan_download !== "boolean" || hasWakeup && typeof args.allow_wakeup_notice !== "boolean" || hasRealName && typeof args.require_real_name !== "boolean" || hasProdStats && typeof args.allow_prod_aggregate_stats !== "boolean") throw fault2("INVALID_GROUP_SETTINGS", "\u7FA4\u5F00\u5173\u5FC5\u987B\u662F\u5E03\u5C14\u503C\u3002");
     const btwAdminOpenids = hasBtw ? normalizeBtwAdminOpenidsInput(args.btw_admin_openids) : void 0;
     if (scope.kind === "private-admin" && botId !== scope.botId) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
     if (scope.kind !== "private-admin" && !controller.knowsGroup(botId, groupId)) throw fault2("GROUP_NOT_FOUND", "\u8BE5\u7FA4\u4E0D\u5C5E\u4E8E\u6B64\u673A\u5668\u4EBA\uFF0C\u672A\u4FEE\u6539\u914D\u7F6E\u3002");
@@ -4525,10 +4650,10 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       if (scope.kind === "private-admin" && !bot.groups.some((g) => g.groupOpenid === groupId)) throw fault2("PRIVATE_ADMIN_FORBIDDEN", "\u79C1\u804A Admin \u53EA\u80FD\u7BA1\u7406\u672C\u673A\u5668\u4EBA\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u914D\u7F6E\u7684\u7FA4\u3002");
       let group = bot.groups.find((g) => g.groupOpenid === groupId);
       if (!group) {
-        group = { groupOpenid: groupId, label: "", projectId: "", route: null, allowSendImages: false, allowSendFiles: false, allowLanDownload: true, allowWakeupNotice: true, quiet: false, quietPermission: "follow", btwAdminOpenids: [] };
+        group = { groupOpenid: groupId, label: "", projectId: "", route: null, allowSendImages: false, allowSendFiles: false, allowLanDownload: true, allowWakeupNotice: true, requireRealName: true, allowProdAggregateStats: false, quiet: false, quietPermission: "follow", btwAdminOpenids: [] };
         bot.groups = [...bot.groups, group];
       }
-      const next = { ...group, ...hasLabel ? { label: args.label.trim() } : {}, ...hasImages ? { allowSendImages: args.allow_send_images } : {}, ...hasFiles ? { allowSendFiles: args.allow_send_files } : {}, ...hasLan ? { allowLanDownload: args.allow_lan_download } : {}, ...hasWakeup ? { allowWakeupNotice: args.allow_wakeup_notice } : {}, ...hasBtw ? { btwAdminOpenids } : {} };
+      const next = { ...group, ...hasLabel ? { label: args.label.trim() } : {}, ...hasImages ? { allowSendImages: args.allow_send_images } : {}, ...hasFiles ? { allowSendFiles: args.allow_send_files } : {}, ...hasLan ? { allowLanDownload: args.allow_lan_download } : {}, ...hasWakeup ? { allowWakeupNotice: args.allow_wakeup_notice } : {}, ...hasRealName ? { requireRealName: args.require_real_name } : {}, ...hasProdStats ? { allowProdAggregateStats: args.allow_prod_aggregate_stats } : {}, ...hasBtw ? { btwAdminOpenids } : {} };
       bot.groups = bot.groups.map((g) => g.groupOpenid === groupId ? next : g);
       const saved = fleetConfig(cfg);
       const put = await fetch("/kv", { method: "PUT", body: JSON.stringify(saved) });
@@ -4537,7 +4662,7 @@ ${list}`.slice(0, MAX_QQ_TEXT);
       });
       await controller.configure(saved);
       await syncLanConfig();
-      return { ok: true, bot_id: botId, group_openid: groupId, label: next.label, allow_send_images: next.allowSendImages === true, allow_send_files: next.allowSendFiles === true, allow_lan_download: next.allowLanDownload !== false, allow_wakeup_notice: next.allowWakeupNotice !== false, btw_admin_openids: Array.isArray(next.btwAdminOpenids) ? [...next.btwAdminOpenids] : [] };
+      return { ok: true, bot_id: botId, group_openid: groupId, label: next.label, allow_send_images: next.allowSendImages === true, allow_send_files: next.allowSendFiles === true, allow_lan_download: next.allowLanDownload !== false, allow_wakeup_notice: next.allowWakeupNotice !== false, require_real_name: next.requireRealName !== false, allow_prod_aggregate_stats: next.allowProdAggregateStats === true, btw_admin_openids: Array.isArray(next.btwAdminOpenids) ? [...next.btwAdminOpenids] : [] };
     });
     configWrite = run.catch(() => {
     });
